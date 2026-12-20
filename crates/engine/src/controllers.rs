@@ -34,6 +34,10 @@ const OPEN: &str = "open? (toggles when omitted)";
 /// Most links a project keeps, and most parameters that wait for a controller.
 pub use loopcraft_project::MAX_LINKS;
 
+/// Most outgoing MIDI messages kept in `midi_outbox` between frontend frames (or in headless
+/// sessions where no frontend drains it).
+const MAX_MIDI_OUTBOX: usize = 256;
+
 pub const COMMANDS: &[Command] = &[
     cmd("tools.lastTweaked", "Last tweaked", "Tools/Last tweaked", "", "", |s, _| Ok(json!(s.controllers.last_tweaked))),
     cmd("automation.addForLastTweaked", "Automation for last tweaked parameter", "Add/Automation for last tweaked parameter", "", "", |s, _| {
@@ -354,7 +358,12 @@ fn program_change(s: &mut Session, p: &Value) -> Result<Value> {
         sent.push(vec![0xB0 | channel, 32, lsb]);
     }
     sent.push(vec![0xC0 | channel, program]);
-    s.controllers.midi_outbox.extend(sent.iter().cloned());
+    for message in &sent {
+        if s.controllers.midi_outbox.len() >= MAX_MIDI_OUTBOX {
+            s.controllers.midi_outbox.pop_front();
+        }
+        s.controllers.midi_outbox.push_back(message.clone());
+    }
     Ok(json!({"channel": channel, "program": program, "bank_msb": bank_msb, "bank_lsb": bank_lsb, "sent": sent}))
 }
 
@@ -671,8 +680,15 @@ mod tests {
         let banked = run(&mut s, "midi.programChange", json!({"channel": 2, "bank_msb": 1, "bank_lsb": 3, "program": 0}));
         assert_eq!(banked["sent"], json!([[0xB2, 0, 1], [0xB2, 32, 3], [0xC2, 0]]));
         assert_eq!(s.controllers.take_midi_out(), vec![vec![0xB2, 0, 1], vec![0xB2, 32, 3], vec![0xC2, 0]]);
-        for bad in [json!({}), json!({"program": 128}), json!({"program": -1}), json!({"program": 0, "channel": 16})] {
+        for bad in [json!({}), json!({"program": 128}), json!({"program": -1}), json!({"program": 0, "channel": 16}), json!({"program": 1.5})] {
             assert!(s.execute("midi.programChange", &bad).is_err(), "{bad}");
         }
+        for i in 0..=MAX_MIDI_OUTBOX {
+            run(&mut s, "midi.programChange", json!({"program": i % 128}));
+        }
+        let drained = s.controllers.take_midi_out();
+        assert_eq!(drained.len(), MAX_MIDI_OUTBOX, "outbox stays bounded");
+        assert_eq!(drained.first(), Some(&vec![0xC0, 1]), "oldest message dropped first");
+        assert_eq!(drained.last(), Some(&vec![0xC0, 0]));
     }
 }

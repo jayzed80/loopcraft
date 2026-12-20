@@ -705,4 +705,27 @@ mod tests {
         h.run_steps(3);
         assert!(h.state().session.project.controllers.is_empty());
     }
+
+    #[test]
+    fn program_change_messages_are_sent_to_the_midi_output_host() {
+        let sent = Sent::default();
+        let mut app = LoopcraftApp::new(Session::default()).with_midi_output(Box::new(sent.clone()));
+        let run = |app: &mut LoopcraftApp, id: &str, p: Value| app.session.execute(id, &p).unwrap();
+
+        run(&mut app, "options.midiOutput", json!({"on": true}));
+        run(&mut app, "midi.programChange", json!({"channel": 4, "bank_msb": 0, "program": 19}));
+        app.midi_output();
+        assert_eq!(*sent.0.borrow(), vec![vec![0xB4, 0, 0], vec![0xC4, 19]]);
+        sent.0.borrow_mut().clear();
+
+        // Calling midi_output a second time does not replay drained messages.
+        app.midi_output();
+        assert!(sent.0.borrow().is_empty());
+
+        // If MIDI output is switched off before the frame drains, queued messages are discarded.
+        run(&mut app, "midi.programChange", json!({"channel": 4, "program": 6}));
+        run(&mut app, "options.midiOutput", json!({"on": false}));
+        app.midi_output();
+        assert!(sent.0.borrow().is_empty());
+    }
 }
