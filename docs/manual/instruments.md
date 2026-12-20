@@ -132,6 +132,17 @@ Plays a preset of a SoundFont 2 (`.sf2`) file. Click the bar under the presets t
 **Preset** knob picks the preset inside it, and **Envelope** chooses between the file's envelope and
 your own. [Parameters](_generated/instruments.md#soundfont-player).
 
+The bar shows the preset playing as its place, its bank and program (`000:012`) and its name. The
+**Presets** button on the bar lists every preset of the file the same way, under a search field:
+type part of a name (`piano`), or a bank and program (`128:` for the drum kits of a General MIDI
+font), and the list keeps only the presets that match every word. <kbd>Up</kbd>, <kbd>Down</kbd>,
+<kbd>Page Up</kbd>, <kbd>Page Down</kbd>, <kbd>Home</kbd> and <kbd>End</kbd> walk the list,
+<kbd>Enter</kbd> or a click plays the preset (one undo step), and <kbd>Esc</kbd> closes it.
+
+Scripts, the command line and agents reach the same list: `soundfont.presets` lists a channel's
+presets (`query` narrows them as the search field does) and `soundfont.preset` chooses one by
+`index`, by `bank` and `program`, or by `name`.
+
 ## Slicer
 
 Cuts a loop into slices, at equal parts, at its hits or at its markers, and puts one slice on each

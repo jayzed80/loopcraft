@@ -46,6 +46,7 @@ pub mod recording;
 mod routing;
 pub mod scope;
 pub mod scripts;
+pub mod sfpresets;
 mod slicer;
 pub mod songs;
 pub mod steps;
@@ -88,6 +89,7 @@ pub static COMMANDS: std::sync::LazyLock<Vec<Command>> = std::sync::LazyLock::ne
         hosting::COMMANDS,
         slicer::COMMANDS,
         pads::COMMANDS,
+        sfpresets::COMMANDS,
         views::COMMANDS,
         workspace::COMMANDS,
         controllers::COMMANDS,

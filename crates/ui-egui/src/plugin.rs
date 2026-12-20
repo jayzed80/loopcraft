@@ -340,10 +340,10 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         let inner = wave.shrink(3.0);
         let shown = if plugin.kind == PluginKind::SoundFont {
             app.session.soundfont(&plugin.sample).map(|sf| {
-                // The preset the knob picks: its place in the file and its name.
+                // The preset the knob picks: its place in the file, its bank:program and its name.
                 let index = (plugin.get(soundfont::PRESET).round() as usize).min(sf.presets.len().saturating_sub(1));
-                let name = sf.preset(index).map_or("", |preset| preset.name.as_str());
-                p.text(wave.center(), Align2::CENTER_CENTER, format!("{} / {}  {name}", index + 1, sf.presets.len()), t::display(13.0), t::TEXT());
+                let named = sf.preset(index).map_or(String::new(), |preset| format!("{}  {}", loopcraft_engine::sfpresets::number(preset), preset.name));
+                p.text(wave.center(), Align2::CENTER_CENTER, format!("{} / {}  {named}", index + 1, sf.presets.len()), t::display(13.0), t::TEXT());
             })
         } else {
             // A response the reverb cannot play is not drawn as if it played: the hint says so.
@@ -390,6 +390,11 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         if let (PluginKind::Sampler, Some(())) = (plugin.kind, shown) {
             let looped = plugin.get(sampler::LOOP) > 0.0;
             wave_handles(app, ui, &format!("{tag}.wave"), inner, target, plugin, &SAMPLER_HANDLES[..if looped { 4 } else { 2 }]);
+        }
+        // A SoundFont's presets drop down as a list to search and walk with the keys.
+        if let (PluginKind::SoundFont, Place::Channel(i), Some(())) = (plugin.kind, target, shown) {
+            let button = Rect::from_min_size(wave.right_top() + vec2(-66.0, 4.0), vec2(62.0, 18.0));
+            preset_list(app, ui, &format!("{tag}.fontPresets"), button, i, plugin);
         }
         // A sampler's sample opens in the audio editor.
         let edit = Rect::from_min_size(wave.right_top() + vec2(-46.0, 4.0), vec2(42.0, 18.0));
@@ -510,6 +515,96 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         if let Some(v) = control(app, ui, cell, &id, &field.desc, (field.get)(channel), field.whole, None) {
             app.exec("channel.settings", json!({"channel": index, field.desc.id: v, "drag": app.drag_key(&id)}));
         }
+    }
+}
+
+/// The SoundFont preset list while it is open: what is typed in its search field and the row (of
+/// those the search leaves) the arrow keys are on.
+#[derive(Clone, Default)]
+struct PresetSearch {
+    query: String,
+    at: usize,
+}
+
+/// The SoundFont Player's preset list: a button that drops down the presets the player reaches,
+/// each as `bank:program name`, under a search field that has the keyboard. Typing narrows the
+/// list as `soundfont.presets` does; Up, Down, Home, End, Page Up and Page Down walk it; Enter or
+/// a click chooses (`soundfont.preset`, one undo step); Esc closes it. Registers `<id>`,
+/// `<id>.search` and `<id>.<index>` for each preset row in sight.
+fn preset_list(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, channel: usize, plugin: &Plugin) {
+    let Some(sf) = app.session.soundfont(&plugin.sample).cloned() else { return };
+    let resp = widgets::hit(app, ui, id, rect, Sense::click(), "Presets: search them by name or bank:program and choose one with the arrow keys and Enter");
+    widgets::access(app, ui, resp.id, |node| node.set_label("Presets"));
+    let p = ui.painter();
+    let near = widgets::button_face(p, rect, &resp, t::BUTTON(), false);
+    p.text(rect.center() - vec2(6.0, 0.0), Align2::CENTER_CENTER, "Presets", font(12.0), t::TEXT());
+    widgets::caret(p, rect.right_center() - vec2(9.0, 0.0), widgets::mix(t::TEXT_DIM(), t::ACCENT(), near));
+    let current = plugin.get(soundfont::PRESET).round() as usize;
+    let (kept, field) = (egui::Id::unique((id, "kept")), egui::Id::unique((id, "search")));
+    let opening = resp.clicked();
+    let mut picked = None;
+    egui::Popup::menu(&resp).id(egui::Id::unique((id, "list"))).show(|ui| {
+        ui.set_min_width(260.0);
+        let mut st: PresetSearch = if opening { PresetSearch::default() } else { ui.data(|d| d.get_temp(kept)).unwrap_or_default() };
+        // The keys the list walks with are taken before the field sees them.
+        let keys = [Key::ArrowDown, Key::ArrowUp, Key::Home, Key::End, Key::PageDown, Key::PageUp, Key::Enter, Key::Escape];
+        let key = ui.input_mut(|i| keys.into_iter().find(|key| i.consume_key(Modifiers::NONE, *key)));
+        let edit = egui::TextEdit::singleline(&mut st.query).id(field).hint_text("Search presets…").font(font(13.0)).desired_width(250.0);
+        let edit = ui.add(edit);
+        app.register_in(ui, &format!("{id}.search"), edit.rect);
+        if opening {
+            edit.request_focus();
+        }
+        let found = loopcraft_engine::sfpresets::matching(&sf, &st.query);
+        if opening {
+            st.at = found.iter().position(|(n, _)| *n == current).unwrap_or(0);
+        } else if edit.changed() {
+            st.at = 0;
+        }
+        let last = found.len().saturating_sub(1);
+        const PAGE: usize = 12;
+        st.at = match key {
+            Some(Key::ArrowDown) => st.at + 1,
+            Some(Key::ArrowUp) => st.at.saturating_sub(1),
+            Some(Key::Home) => 0,
+            Some(Key::End) => last,
+            Some(Key::PageDown) => st.at + PAGE,
+            Some(Key::PageUp) => st.at.saturating_sub(PAGE),
+            _ => st.at,
+        }
+        .min(last);
+        let walked = matches!(key, Some(k) if k != Key::Enter && k != Key::Escape) || opening;
+        if key == Some(Key::Enter) {
+            picked = found.get(st.at).map(|(n, _)| *n);
+        }
+        if found.is_empty() {
+            ui.label(egui::RichText::new("No preset matches").font(font(12.0)).color(t::TEXT_DIM()));
+        }
+        egui::ScrollArea::vertical().id_salt((id, "rows")).max_height(320.0).show_rows(ui, widgets::MENU_ROW_H, found.len(), |ui, range| {
+            for k in range {
+                let Some(&(n, preset)) = found.get(k) else { continue };
+                let label = format!("{}  {}", loopcraft_engine::sfpresets::number(preset), preset.name);
+                let row =
+                    ui.push_id(n, |ui| widgets::menu_row(ui, widgets::MenuRow::new(label).mark(widgets::Mark::Radio(n == current)), Sense::click())).inner;
+                app.register_in(ui, &format!("{id}.{n}"), row.rect);
+                if k == st.at {
+                    ui.painter().rect_stroke(row.rect, 3.0, Stroke::new(1.0, t::ACCENT()), egui::StrokeKind::Inside);
+                    if walked {
+                        row.scroll_to_me(None);
+                    }
+                }
+                if row.clicked() {
+                    picked = Some(n);
+                }
+            }
+        });
+        if picked.is_some() || key == Some(Key::Escape) {
+            ui.close();
+        }
+        ui.data_mut(|d| d.insert_temp(kept, st));
+    });
+    if let Some(n) = picked {
+        app.exec("soundfont.preset", json!({"channel": channel, "index": n}));
     }
 }
 
@@ -1365,5 +1460,52 @@ mod tests {
         // The multiband compressor: a row per band, then the crossovers and the timing.
         let cells = grid(PluginKind::Multiband.rows(), COLUMNS, PluginKind::Multiband.params().len());
         assert_eq!((cells[8], cells[9], cells[12]), ((2, 2), (0, 3), (3, 3)));
+    }
+
+    #[test]
+    fn a_soundfont_preset_is_searched_for_and_chosen_from_the_list() {
+        use loopcraft_dsp::{Preset, SoundFont};
+        let mut session = loopcraft_engine::Session::default();
+        let preset = |name: &str, bank, program| Preset { name: name.into(), bank, program, regions: Vec::new() };
+        let presets =
+            vec![preset("Grand Piano", 0, 0), preset("Bright Piano", 0, 1), preset("Marimba", 0, 12), preset("Strings", 0, 48), preset("Standard Kit", 128, 0)];
+        session.add_soundfont("gm.sf2", SoundFont { name: "GM".into(), presets, ..SoundFont::default() });
+        session.execute("channel.add", &json!({"kind": "sound-font", "sample": "gm.sf2"})).unwrap();
+        let (channel, id) = (session.channel, session.project.channels[session.channel].id);
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
+        rig.frames(3);
+        let list = format!("plugin.Channel({channel}).fontPresets");
+        let get = |rig: &crate::rig::Rig| rig.app().session.project.channels[channel].plugin.get(soundfont::PRESET);
+        // Every preset by bank and program; a click chooses one.
+        rig.click(&list);
+        assert!((0..5).all(|n| rig.has(&format!("{list}.{n}"))) && rig.has(&format!("{list}.search")));
+        rig.click(&format!("{list}.2"));
+        rig.frames(2);
+        assert_eq!(get(&rig), 2.0);
+        assert!(!rig.has(&format!("{list}.0")), "the list closes on a choice");
+        // Typed into, the list narrows; the arrows walk what is left and Enter chooses, as one undo step.
+        rig.click(&list);
+        rig.frames(2);
+        rig.text("piano");
+        rig.frames(2);
+        assert!(rig.has(&format!("{list}.0")) && rig.has(&format!("{list}.1")) && !rig.has(&format!("{list}.2")));
+        let steps = rig.app().session.history().0.len();
+        rig.key("ArrowDown");
+        rig.key("Enter");
+        rig.frames(2);
+        assert_eq!((get(&rig), rig.app().session.history().0.len()), (1.0, steps + 1));
+        // A bank:program number narrows it too; Esc closes it and changes nothing.
+        rig.click(&list);
+        rig.frames(2);
+        rig.text("128:");
+        rig.frames(2);
+        assert!(rig.has(&format!("{list}.4")) && !rig.has(&format!("{list}.0")));
+        rig.key("Escape");
+        rig.frames(2);
+        assert!(!rig.has(&format!("{list}.4")));
+        assert_eq!(get(&rig), 1.0);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(get(&rig), 2.0);
     }
 }
