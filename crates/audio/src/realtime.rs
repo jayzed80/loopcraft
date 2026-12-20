@@ -649,7 +649,14 @@ pub struct Callback {
 impl Callback {
     /// Fills interleaved stereo `out` and never waits longer than [`SPINS`] tries. `clock` reads the host's clock in seconds
     /// (the engine has none), for the load the renderer reports.
-    pub fn fill(&mut self, renderer: &Mutex<Renderer>, out: &mut [f32], mut clock: impl FnMut() -> f64) {
+    pub fn fill(&mut self, renderer: &Mutex<Renderer>, out: &mut [f32], clock: impl FnMut() -> f64) {
+        self.fill_with_midi(renderer, out, clock, |_| {});
+    }
+
+    /// As [`Callback::fill`], and hands `midi` what the MIDI output is to send, each `at` frames
+    /// into `out` ([`Renderer::drain_midi`]), under the same hold of the renderer: nothing is
+    /// left for anyone else to send. A block that is not rendered sends nothing.
+    pub fn fill_with_midi(&mut self, renderer: &Mutex<Renderer>, out: &mut [f32], mut clock: impl FnMut() -> f64, midi: impl FnMut(&crate::midiout::Outgoing)) {
         let started = clock();
         let mut spins = 0;
         let free = loop {
@@ -672,6 +679,7 @@ impl Callback {
                 renderer.render(out);
                 renderer.load.contended = renderer.load.contended.saturating_add(std::mem::take(&mut self.contended));
                 renderer.took(clock() - started, frames);
+                renderer.drain_midi(midi);
                 drop(renderer);
                 if std::mem::take(&mut self.missed) {
                     for (i, frame) in out.as_chunks_mut::<2>().0.iter_mut().take(FADE).enumerate() {

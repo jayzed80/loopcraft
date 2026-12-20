@@ -209,9 +209,16 @@ forgets them.
 
 **Options ▸ MIDI settings** also picks an output port. **Options ▸ Enable MIDI output** sends the
 notes there, and **Options ▸ Enable MIDI master sync** sends clock, start, continue, stop and the
-song position whenever you move the playhead. **Options ▸ Send MIDI time code** sends MIDI time
-code (25 frames a second unless `options.midiTimecode` is given 24 or 30), with a full frame on
-every locate. Both are timed on a thread of their own, so the clock leaves evenly spaced.
+song position: on Play, and when you move the playhead while it plays, a song position and a
+continue (a start, from the top) go out at the next sixteenth note, then the clock, 24 to the
+quarter note, through loops without a gap. The notes and the clock are placed by the audio
+engine at the exact sample they fall on, not at the start of the audio buffer they are in, and
+leave as that sample is heard: the app holds each one until its moment (the MIDI library it uses
+takes no timestamps, so the system's timer decides how close: well under a millisecond on Linux
+and macOS, about one on Windows). With no sound card open (a headless run) they go out once a
+screen frame instead. **Options ▸ Send MIDI time code** sends MIDI time code (25 frames a second
+unless `options.midiTimecode` is given 24 or 30), with a full frame on every locate, timed on a
+thread of its own.
 
 **Options ▸ Follow external MIDI clock** lets another device lead: its start, continue, stop and
 song position move the transport, and its tempo, worked out from its clock, becomes the project's.
@@ -233,4 +240,6 @@ It listens on the MIDI inputs switched on in the settings.
   to a frame late. Controller knobs, and a linked pedal or wheel, are handled by
   [controller links](automation.md#midi-controller-links).
 - A VST3 instrument is not handed channel pressure or the pitch wheel.
-- MIDI output is timed by the screen frame, not the sample.
+- MIDI output notes are the song's: notes you play live are not sent on. A stop marker or a jump
+  ends the sounding notes at the start of the audio buffer it falls in, not at its sample.
+- A song position is not sent while stopped: it goes with the continue when the song plays.

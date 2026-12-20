@@ -139,11 +139,13 @@ pub trait MidiOutputHost {
     /// Closes what is open, then opens the named port; an empty name leaves the output closed. A
     /// name that is not connected is skipped; a port that is there but will not open is the error.
     fn open(&mut self, port: &str) -> Result<(), String>;
-    /// Sends one complete message (status byte first) to the open port; nothing when none is open.
+    /// Sends one complete message (status byte first) to the open port now; nothing when none is
+    /// open. What the renderer has for the port that no audio callback sent at its frame comes
+    /// this way, once a frame (`LoopcraftApp::midi_output`).
     fn send(&mut self, message: &[u8]);
-    /// The transport as it is now and what the sync sends, once a frame: the host times the
-    /// clock and time code from it on a clock of its own (`loopcraft_midi::sync::Master`), so
-    /// they go out evenly whatever the frame rate.
+    /// The transport as it is now and what the sync sends, once a frame: the host times the time
+    /// code from it on a clock of its own (`loopcraft_midi::sync::Master`), so it goes out evenly
+    /// whatever the frame rate. (The clock comes from the renderer, at its frames, with the notes.)
     fn cue(&mut self, cue: Cue);
 }
 

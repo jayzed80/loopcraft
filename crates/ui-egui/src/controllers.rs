@@ -9,7 +9,7 @@
 use egui::{Align2, Rect, Sense, Ui, pos2, vec2};
 use loopcraft_engine::controllers::{Controllers, Switches, relink, source_name, target_name};
 use loopcraft_midi::sync::{Cue, Follower, Rate, SyncMessage};
-use loopcraft_project::{ClipSource, ControllerLink, Project, ROOT_KEY};
+use loopcraft_project::{ControllerLink, Project, ROOT_KEY};
 use serde_json::json;
 
 use crate::midi::MidiControl;
@@ -27,24 +27,8 @@ const OCTAVES: u8 = 2;
 /// The softest a key or pad plays, pressed at its very top; its foot plays full.
 const SOFTEST: f32 = 0.3;
 
-/// A note of what plays, in ticks of the transport.
-struct Span {
-    start: f64,
-    end: f64,
-    /// The MIDI channel: the channel's place in the rack, wrapped into the sixteen there are.
-    channel: u8,
-    key: u8,
-    vel: u8,
-}
-
 #[derive(Default)]
 pub(crate) struct State {
-    /// The transport as MIDI output last saw it: whether the song moved, and where it was.
-    transport: (bool, f64),
-    /// The notes of what plays, and the (project revision, song mode, pattern) they were read at.
-    notes: (Option<(u64, bool, usize)>, Vec<Span>),
-    /// Notes sent and not yet ended: MIDI channel, key, and the tick each ends at.
-    sounding: Vec<(u8, u8, f64)>,
     /// The key or pad the pointer holds on the touch controller.
     touch: Option<u8>,
     /// How many parameters waited for a controller last frame.
@@ -53,103 +37,35 @@ pub(crate) struct State {
     follower: Follower,
 }
 
-/// The notes `project` plays in song mode or as `pattern`: what is muted, and the slides that
-/// only bend other notes, are left out.
-fn spans(project: &Project, song: bool, pattern: usize) -> Vec<Span> {
-    let mut out = Vec::new();
-    // The notes of a pattern laid down at `at` that start inside `from..to`.
-    let mut lay = |pattern: usize, at: f64, (from, to): (f64, f64)| {
-        let Some(pattern) = project.patterns.get(pattern) else { return };
-        for (index, channel) in project.channels.iter().enumerate().filter(|(index, _)| project.channel_audible(*index)) {
-            for note in pattern.notes.get(&channel.id).into_iter().flatten().filter(|n| !n.muted && !n.slide) {
-                let start = at + f64::from(note.start);
-                if (from..to).contains(&start) {
-                    let vel = ((note.vel * 127.0).round() as u8).clamp(1, 127);
-                    out.push(Span { start, end: (start + f64::from(note.len)).min(to), channel: (index % 16) as u8, key: note.key.min(127), vel });
-                }
-            }
-        }
-    };
-    if song {
-        for clip in project.clips.iter().filter(|c| !c.muted && project.track_audible(c.track)) {
-            if let ClipSource::Pattern { index } = clip.source {
-                lay(index, f64::from(clip.start) - f64::from(clip.offset), (f64::from(clip.start), f64::from(clip.end())));
-            }
-        }
-    } else {
-        lay(pattern, 0.0, (0.0, f64::from(project.pattern_len(pattern))));
-    }
-    out
-}
-
 impl LoopcraftApp {
-    /// MIDI output, once a frame: with Options ▸ Enable MIDI output the notes that the playing
-    /// pattern or song starts and ends go to the output port, each channel on the MIDI channel of
-    /// its place in the rack. The output host is told where the transport is ([`Cue`]) and times
-    /// the sync on a clock of its own: with Enable MIDI master sync start, continue, stop, the
-    /// song position and the clock, 24 to the quarter note; with Send MIDI time code the time code.
-    ///
-    /// shortcut: the notes are read off the transport on the UI thread, so one leaves up to a
-    /// frame late (16 ms at 60 Hz). Swing is not applied, notes played live are not sent, and the
-    /// sync goes at the project's tempo, not a tempo clip's. Have the renderer collect the events
-    /// into a bounded queue (it knows the sample each falls on) when a device needs better.
+    /// MIDI output, once a frame. With Options ▸ Enable MIDI output the notes the playing pattern
+    /// or song starts and ends, each channel on the MIDI channel of its place in the rack, and with
+    /// Enable MIDI master sync start, continue, stop, the song position and the clock (24 to the
+    /// quarter note) are the renderer's to send: it notes each at the frame it falls on
+    /// (`loopcraft_audio::midiout`), and the desktop app's audio callback hands them to its MIDI
+    /// output with the time that frame is heard (the app's `midi_out::timed`). Here the
+    /// renderer is told what is switched on, and what no audio callback took (no audio device, a
+    /// headless run) goes out now. The output host is told where the transport is ([`Cue`]) for
+    /// the time code, which it times on a clock of its own.
     pub(crate) fn midi_output(&mut self) {
         let Switches { midi_output, midi_sync, midi_timecode, timecode_fps, .. } = self.session.controllers.switches;
         let (rolling, tick) = (self.rolling(), self.transport.tick);
-        let (was, last) = std::mem::replace(&mut self.controllers.transport, (rolling, tick));
-        let (settings, state, session) = (&mut self.settings, &mut self.controllers, &self.session);
+        let session = &self.session;
         let project = &session.project;
         // As the renderer loops: the loop region in song mode when one is set, else the whole pattern or song.
         let whole = if session.song_mode { project.song_len() } else { project.pattern_len(session.pattern) };
         let (start, end) = session.loop_range.filter(|(start, end)| session.song_mode && end > start).unwrap_or((0, whole));
-        let (start, end) = (f64::from(start), f64::from(end));
         let timecode = midi_timecode.then(|| Rate::of(timecode_fps));
-        settings.midi_cue(Cue { clock: midi_sync, timecode, rolling, tick, bpm: f64::from(project.tempo), wrap: Some((start, end)) });
-        if !midi_output && state.sounding.is_empty() {
-            return;
-        }
-        let mut send = |message: &[u8]| settings.midi_send(message);
-        // What was played since the last frame, as `from..to` stretches in ticks: one, or two
-        // when the loop came round. None when nothing moves, or the playhead was moved by hand
-        // (further than a beat in a frame is taken for that).
-        let reach = f64::from(project.beat_ticks());
-        let from = if was { last } else { last.min(tick) };
-        // The renderer turns back at the first block that begins at or past the end, so the
-        // playhead may be seen a little beyond it.
-        let wrap = (tick < from && tick >= start && from < end + reach).then_some((start, end));
-        let from = if wrap.is_some() { from.min(end) } else { from };
-        let played = match wrap {
-            _ if !rolling => Vec::new(),
-            Some((start, end)) if end - from + tick - start <= reach => vec![(from, end), (start, tick)],
-            None if (0.0..=reach).contains(&(tick - from)) => vec![(from, tick.min(end))],
-            _ => Vec::new(),
-        };
-        if midi_output && !played.is_empty() {
-            let read_at = (session.revision, session.song_mode, session.pattern);
-            if state.notes.0 != Some(read_at) {
-                state.notes = (Some(read_at), spans(project, session.song_mode, session.pattern));
-            }
-        }
-        for (lap, &(from, to)) in played.iter().enumerate() {
-            if let (1, Some((start, end))) = (lap, wrap) {
-                // On the new lap, what still sounds ends a loop's length earlier.
-                state.sounding.iter_mut().for_each(|held| held.2 -= end - start);
-            }
-            for note in state.notes.1.iter().filter(|note| midi_output && (from..to).contains(&note.start)) {
-                send(&[0x90 | note.channel, note.key, note.vel]);
-                state.sounding.push((note.channel, note.key, note.end));
-            }
-        }
-        // Nothing is left hanging: a note ends when it is over, and all of them when the song
-        // stops, jumps, or the output is switched off.
-        let all = played.is_empty() || !midi_output;
-        state.sounding.retain(|&(channel, key, end)| {
-            let over = all || end <= tick;
-            if over {
-                send(&[0x80 | channel, key, 0]);
-            }
-            !over
+        let wrap = Some((f64::from(start), f64::from(end)));
+        self.settings.midi_cue(Cue { clock: false, timecode, rolling, tick, bpm: f64::from(project.tempo), wrap });
+        let mut late = Vec::new();
+        self.session.with_renderer(|r| {
+            r.set_midi_out(midi_output, midi_sync);
+            r.drain_midi(|o| late.push(o.message().to_vec()));
         });
+        for message in late {
+            self.settings.midi_send(&message);
+        }
     }
 }
 
@@ -544,17 +460,6 @@ mod tests {
     }
 
     #[test]
-    fn the_midi_output_leaves_out_a_muted_groups_tracks_as_a_muted_tracks() {
-        let mut s = Session::default();
-        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
-        s.execute("playlist.addClip", &json!({"track": 2, "start": 0})).unwrap();
-        s.execute("playlist.groupTracks", &json!({"from": 1, "to": 2})).unwrap();
-        assert!(!super::spans(&s.project, true, 0).is_empty());
-        s.execute("playlist.trackGroup", &json!({"group": 1, "muted": true})).unwrap();
-        assert!(super::spans(&s.project, true, 0).is_empty());
-    }
-
-    #[test]
     fn the_midi_output_gets_the_clock_and_each_note_of_the_playing_pattern_once() {
         let sent = Sent::default();
         let mut app = LoopcraftApp::new(Session::default()).with_midi_output(Box::new(sent.clone()));
@@ -601,16 +506,16 @@ mod tests {
         assert_eq!(messages.iter().filter(|m| OFF.contains(&m[0])).map(|m| m[0]).collect::<Vec<_>>(), [0x80, 0x81, 0x82, 0x80]);
         assert_eq!(sent.take([START, CLOCK]), [1, 96 + 22], "a bar of clock, and on round the loop without a gap or a double");
 
-        // A muted channel sends nothing; stopping mid-note ends the note; Play from there continues,
-        // from the song position at the next sixteenth.
+        // A muted channel sends nothing; stopping mid-note ends the note; Play from there continues
+        // at the next sixteenth, with its song position (tick 96 is the 4th).
         run(&mut app, "transport.stop", json!({}));
         run(&mut app, "channel.set", json!({"channel": 0, "muted": true}));
         run(&mut app, "transport.seek", json!({"tick": 90}));
         advance(&mut app, &sent, 0);
-        assert_eq!(sent.0.borrow().last(), Some(&vec![0xF2, 4, 0]), "a seek is a song position");
         sent.take([]);
         run(&mut app, "transport.play", json!({}));
         advance(&mut app, &sent, 2400);
+        assert_eq!(sent.0.borrow()[..2], [vec![0xF2, 4, 0], vec![CONTINUE]]);
         assert_eq!(sent.take([CONTINUE, 0x91, 0x81]), [1, 1, 0]);
         run(&mut app, "transport.stop", json!({}));
         advance(&mut app, &sent, 0);

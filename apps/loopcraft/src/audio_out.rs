@@ -99,7 +99,9 @@ fn stream<T: SizedSample + FromSample<f32>>(
                     clock.render(clock.now(), (out.len() / channels) as f64 / rate.max(1.0), std::mem::take(&mut first));
                     // Never waits: while the interface holds the renderer, the block is a fade to silence.
                     let started = std::time::Instant::now();
-                    callback.fill(&renderer, &mut stereo, || started.elapsed().as_secs_f64());
+                    // What the MIDI output is sent goes out as the frame it falls on is heard.
+                    let heard = started + stamp.playback.checked_duration_since(stamp.callback).unwrap_or(Duration::ZERO);
+                    callback.fill_with_midi(&renderer, &mut stereo, || started.elapsed().as_secs_f64(), to_midi(heard, rate));
                 } else {
                     stereo.fill(0.0);
                 }
@@ -126,6 +128,18 @@ fn stream<T: SizedSample + FromSample<f32>>(
             None,
         )
         .map_err(|e| e.to_string())
+}
+
+/// Hands each message for the MIDI output to it, due `at` frames (at `rate`) after `heard`.
+#[cfg(not(target_os = "freebsd"))]
+fn to_midi(heard: Instant, rate: f64) -> impl FnMut(&loopcraft_audio::midiout::Outgoing) {
+    move |o| crate::midi_out::timed(heard + Duration::from_secs_f64(f64::from(o.at) / rate.max(1.0)), o.message())
+}
+
+/// The FreeBSD build has no MIDI ports.
+#[cfg(target_os = "freebsd")]
+fn to_midi(_: Instant, _: f64) -> impl FnMut(&loopcraft_audio::midiout::Outgoing) {
+    |_| {}
 }
 
 /// The device's own format and channel count, at `rate` when it is asked for and offered.

@@ -24,6 +24,7 @@ pub mod hosted;
 mod impulse;
 mod lofi;
 mod meter;
+pub mod midiout;
 mod monitor;
 mod more;
 mod offline;
@@ -576,6 +577,8 @@ pub struct Renderer {
     live: Option<Live>,
     /// What automation sends installed plugins in the block being rendered ([`Live::sent`]).
     sent: hosted::Sent,
+    /// What goes to a MIDI output port, at its frame ([`midiout`]).
+    midi_out: midiout::MidiOut,
     /// The scratch of a block: a buffer and a sidechain bus per insert, the routing order (in
     /// `waiting`, [`ROUTED`] marks an insert that is in the order) and what the playhead passes.
     mix: Scratch,
@@ -812,6 +815,7 @@ impl Renderer {
             output_insert: None,
             live: None,
             sent: hosted::Sent::default(),
+            midi_out: midiout::MidiOut::new(loopcraft_project::PPQ),
             mix: Scratch::default(),
             peaks: Vec::new(),
             held: Vec::new(),
@@ -1109,6 +1113,29 @@ impl Renderer {
             p.started
         });
         self.gates.clear();
+        self.midi_out.release(0.0);
+    }
+
+    /// What goes to a MIDI output port ([`midiout`]): the notes the song starts and ends, and the
+    /// clock with start, continue, stop and the song position. Switched off, what sounds ends and
+    /// the devices that follow stop.
+    pub fn set_midi_out(&mut self, notes: bool, sync: bool) {
+        let out = &mut self.midi_out;
+        if !notes {
+            out.silence(0.0);
+        }
+        if !sync {
+            out.halt(0.0);
+        }
+        (out.notes, out.sync) = (notes, sync);
+    }
+
+    /// Hands over what the MIDI output is to send, in order, each `at` frames into the last
+    /// [`Renderer::render`] (0 for what came between calls): a host that drains it after each call
+    /// sends each one that many frames after the block's own time. Never allocates.
+    pub fn drain_midi(&mut self, mut send: impl FnMut(&midiout::Outgoing)) {
+        self.midi_out.out.iter().for_each(&mut send);
+        self.midi_out.out.clear();
     }
 
     /// Auditions `audio` from its start, straight to the output; `None` stops it. Returns the
@@ -1620,6 +1647,10 @@ impl Renderer {
 
     fn start(&mut self, channels: &[Channel], e: &Event, at: usize, gate: f64, played: Option<(u32, u8)>, seed: u32) {
         let Some(ch) = channels.get(e.channel) else { return };
+        // The song's notes go to the MIDI output too; one a player holds is theirs, not the song's.
+        if played.is_none() {
+            self.midi_out.note(e.channel, e.key, e.vel, at, gate);
+        }
         self.gate_seq = self.gate_seq.wrapping_add(1);
         let hosted = ch.plugin.kind == PluginKind::HostedInstrument;
         let new = Gate {
@@ -2030,6 +2061,7 @@ impl Renderer {
             && self.pos >= end
         {
             self.playing = false;
+            self.midi_out.halt(0.0);
             return 0;
         }
         // A tempo change keeps held notes and audio clips their length in ticks.
@@ -2052,6 +2084,7 @@ impl Renderer {
             for p in self.pending.iter_mut().filter(|p| p.gate.is_finite()) {
                 p.gate = stretch(p.on, p.on + p.gate) - p.on;
             }
+            self.midi_out.stretch(by);
         }
         self.tps = tps;
         let mut frame = self.lead_frames(frames, tps);
@@ -2079,6 +2112,7 @@ impl Renderer {
             let left = end.map_or(usize::MAX, |e| (((e - self.pos) / tps).ceil() as usize).max(1));
             let n = (frames - frame).min(left);
             let t1 = self.pos + n as f64 * tps;
+            self.midi_out.moved(frame, n, self.pos, tps);
             if self.metronome {
                 self.click(self.pos, t1, frame, tps, None);
             }
@@ -2113,6 +2147,9 @@ impl Renderer {
                     });
                 }
             }
+        }
+        if !self.playing {
+            self.midi_out.halt(frame as f64);
         }
         // A song that has run to its end (it stopped in the block, or stops as the next starts)
         // keeps the tempo it ended at for what rings on after it.
@@ -2192,6 +2229,7 @@ impl Renderer {
         // one after reads its tempo where the playhead lands, plays at it, and hands a hosted
         // plugin a block of its own that starts there.
         let mut rest = out;
+        let mut done = 0;
         loop {
             // A playhead that stands where the loop wraps goes round before its block reads the tempo.
             if self.playing
@@ -2206,7 +2244,12 @@ impl Renderer {
             let frames = rest.len() / 2;
             let n = self.turn(frames);
             let (now, later) = rest.split_at_mut(if n < frames { 2 * n } else { rest.len() });
+            // What the MIDI output is sent is placed from the start of the call ([`midiout`]).
+            (self.midi_out.base, self.midi_out.rendering) = (done, true);
             self.render_block(now);
+            self.midi_out.ended(now.len() / 2);
+            done += now.len() / 2;
+            (self.midi_out.base, self.midi_out.rendering) = (0, false);
             if later.is_empty() {
                 return;
             }
@@ -3182,6 +3225,8 @@ mod tests_live_strikes;
 mod tests_markers;
 #[cfg(test)]
 mod tests_master_pitch;
+#[cfg(test)]
+mod tests_midiout;
 #[cfg(test)]
 mod tests_monitor;
 #[cfg(test)]

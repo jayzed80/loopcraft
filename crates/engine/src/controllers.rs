@@ -254,7 +254,12 @@ pub(crate) fn last_tweaked(s: &Session) -> Result<Target> {
 fn switch(s: &mut Session, p: &Value, pick: fn(&mut Controllers) -> &mut bool) -> Result<Value> {
     let on = pick(&mut s.controllers);
     *on = flag(p, "on").unwrap_or(!*on);
-    Ok(json!({"on": *on}))
+    let on = *on;
+    // The renderer sends the notes and the clock, at their frames: it hears of the switch at once,
+    // so a song started straight after is sent from its first frame.
+    let Switches { midi_output, midi_sync, .. } = s.controllers.switches;
+    s.with_renderer(|r| r.set_midi_out(midi_output, midi_sync));
+    Ok(json!({"on": on}))
 }
 
 /// As [`switch`]; a frame rate given switches it on at that rate.
@@ -612,5 +617,34 @@ mod tests {
         assert_eq!(run(&mut s, "options.midiTimecode", json!({"on": false})), json!({"on": false, "fps": 30}));
         assert!(s.execute("options.midiTimecode", &json!({"fps": 29.97})).is_err());
         assert_eq!(s.inspect()["controllers"]["timecode_fps"], json!(30));
+    }
+
+    #[test]
+    fn the_midi_output_switches_reach_the_renderer_at_once() {
+        let mut s = Session::default();
+        run(&mut s, "transport.tempo", json!({"bpm": 120}));
+        run(&mut s, "note.add", json!({"channel": 0, "start": 3, "key": 60, "len": 96, "vel": 1.0}));
+        run(&mut s, "options.midiOutput", json!({}));
+        run(&mut s, "options.midiSync", json!({"on": true}));
+        run(&mut s, "transport.play", json!({}));
+        let rate = s.with_renderer(|r| r.sample_rate());
+        let mut sent = Vec::new();
+        s.with_renderer(|r| {
+            r.render(&mut vec![0.0; 2 * 4096]);
+            r.drain_midi(|o| sent.push((o.at, o.message().to_vec())));
+        });
+        // From the song's first frame: start and a clock, then the note at its tick (3 of 96 a beat).
+        let frame = (3.0 / 96.0 * 0.5 * f64::from(rate)) as u32;
+        assert_eq!(sent[..2], [(0, vec![0xFA]), (0, vec![0xF8])]);
+        assert!(sent.iter().any(|(at, m)| m == &vec![0x90, 60, 127] && at.abs_diff(frame) <= 1), "{sent:?}");
+        // Switched off: the note ends and the devices that follow stop; then nothing.
+        run(&mut s, "options.midiOutput", json!({"on": false}));
+        run(&mut s, "options.midiSync", json!({"on": false}));
+        let mut after = Vec::new();
+        s.with_renderer(|r| {
+            r.render(&mut vec![0.0; 2 * 4096]);
+            r.drain_midi(|o| after.push(o.message().to_vec()));
+        });
+        assert_eq!(after, [vec![0x80, 60, 0], vec![0xFC]]);
     }
 }
