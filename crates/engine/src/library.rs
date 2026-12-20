@@ -268,7 +268,13 @@ fn list(_: &mut Session, p: &Value) -> Result<Value> {
 fn find_files(query: &str, limit: usize) -> (Vec<Value>, bool) {
     let mut queue: VecDeque<(PathBuf, usize)> = folders().into_iter().map(|f| (PathBuf::from(f), 0)).collect();
     let (mut found, mut budget) = (Vec::new(), MAX_WALK);
+    let mut seen = std::collections::HashSet::new();
     while let Some((dir, depth)) = queue.pop_front() {
+        // A folder reached twice (added inside another added folder, spelled another way, or
+        // through a link) is looked through once, so its files are found once.
+        if !seen.insert(std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())) {
+            continue;
+        }
         // A folder that cannot be read (gone, or not ours to read) has nothing to offer.
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
@@ -414,6 +420,17 @@ mod tests {
         assert!(saw["matches"].as_array().unwrap().iter().any(|m| m["kind"] == "preset" && m["plugin"] == PluginKind::TripleOsc.id()));
         let osc = s.execute("browser.search", &json!({"query": PluginKind::TripleOsc.label()})).unwrap();
         assert!(osc["matches"].as_array().unwrap().iter().any(|m| m["kind"] == "generator"));
+        // A folder added again inside another one, or spelled with a trailing slash, is looked through once.
+        let deep = dir.join("Deep").to_string_lossy().into_owned();
+        for again in [deep.clone(), format!("{path}/")] {
+            s.execute("browser.addFolder", &json!({"path": again})).unwrap();
+        }
+        let found = s.execute("browser.search", &json!({"query": "zebra"})).unwrap();
+        let paths: Vec<_> = found["matches"].as_array().unwrap().iter().filter_map(|m| m["path"].as_str()).collect();
+        assert_eq!(paths.len(), 2, "each file once: {paths:?}");
+        for again in [deep, format!("{path}/")] {
+            s.execute("browser.removeFolder", &json!({"path": again})).unwrap();
+        }
 
         let count = |list: Value| list.as_array().unwrap().iter().filter(|f| *f == wav.as_str()).count();
         assert_eq!(count(s.execute("browser.favorite", &json!({"path": wav})).unwrap()), 1);
