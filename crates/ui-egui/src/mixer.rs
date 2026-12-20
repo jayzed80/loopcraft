@@ -60,11 +60,24 @@ pub struct State {
     shown: (usize, f32),
     /// The highest level each meter has shown since its readout was last clicked (linear gain).
     held: Vec<f32>,
+    /// The session's [`Session::mixer_edits`] the peaks held were taken at.
+    edits: u64,
     /// What is typed into the effect list of an empty slot.
     search: String,
 }
 
 impl State {
+    /// Forgets the peaks held when the mixer tracks may have been renumbered since they were taken,
+    /// by whatever path (a menu, an undo, a script, the control channel): they were other tracks'.
+    /// Says whether it did.
+    pub(crate) fn follow(&mut self, edits: u64) -> bool {
+        let renumbered = std::mem::replace(&mut self.edits, edits) != edits;
+        if renumbered {
+            self.held.clear();
+        }
+        renumbered
+    }
+
     /// Takes this frame's meter levels into the peaks held.
     pub(crate) fn hold(&mut self, meters: &[[f32; 2]]) {
         self.held.resize(meters.len(), 0.0);
@@ -979,6 +992,38 @@ mod tests {
             click(&mut h, &format!("mixer.{target}.send"), Modifiers::NONE);
             assert!(h.state().session.project.mixer[1].sends.iter().any(|s| s.to == target && s.level > 0.0));
         }
+    }
+
+    #[test]
+    fn peaks_held_go_when_the_tracks_are_renumbered_by_any_path() {
+        let mut h = harness();
+        h.state_mut().session.with_renderer(|r| r.render(&mut [0.0; 64]));
+        h.run_steps(1);
+        // Track 2 went over full scale: its readout stays red until it is clicked.
+        let clip = |h: &mut Harness| {
+            let mut levels = vec![[0.0, 0.0]; h.state().session.project.mixer.len()];
+            levels[2] = [1.5, 1.5];
+            h.state_mut().mixer.hold(&levels);
+            h.run_steps(3);
+            assert_eq!(h.state().mixer.held[2], 1.5);
+        };
+        let cleared = |h: &Harness| h.state().mixer.held.iter().all(|peak| *peak == 0.0);
+        clip(&mut h);
+        // An edit that leaves every track in its place keeps it.
+        run(&mut h, "mixer.set", json!({"insert": 1, "volume": 0.5}));
+        assert_eq!(h.state().mixer.held[2], 1.5);
+        // Whatever renumbers the tracks takes it, or it would show on a track that never went over:
+        // a command from outside the mixer (the control channel, a script), an undo, a redo.
+        run(&mut h, "mixer.removeInsert", json!({"insert": 1}));
+        assert!(cleared(&h), "a track deleted");
+        clip(&mut h);
+        h.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(3);
+        assert_eq!(h.state().session.project.mixer.len(), 21, "the delete is undone");
+        assert!(cleared(&h), "the delete undone");
+        clip(&mut h);
+        run(&mut h, "mixer.moveInsert", json!({"insert": 3, "to": 1}));
+        assert!(cleared(&h), "a track moved");
     }
 
     #[test]

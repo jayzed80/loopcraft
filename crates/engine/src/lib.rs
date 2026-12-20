@@ -344,6 +344,9 @@ pub struct Session {
     /// The mixer tracks selected together, whose faders move as one: see [`Session::inserts`].
     /// Positions, so whatever renumbers the tracks ends it.
     pub together: Vec<usize>,
+    /// How many times the mixer tracks may have been renumbered: moved, added or deleted, by an
+    /// undo or redo, or by another project. What a UI keeps by a track's place was another's then.
+    pub(crate) mixer_edits: u64,
     pub song_mode: bool,
     pub metronome: bool,
     /// The region (start, end) in ticks that song-mode playback loops over.
@@ -422,6 +425,7 @@ impl Session {
             channel: 0,
             insert: 0,
             together: Vec::new(),
+            mixer_edits: 0,
             song_mode: false,
             metronome: false,
             loop_range: None,
@@ -652,11 +656,18 @@ impl Session {
         if self.together.contains(&self.insert) { self.together.clone() } else { vec![self.insert] }
     }
 
+    /// Counts the times the mixer tracks may have been renumbered (see [`Session::together`]): a UI
+    /// that keeps something by a track's place forgets it when this changes.
+    pub fn mixer_edits(&self) -> u64 {
+        self.mixer_edits
+    }
+
     /// The mixer tracks went from `before` to the project now by the command `id`: when they may
     /// have been renumbered, those selected together are other tracks now, and the selection ends.
     fn renumbered(&mut self, before: &Project, id: &str) {
         if id == "mixer.moveInsert" || before.mixer.len() != self.project.mixer.len() {
             self.together.clear();
+            self.mixer_edits = self.mixer_edits.wrapping_add(1);
         }
     }
 
@@ -679,6 +690,7 @@ impl Session {
         // The step may hold any number of mixer track moves (a script's), and tracks alike look the
         // same in either order: the tracks selected together may be others now.
         self.together.clear();
+        self.mixer_edits = self.mixer_edits.wrapping_add(1);
         self.dirty = true;
         midiio::forget_places(self);
         self.live.follow_patterns(&|_| None);
@@ -708,6 +720,7 @@ impl Session {
         self.controllers.forget();
         (self.pattern, self.channel, self.insert, self.song_mode, self.loop_range) = (0, 0, 0, false, None);
         self.together.clear();
+        self.mixer_edits = self.mixer_edits.wrapping_add(1);
         // The tool in hand is the user's, not the project's.
         self.view.arrange = self.view.arrange.kept();
         self.view.rack = steps::State::default();

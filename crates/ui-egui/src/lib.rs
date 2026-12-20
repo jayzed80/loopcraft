@@ -2082,6 +2082,10 @@ impl LoopcraftApp {
         let playing = self.heard.playing;
         self.transport = Transport { playing, tick: self.heard.tick };
         (self.lead, self.recording) = (self.heard.lead, self.session.live.armed);
+        // The meters falling back are by place too: renumbered, they would hold the old peaks again.
+        if self.mixer.follow(self.session.mixer_edits()) {
+            self.meters.clear();
+        }
         self.meters.resize(self.heard.peaks.len(), [0.0; 2]);
         // The meters fall back slowly, unless motion is reduced: then they show the level as it is.
         let fall = if t::eases() { 0.86 } else { 0.0 };
