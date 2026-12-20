@@ -11,7 +11,14 @@ use crate::{Error, Result, Session, userpresets};
 
 pub const COMMANDS: &[Command] = &[
     cmd("preset.list", "List presets", "", "", "kind? (plugin id; every kind when omitted): the factory presets, then yours (user: true)", list),
-    cmd("preset.apply", "Load preset", "", "", "name (a factory preset or one of yours), channel? — or — insert?, slot (an effect)", apply),
+    cmd(
+        "preset.apply",
+        "Load preset",
+        "",
+        "",
+        "name (a factory preset or one of yours), kind? (plugin id: refused when the plugin is another), channel? — or — insert?, slot (an effect)",
+        apply,
+    ),
 ];
 
 pub struct Preset {
@@ -626,11 +633,16 @@ pub fn eq_response(plugin: &Plugin, sample_rate: f32) -> impl Fn(f32) -> f32 {
     move |hz| bands.iter().map(|b| b.magnitude_db(hz, sample_rate)).sum()
 }
 
+/// The plugin kind `kind` names, when it is given.
+fn kind_of(p: &Value) -> Result<Option<PluginKind>> {
+    match text(p, "kind") {
+        None => Ok(None),
+        Some(id) => Ok(Some(PluginKind::from_id(id).ok_or_else(|| Error::BadParam(format!("unknown plugin kind '{id}'")))?)),
+    }
+}
+
 fn list(_: &mut Session, p: &Value) -> Result<Value> {
-    let kind = match text(p, "kind") {
-        None => None,
-        Some(id) => Some(PluginKind::from_id(id).ok_or_else(|| Error::BadParam(format!("unknown plugin kind '{id}'")))?),
-    };
+    let kind = kind_of(p)?;
     let wanted = |k: PluginKind| kind.is_none_or(|kind| kind == k);
     let entry = |kind: PluginKind, name: &str, user: bool| json!({"kind": kind.id(), "name": name, "user": user});
     let factory = FACTORY.iter().filter(|pr| wanted(pr.kind)).map(|pr| entry(pr.kind, pr.name, false));
@@ -650,14 +662,25 @@ pub(crate) fn load(plugin: &mut Plugin, name: &str) -> Result<()> {
 
 fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let name = text(p, "name").ok_or_else(|| Error::BadParam("'name' is required".into()))?;
+    // A preset of one plugin is never loaded into another that has one of the same name.
+    let kind = kind_of(p)?;
+    let fits = |plugin: &Plugin| match kind {
+        Some(kind) if kind != plugin.kind => {
+            Err(Error::BadParam(format!("'{name}' is asked for as a preset of {}, and this is {}", kind.label(), plugin.kind.label())))
+        }
+        _ => Ok(()),
+    };
     if p.get("slot").is_some() {
         let (insert, slot) = (index(p, "insert", s.insert)?, index(p, "slot", 0)?);
         let fx =
             s.edit().mixer.get_mut(insert).ok_or_else(|| missing("mixer track", insert))?.effects.get_mut(slot).ok_or_else(|| missing("effect slot", slot))?;
+        fits(&fx.plugin)?;
         load(&mut fx.plugin, name)?;
     } else {
         let channel = index(p, "channel", s.channel)?;
-        load(&mut s.edit().channels.get_mut(channel).ok_or_else(|| missing("channel", channel))?.plugin, name)?;
+        let plugin = &mut s.edit().channels.get_mut(channel).ok_or_else(|| missing("channel", channel))?.plugin;
+        fits(plugin)?;
+        load(plugin, name)?;
     }
     // One of the user's may name a sample the bank does not hold yet.
     Ok(json!({"warnings": s.load_samples()}))
@@ -707,6 +730,17 @@ mod tests {
         assert_eq!(listed.as_array().unwrap().len(), of(PluginKind::Fm).count());
         for bad in [json!({"name": "Hall"}), json!({"insert": 2, "slot": 3, "name": "Slapback"}), json!({}), json!({"channel": 99, "name": "Snare"})] {
             assert!(s.execute("preset.apply", &bad).is_err(), "{bad}");
+        }
+        // Named with its plugin, a preset never goes into another plugin that has one of that name.
+        s.execute("preset.apply", &json!({"insert": 2, "slot": 0, "name": "Slapback", "kind": "delay"})).unwrap();
+        s.execute("mixer.addEffect", &json!({"insert": 2, "kind": "transient-shaper"})).unwrap();
+        let before = s.project.clone();
+        for bad in [
+            json!({"insert": 2, "slot": 1, "name": "Punch", "kind": "compressor"}),
+            json!({"name": "Snare", "kind": "fm"}),
+            json!({"name": "Snare", "kind": "nope"}),
+        ] {
+            assert!(s.execute("preset.apply", &bad).is_err() && s.project == before, "{bad}");
         }
         assert!(s.execute("preset.list", &json!({"kind": "nope"})).is_err());
     }

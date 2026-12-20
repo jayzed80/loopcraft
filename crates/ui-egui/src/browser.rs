@@ -730,13 +730,14 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
             let factory = presets::FACTORY.iter().map(|preset| (preset.kind, preset.name, ""));
             for (kind, name, mark) in factory.chain(own.iter().map(|(kind, name)| (*kind, name.as_str(), "  (yours)"))) {
                 // An instrument's preset goes to the selected channel, an effect's to the first
-                // such effect on the selected mixer track.
+                // such effect on the selected mixer track: never to another plugin with a preset
+                // of that name.
                 let (params, menu) = if kind.is_generator() {
-                    (json!({"name": name}), "Load into selected channel")
+                    (json!({"name": name, "kind": kind.id()}), "Load into selected channel")
                 } else {
                     let effects = project.mixer.get(app.session.insert).map(|insert| &insert.effects);
                     let slot = effects.and_then(|fx| fx.iter().position(|slot| slot.plugin.kind == kind)).unwrap_or(0);
-                    (json!({"name": name, "slot": slot}), "Load into selected mixer track")
+                    (json!({"name": name, "kind": kind.id(), "slot": slot}), "Load into selected mixer track")
                 };
                 let (icon, tint) = look(kind.is_generator());
                 let text = format!("{}: {name}{mark}", kind.label());

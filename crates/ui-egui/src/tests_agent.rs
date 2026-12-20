@@ -1716,3 +1716,44 @@ fn only_a_copy_that_took_something_leaves_text_on_the_clipboard() {
     assert!(marked(&mut rig, "edit.copy"), "Edit ▸ Copy took a note");
     assert!(!rig.app().copied, "the frame put the text there and is done");
 }
+
+#[test]
+fn a_browser_preset_never_loads_into_another_plugin_that_has_one_of_the_same_name() {
+    // A transient shaper and a compressor each have a preset called Punch.
+    let session = || {
+        let mut session = Session::default();
+        session.execute("mixer.addEffect", &json!({"insert": 1, "kind": "transient-shaper"})).unwrap();
+        session.execute("mixer.select", &json!({"insert": 1})).unwrap();
+        session.execute("channel.add", &json!({"kind": "additive"})).unwrap();
+        session
+    };
+    // The parameters of the transient shaper and of the additive synth.
+    let params = |rig: &Rig| {
+        let project = &rig.app().session.project;
+        let synth = &project.channels[rig.app().session.channel].plugin;
+        assert_eq!(synth.kind.id(), "additive");
+        (project.mixer[1].effects[0].plugin.params.clone(), synth.params.clone())
+    };
+    let searched = |query: &str| {
+        let mut rig = rig(session());
+        rig.run("view.browser", json!({"open": true}));
+        rig.click("browser.search");
+        rig.text(query);
+        rig
+    };
+    let mut rig = searched("punch");
+    let before = params(&rig);
+    rig.click("browser.preset.compressor.Punch");
+    assert_eq!(params(&rig), before, "the compressor's Punch went into the transient shaper");
+    assert!(rig.app().status.contains("Compressor"), "{}", rig.app().status);
+    // Its own preset still loads.
+    rig.click("browser.preset.transient-shaper.Punch");
+    assert_ne!(params(&rig).0, before.0, "{}", rig.app().status);
+
+    // The same for an instrument: the FM synth's Bell is not the additive synth's.
+    let mut rig = searched("bell");
+    rig.click("browser.preset.fm.Bell");
+    assert_eq!(params(&rig), before, "the FM synth's Bell went into the additive synth");
+    rig.click("browser.preset.additive.Bell");
+    assert_ne!(params(&rig).1, before.1, "{}", rig.app().status);
+}
