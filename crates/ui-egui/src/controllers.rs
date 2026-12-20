@@ -95,6 +95,7 @@ impl LoopcraftApp {
     /// into a bounded queue (it knows the sample each falls on) when a device needs better.
     pub(crate) fn midi_output(&mut self) {
         let Switches { midi_output, midi_sync, midi_timecode, timecode_fps, .. } = self.session.controllers.switches;
+        let queued = self.session.controllers.take_midi_out();
         let (rolling, tick) = (self.rolling(), self.transport.tick);
         let (was, last) = std::mem::replace(&mut self.controllers.transport, (rolling, tick));
         let (settings, state, session) = (&mut self.settings, &mut self.controllers, &self.session);
@@ -105,6 +106,11 @@ impl LoopcraftApp {
         let (start, end) = (f64::from(start), f64::from(end));
         let timecode = midi_timecode.then(|| Rate::of(timecode_fps));
         settings.midi_cue(Cue { clock: midi_sync, timecode, rolling, tick, bpm: f64::from(project.tempo), wrap: Some((start, end)) });
+        if midi_output {
+            for message in queued {
+                settings.midi_send(&message);
+            }
+        }
         if !midi_output && state.sounding.is_empty() {
             return;
         }

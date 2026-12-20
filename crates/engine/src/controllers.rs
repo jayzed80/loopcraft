@@ -83,6 +83,14 @@ pub const COMMANDS: &[Command] = &[
         "message (start|continue|stop|position|tempo), sixteenths (with position: from the start of the song), bpm (with tempo)",
         clock,
     )),
+    no_history(cmd(
+        "midi.programChange",
+        "MIDI program change",
+        "",
+        "",
+        "program (0–127), channel? (MIDI channel 0–15, default 0), bank_msb? (0–127), bank_lsb? (0–127)",
+        program_change,
+    )),
 ];
 
 /// The Options-menu switches that are remembered between runs.
@@ -136,6 +144,10 @@ pub struct Controllers {
     pub linking: Option<(usize, usize)>,
     /// The tempo last heard from an external clock, once one has been followed.
     pub clock_in: Option<f32>,
+    /// Outgoing MIDI messages queued by commands (such as `midi.programChange`) for the frontend
+    /// to send on the next frame when MIDI output is enabled.
+    #[serde(skip)]
+    midi_outbox: VecDeque<Vec<u8>>,
 }
 
 impl Controllers {
@@ -169,6 +181,11 @@ impl Controllers {
     pub(crate) fn forget(&mut self) {
         (self.last_tweaked, self.learned, self.linking) = (None, None, None);
         self.learning.clear();
+    }
+
+    /// Takes any outgoing MIDI messages queued by commands since the last frame.
+    pub fn take_midi_out(&mut self) -> Vec<Vec<u8>> {
+        self.midi_outbox.drain(..).collect()
     }
 
     fn wait_for(&mut self, target: Target) {
@@ -310,6 +327,35 @@ fn clock(s: &mut Session, p: &Value) -> Result<Value> {
         None => return Err(Error::BadParam("'message' (start|continue|stop|position|tempo) is required".into())),
     }
     Ok(json!({"followed": true}))
+}
+
+fn midi_byte(p: &Value, key: &str, max: u8) -> Result<Option<u8>> {
+    match num(p, key) {
+        None => Ok(None),
+        Some(v) if v.is_finite() && v.fract() == 0.0 && (0.0..=f64::from(max)).contains(&v) => Ok(Some(v as u8)),
+        Some(v) => Err(Error::BadParam(format!("{key} {v} must be an integer in 0..={max}"))),
+    }
+}
+
+/// Queues a MIDI Program Change (with optional Bank Select MSB/LSB) for the hardware output port.
+fn program_change(s: &mut Session, p: &Value) -> Result<Value> {
+    let program = midi_byte(p, "program", 127)?.ok_or_else(|| Error::BadParam("'program' (0–127) is required".into()))?;
+    let channel = midi_byte(p, "channel", 15)?.unwrap_or(0);
+    let bank_msb = midi_byte(p, "bank_msb", 127)?;
+    let bank_lsb = midi_byte(p, "bank_lsb", 127)?;
+    if !s.controllers.switches.midi_output {
+        return Err(Error::BadParam("MIDI output is disabled (enable options.midiOutput first)".into()));
+    }
+    let mut sent = Vec::with_capacity(3);
+    if let Some(msb) = bank_msb {
+        sent.push(vec![0xB0 | channel, 0, msb]);
+    }
+    if let Some(lsb) = bank_lsb {
+        sent.push(vec![0xB0 | channel, 32, lsb]);
+    }
+    sent.push(vec![0xC0 | channel, program]);
+    s.controllers.midi_outbox.extend(sent.iter().cloned());
+    Ok(json!({"channel": channel, "program": program, "bank_msb": bank_msb, "bank_lsb": bank_lsb, "sent": sent}))
 }
 
 fn multilink(s: &mut Session, p: &Value) -> Result<Value> {
@@ -612,5 +658,21 @@ mod tests {
         assert_eq!(run(&mut s, "options.midiTimecode", json!({"on": false})), json!({"on": false, "fps": 30}));
         assert!(s.execute("options.midiTimecode", &json!({"fps": 29.97})).is_err());
         assert_eq!(s.inspect()["controllers"]["timecode_fps"], json!(30));
+    }
+
+    #[test]
+    fn program_change_queues_bank_select_and_program_messages() {
+        let mut s = Session::default();
+        assert!(s.execute("midi.programChange", &json!({"program": 19})).is_err(), "refused while MIDI output is off");
+        run(&mut s, "options.midiOutput", json!({"on": true}));
+        let out = run(&mut s, "midi.programChange", json!({"program": 19}));
+        assert_eq!(out["sent"], json!([[0xC0, 19]]));
+        assert_eq!(s.controllers.take_midi_out(), vec![vec![0xC0, 19]]);
+        let banked = run(&mut s, "midi.programChange", json!({"channel": 2, "bank_msb": 1, "bank_lsb": 3, "program": 0}));
+        assert_eq!(banked["sent"], json!([[0xB2, 0, 1], [0xB2, 32, 3], [0xC2, 0]]));
+        assert_eq!(s.controllers.take_midi_out(), vec![vec![0xB2, 0, 1], vec![0xB2, 32, 3], vec![0xC2, 0]]);
+        for bad in [json!({}), json!({"program": 128}), json!({"program": -1}), json!({"program": 0, "channel": 16})] {
+            assert!(s.execute("midi.programChange", &bad).is_err(), "{bad}");
+        }
     }
 }
