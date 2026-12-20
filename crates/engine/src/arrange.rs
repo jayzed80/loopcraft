@@ -981,7 +981,8 @@ fn place_marker(project: &mut Project, mut marker: Marker, p: &Value) -> Result<
     project.markers.push(marker);
     project.markers.sort_by_key(|m| m.tick);
     project.settle_signatures();
-    Ok(project.markers.iter().position(|m| m.tick == at && (!signature || m.kind == MarkerKind::Signature)))
+    // The sorts keep their order, so the one just put in is the last of those on its tick.
+    Ok(project.markers.iter().rposition(|m| m.tick == at && (!signature || m.kind == MarkerKind::Signature)))
 }
 
 fn marker_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2538,6 +2539,21 @@ mod tests {
         run(&mut s, "marker.remove", json!({"marker": 0}));
         assert!(s.execute("marker.remove", &json!({"marker": 5})).is_err());
         assert_eq!(s.project.markers.len(), 1);
+    }
+
+    #[test]
+    fn a_marker_put_on_another_ones_tick_answers_with_its_own_place() {
+        let mut s = Session::default();
+        run(&mut s, "marker.add", json!({"tick": 384, "name": "A"}));
+        run(&mut s, "marker.add", json!({"tick": 768, "name": "B"}));
+        // Dragged onto B, A answers with where A lies, and the drag goes on with A, not B.
+        let at = run(&mut s, "marker.set", json!({"marker": 0, "tick": 768}))["marker"].clone();
+        assert_eq!(s.project.markers.get(at.as_u64().unwrap_or(9) as usize).map(|m| m.name.as_str()), Some("A"));
+        run(&mut s, "marker.set", json!({"marker": at, "tick": 960}));
+        assert_eq!(s.project.markers.iter().map(|m| (m.tick, m.name.as_str())).collect::<Vec<_>>(), [(768, "B"), (960, "A")]);
+        // So does one added where another lies.
+        let at = run(&mut s, "marker.add", json!({"tick": 768, "name": "C"}))["marker"].clone();
+        assert_eq!(s.project.markers.get(at.as_u64().unwrap_or(9) as usize).map(|m| m.name.as_str()), Some("C"));
     }
 
     #[test]
