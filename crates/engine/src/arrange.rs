@@ -7,7 +7,7 @@ use loopcraft_project::{AudioProps, Clip, ClipSource, MAX_TICK, Marker, MarkerKi
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, channel_ids, cmd, fits_track, flag, index, missing, need, notes_mut, num, rack_full, text, tick, toggle};
+use crate::commands::{Command, channel_ids, cmd, drag_start, fits_track, flag, index, missing, need, notes_mut, num, rack_full, text, tick, toggle};
 use crate::steps::{MANY, each};
 use crate::{COMMANDS as ALL, Error, Result, Session};
 
@@ -981,8 +981,9 @@ fn place_marker(project: &mut Project, mut marker: Marker, p: &Value) -> Result<
     project.markers.push(marker);
     project.markers.sort_by_key(|m| m.tick);
     project.settle_signatures();
-    // The sorts keep their order, so the one just put in is the last of those on its tick.
-    Ok(project.markers.iter().rposition(|m| m.tick == at && (!signature || m.kind == MarkerKind::Signature)))
+    // The sorts keep their order and settling moves only signature markers, so the one just put in
+    // is the last of its sort (signature or not) on its tick.
+    Ok(project.markers.iter().rposition(|m| m.tick == at && (m.kind == MarkerKind::Signature) == signature))
 }
 
 fn marker_add(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1028,10 +1029,13 @@ fn marker_signature(s: &mut Session, p: &Value) -> Result<Value> {
 fn marker_set(s: &mut Session, p: &Value) -> Result<Value> {
     let i = need(p, "marker")? as usize;
     let kind = marker_kind(p)?;
-    let project = s.edit();
-    if i >= project.markers.len() {
+    if i >= s.project.markers.len() {
         return Err(missing("marker", i));
     }
+    let followers = jumps_following(&drag_start(s, "marker.set", p).markers, &s.project.markers, i)
+        .or_else(|| jumps_following(&s.project.markers, &s.project.markers, i))
+        .unwrap_or_default();
+    let project = s.edit();
     // Taken out and put back: the bar line a signature marker goes to is one of the song without it.
     let mut marker = project.markers.remove(i);
     marker.kind = kind.unwrap_or(marker.kind);
@@ -1047,9 +1051,38 @@ fn marker_set(s: &mut Session, p: &Value) -> Result<Value> {
     let placed = place_marker(project, marker, &signature)?;
     // The jumps to it follow it to where it went.
     if let Some(now) = placed.and_then(|i| project.markers.get(i)).map(|m| m.tick).filter(|now| *now != was) {
-        project.markers.iter_mut().filter(|m| m.kind == MarkerKind::Jump && m.to == was).for_each(|m| m.to = now);
+        let mut followers = followers;
+        for jump in project.markers.iter_mut().filter(|m| m.kind == MarkerKind::Jump) {
+            if let Some(k) = followers.iter().position(|f| alike(f, jump)) {
+                followers.swap_remove(k);
+                jump.to = now;
+            }
+        }
     }
     Ok(json!({"marker": placed}))
+}
+
+/// Whether two markers are the same one but for where a jump sends playback.
+fn alike(a: &Marker, b: &Marker) -> bool {
+    (a.tick, a.kind, &a.name, a.numerator, a.denominator) == (b.tick, b.kind, &b.name, b.numerator, b.denominator)
+}
+
+/// The jumps that follow marker `i` of `now` when it moves: those that aimed where it stood in
+/// `start` (where the drag moving it began), so a marker it lands on or passes keeps its own. When
+/// another marker stood there too, the jumps aim at that one and stay. `None` when `start` cannot
+/// tell where the marker stood.
+fn jumps_following(start: &[Marker], now: &[Marker], i: usize) -> Option<Vec<Marker>> {
+    let mut left: Vec<&Marker> = start.iter().collect();
+    for m in now.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, m)| m) {
+        let k = left.iter().position(|o| alike(o, m))?;
+        left.swap_remove(k);
+    }
+    let [origin] = left[..] else { return None };
+    let target = |m: &Marker| m.kind != MarkerKind::Signature;
+    if start.iter().filter(|m| m.tick == origin.tick && target(m)).count() > usize::from(target(origin)) {
+        return Some(Vec::new());
+    }
+    Some(start.iter().filter(|m| m.kind == MarkerKind::Jump && m.to == origin.tick).cloned().collect())
 }
 
 fn marker_remove(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2554,6 +2587,35 @@ mod tests {
         // So does one added where another lies.
         let at = run(&mut s, "marker.add", json!({"tick": 768, "name": "C"}))["marker"].clone();
         assert_eq!(s.project.markers.get(at.as_u64().unwrap_or(9) as usize).map(|m| m.name.as_str()), Some("C"));
+    }
+
+    #[test]
+    fn a_marker_dragged_over_another_takes_only_its_own_jumps() {
+        let mut s = Session::default();
+        run(&mut s, "marker.add", json!({"tick": 384, "name": "A"}));
+        run(&mut s, "marker.add", json!({"tick": 768, "name": "B"}));
+        run(&mut s, "marker.add", json!({"tick": 1536, "name": "to A", "kind": "jump", "to": 384}));
+        run(&mut s, "marker.add", json!({"tick": 1920, "name": "to B", "kind": "jump", "to": 768}));
+        let at = run(&mut s, "marker.set", json!({"marker": 0, "tick": 768, "drag": "marker"}))["marker"].clone();
+        run(&mut s, "marker.set", json!({"marker": at, "tick": 960, "drag": "marker"}));
+        let tick = |s: &Session, name: &str| s.project.markers.iter().find(|m| m.name == name).map(|m| (m.tick, m.to));
+        assert_eq!(tick(&s, "to B").map(|j| j.1), tick(&s, "B").map(|b| b.0));
+        assert_eq!(tick(&s, "to A").map(|j| j.1), tick(&s, "A").map(|a| a.0));
+        assert_ne!(tick(&s, "A"), tick(&s, "B"));
+    }
+
+    #[test]
+    fn a_marker_a_signature_settles_onto_answers_with_its_own_place() {
+        let mut s = Session::default();
+        run(&mut s, "marker.signature", json!({"tick": 384, "numerator": 1, "denominator": 4}));
+        let late = 2_147_483_616;
+        run(&mut s, "marker.signature", json!({"tick": late}));
+        let to = 2_147_483_520;
+        let at = run(&mut s, "marker.set", json!({"marker": 0, "kind": "plain", "name": "A", "tick": to}))["marker"].clone();
+        let placed = s.project.markers.get(at.as_u64().unwrap_or(9) as usize);
+        assert_eq!(placed.map(|m| (m.kind, m.name.as_str(), m.tick)), Some((MarkerKind::Plain, "A", to)));
+        // The later signature settled back onto that same tick: the next bar line is past the song's end.
+        assert!(s.project.markers.iter().any(|m| m.kind == MarkerKind::Signature && m.tick == to && m.tick < late));
     }
 
     #[test]
