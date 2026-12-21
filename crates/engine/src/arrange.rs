@@ -1036,6 +1036,12 @@ fn marker_set(s: &mut Session, p: &Value) -> Result<Value> {
         .or_else(|| jumps_following(&s.project.markers, &s.project.markers, i))
         .unwrap_or_default();
     let project = s.edit();
+    // The jumps that follow are marked (no tick is past `MAX_TICK`) so the sorts cannot lose them.
+    for &j in &followers {
+        if let Some(jump) = project.markers.get_mut(j) {
+            jump.to = FOLLOWING;
+        }
+    }
     // Taken out and put back: the bar line a signature marker goes to is one of the song without it.
     let mut marker = project.markers.remove(i);
     marker.kind = kind.unwrap_or(marker.kind);
@@ -1048,41 +1054,45 @@ fn marker_set(s: &mut Session, p: &Value) -> Result<Value> {
     // What is typed for a signature marker is its signature ("7/8").
     let typed = p.get("name").filter(|_| marker.kind == MarkerKind::Signature);
     let signature = json!({"numerator": p.get("numerator"), "denominator": p.get("denominator"), "name": typed});
+    if followers.contains(&i) && marker.kind == MarkerKind::Jump && p.get("to").is_none() {
+        marker.to = FOLLOWING;
+    }
     let placed = place_marker(project, marker, &signature)?;
     // The jumps to it follow it to where it went.
-    if let Some(now) = placed.and_then(|i| project.markers.get(i)).map(|m| m.tick).filter(|now| *now != was) {
-        let mut followers = followers;
-        for jump in project.markers.iter_mut().filter(|m| m.kind == MarkerKind::Jump) {
-            if let Some(k) = followers.iter().position(|f| alike(f, jump)) {
-                followers.swap_remove(k);
-                jump.to = now;
-            }
-        }
+    let now = placed.and_then(|i| project.markers.get(i)).map_or(was, |m| m.tick);
+    for jump in project.markers.iter_mut().filter(|m| m.to == FOLLOWING) {
+        jump.to = now;
     }
     Ok(json!({"marker": placed}))
 }
+
+/// Where a jump that follows the marker being moved aims while it moves.
+const FOLLOWING: Tick = Tick::MAX;
 
 /// Whether two markers are the same one but for where a jump sends playback.
 fn alike(a: &Marker, b: &Marker) -> bool {
     (a.tick, a.kind, &a.name, a.numerator, a.denominator) == (b.tick, b.kind, &b.name, b.numerator, b.denominator)
 }
 
-/// The jumps that follow marker `i` of `now` when it moves: those that aimed where it stood in
-/// `start` (where the drag moving it began), so a marker it lands on or passes keeps its own. When
-/// another marker stood there too, the jumps aim at that one and stay. `None` when `start` cannot
-/// tell where the marker stood.
-fn jumps_following(start: &[Marker], now: &[Marker], i: usize) -> Option<Vec<Marker>> {
+/// The indices in `now` of the jumps that follow marker `i` when it moves (`i` itself when it is a
+/// jump to itself): those that aimed where it stood in `start` (where the drag moving it began), so
+/// a marker it lands on or passes keeps its own. When another marker stood there too, the jumps aim
+/// at that one and stay. `None` when `start` cannot tell where the marker stood.
+fn jumps_following(start: &[Marker], now: &[Marker], i: usize) -> Option<Vec<usize>> {
     let mut left: Vec<&Marker> = start.iter().collect();
-    for m in now.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, m)| m) {
+    let mut matched = Vec::new();
+    for (j, m) in now.iter().enumerate().filter(|(j, _)| *j != i) {
+        // In order, so markers that look the same pair up as they stand.
         let k = left.iter().position(|o| alike(o, m))?;
-        left.swap_remove(k);
+        matched.push((j, left.remove(k)));
     }
     let [origin] = left[..] else { return None };
     let target = |m: &Marker| m.kind != MarkerKind::Signature;
     if start.iter().filter(|m| m.tick == origin.tick && target(m)).count() > usize::from(target(origin)) {
         return Some(Vec::new());
     }
-    Some(start.iter().filter(|m| m.kind == MarkerKind::Jump && m.to == origin.tick).cloned().collect())
+    let follows = |m: &Marker| m.kind == MarkerKind::Jump && m.to == origin.tick;
+    Some(matched.into_iter().filter(|(_, m)| follows(m)).map(|(j, _)| j).chain(follows(origin).then_some(i)).collect())
 }
 
 fn marker_remove(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2602,6 +2612,41 @@ mod tests {
         assert_eq!(tick(&s, "to B").map(|j| j.1), tick(&s, "B").map(|b| b.0));
         assert_eq!(tick(&s, "to A").map(|j| j.1), tick(&s, "A").map(|a| a.0));
         assert_ne!(tick(&s, "A"), tick(&s, "B"));
+    }
+
+    #[test]
+    fn jumps_that_look_alike_keep_their_own_targets_when_one_moves() {
+        let mut s = Session::default();
+        run(&mut s, "marker.add", json!({"tick": 384, "name": "A"}));
+        run(&mut s, "marker.add", json!({"tick": 768, "name": "B"}));
+        run(&mut s, "marker.add", json!({"tick": 1536, "name": "back", "kind": "jump", "to": 768}));
+        run(&mut s, "marker.add", json!({"tick": 1536, "name": "back", "kind": "jump", "to": 384}));
+        run(&mut s, "marker.set", json!({"marker": 0, "tick": 960}));
+        let targets = |s: &Session| s.project.markers.iter().filter(|m| m.kind == MarkerKind::Jump).map(|m| m.to).collect::<Vec<_>>();
+        assert_eq!(targets(&s), [768, 960]);
+        // The same through a drag that crosses B.
+        let mut s = Session::default();
+        run(&mut s, "marker.add", json!({"tick": 384, "name": "A"}));
+        run(&mut s, "marker.add", json!({"tick": 768, "name": "B"}));
+        run(&mut s, "marker.add", json!({"tick": 1536, "name": "back", "kind": "jump", "to": 768}));
+        run(&mut s, "marker.add", json!({"tick": 1536, "name": "back", "kind": "jump", "to": 384}));
+        let at = run(&mut s, "marker.set", json!({"marker": 0, "tick": 768, "drag": "marker"}))["marker"].clone();
+        run(&mut s, "marker.set", json!({"marker": at, "tick": 960, "drag": "marker"}));
+        assert_eq!(targets(&s), [768, 960]);
+    }
+
+    #[test]
+    fn a_jump_to_itself_still_aims_at_itself_when_it_moves() {
+        let mut s = Session::default();
+        run(&mut s, "marker.add", json!({"tick": 384, "name": "loop", "kind": "jump", "to": 384}));
+        run(&mut s, "marker.set", json!({"marker": 0, "tick": 960}));
+        assert_eq!(s.project.markers.iter().map(|m| (m.tick, m.to)).collect::<Vec<_>>(), [(960, 960)]);
+        let at = run(&mut s, "marker.set", json!({"marker": 0, "tick": 1152, "drag": "marker"}))["marker"].clone();
+        run(&mut s, "marker.set", json!({"marker": at, "tick": 1344, "drag": "marker"}));
+        assert_eq!(s.project.markers.iter().map(|m| (m.tick, m.to)).collect::<Vec<_>>(), [(1344, 1344)]);
+        // A target typed with the move is the one it keeps.
+        run(&mut s, "marker.set", json!({"marker": 0, "tick": 1536, "to": 96}));
+        assert_eq!(s.project.markers.iter().map(|m| (m.tick, m.to)).collect::<Vec<_>>(), [(1536, 96)]);
     }
 
     #[test]
