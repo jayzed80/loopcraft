@@ -528,6 +528,9 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
 struct PresetSearch {
     query: String,
     at: usize,
+    /// How far the rows were scrolled last frame and how tall their view was.
+    top: f32,
+    view: f32,
 }
 
 /// The SoundFont Player's preset list: a button that drops down the presets the player reaches,
@@ -543,11 +546,14 @@ fn preset_list(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, channel: u
     let near = widgets::button_face(p, rect, &resp, t::BUTTON(), false);
     p.text(rect.center() - vec2(6.0, 0.0), Align2::CENTER_CENTER, "Presets", font(12.0), t::TEXT());
     widgets::caret(p, rect.right_center() - vec2(9.0, 0.0), widgets::mix(t::TEXT_DIM(), t::ACCENT(), near));
-    let current = plugin.get(soundfont::PRESET).round() as usize;
+    // The preset the player plays: the knob held to the font's last preset, as playback holds it.
+    let current = (plugin.get(soundfont::PRESET).round() as usize).min(sf.presets.len().saturating_sub(1));
     let (kept, field) = (egui::Id::unique((id, "kept")), egui::Id::unique((id, "search")));
     let opening = resp.clicked();
     let mut picked = None;
-    egui::Popup::menu(&resp).id(egui::Id::unique((id, "list"))).show(|ui| {
+    // A click in the search field (to move the caret or select) keeps the list open.
+    let popup = egui::Popup::menu(&resp).id(egui::Id::unique((id, "list"))).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    popup.show(|ui| {
         ui.set_min_width(260.0);
         let mut st: PresetSearch = if opening { PresetSearch::default() } else { ui.data(|d| d.get_temp(kept)).unwrap_or_default() };
         // The keys the list walks with are taken before the field sees them.
@@ -584,24 +590,45 @@ fn preset_list(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, channel: u
         if found.is_empty() {
             ui.label(egui::RichText::new("No preset matches").font(font(12.0)).color(t::TEXT_DIM()));
         }
-        egui::ScrollArea::vertical().id_salt((id, "rows")).max_height(320.0).show_rows(ui, widgets::MENU_ROW_H, found.len(), |ui, range| {
+        const ROWS_H: f32 = 320.0;
+        let mut area = egui::ScrollArea::vertical().id_salt((id, "rows")).max_height(ROWS_H);
+        if walked {
+            // Only the rows in view are built, so the row the keys reach is scrolled to by its place.
+            let stride = widgets::MENU_ROW_H + ui.spacing().item_spacing.y;
+            let view = if st.view > 0.0 { st.view } else { ROWS_H };
+            let (row_top, row_bottom) = (st.at as f32 * stride, st.at as f32 * stride + widgets::MENU_ROW_H);
+            let top = if row_top < st.top {
+                row_top
+            } else if row_bottom > st.top + view {
+                row_bottom - view
+            } else {
+                st.top
+            };
+            area = area.vertical_scroll_offset(top.max(0.0));
+        }
+        let mut active = None;
+        let rows = area.show_rows(ui, widgets::MENU_ROW_H, found.len(), |ui, range| {
             for k in range {
                 let Some(&(n, preset)) = found.get(k) else { continue };
                 let label = format!("{}  {}", loopcraft_engine::sfpresets::number(preset), preset.name);
                 let row =
                     ui.push_id(n, |ui| widgets::menu_row(ui, widgets::MenuRow::new(label).mark(widgets::Mark::Radio(n == current)), Sense::click())).inner;
                 app.register_in(ui, &format!("{id}.{n}"), row.rect);
+                widgets::access(app, ui, row.id, |node| node.set_selected(k == st.at));
                 if k == st.at {
                     ui.painter().rect_stroke(row.rect, 3.0, Stroke::new(1.0, t::ACCENT()), egui::StrokeKind::Inside);
-                    if walked {
-                        row.scroll_to_me(None);
-                    }
+                    active = Some(row.id);
                 }
                 if row.clicked() {
                     picked = Some(n);
                 }
             }
         });
+        (st.top, st.view) = (rows.state.clamped_offset().y, rows.inner_rect.height());
+        // The search field keeps the keyboard; a screen reader follows the row the keys are on.
+        if let Some(row) = active {
+            widgets::access(app, ui, edit.id, |node| node.set_active_descendant(row.accesskit_id()));
+        }
         if picked.is_some() || key == Some(Key::Escape) {
             ui.close();
         }
@@ -1597,5 +1624,57 @@ mod tests {
         assert_eq!(get(&rig), 1.0);
         rig.run("edit.undo", json!({}));
         assert_eq!(get(&rig), 2.0);
+    }
+
+    #[test]
+    fn the_preset_list_stays_open_reveals_the_keyed_row_and_marks_what_plays() {
+        use loopcraft_dsp::{Preset, SoundFont};
+        let mut session = loopcraft_engine::Session::default();
+        let presets = (0..60).map(|n| Preset { name: format!("Sound {n}"), bank: 0, program: n, regions: Vec::new() }).collect();
+        session.add_soundfont("long.sf2", SoundFont { name: "Long".into(), presets, ..SoundFont::default() });
+        session.execute("channel.add", &json!({"kind": "sound-font", "sample": "long.sf2"})).unwrap();
+        let (channel, id) = (session.channel, session.project.channels[session.channel].id);
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
+        rig.frames(3);
+        let list = format!("plugin.Channel({channel}).fontPresets");
+        let row = |n: usize| format!("{list}.{n}");
+        let get = |rig: &crate::rig::Rig| rig.app().session.project.channels[channel].plugin.get(soundfont::PRESET);
+        // A click in the search field keeps the list open, and typing still narrows it.
+        rig.click(&list);
+        rig.frames(2);
+        rig.text("sound");
+        rig.frames(2);
+        rig.click(&format!("{list}.search"));
+        rig.frames(2);
+        assert!(rig.has(&row(0)) && rig.has(&format!("{list}.search")), "the list closed on a click in its field");
+        // (Wherever the click left the caret, an x makes a word no preset has.)
+        rig.text("x");
+        rig.frames(2);
+        assert!(rig.has(&format!("{list}.search")) && !rig.has(&row(0)), "the edit did not reach the open list");
+        rig.key("Escape");
+        rig.frames(2);
+        // End reaches a row far below the view and scrolls it into sight; Home goes back to the top.
+        rig.click(&list);
+        rig.frames(2);
+        rig.key("End");
+        rig.frames(3);
+        assert!(rig.has(&row(59)) && !rig.has(&row(0)), "End left the last row out of sight");
+        rig.key("Home");
+        rig.frames(3);
+        assert!(rig.has(&row(0)) && !rig.has(&row(59)), "Home left the first row out of sight");
+        rig.key("End");
+        rig.frames(3);
+        rig.key("Enter");
+        rig.frames(2);
+        assert_eq!(get(&rig), 59.0);
+        // A knob past a short font's last preset plays the last one: the list starts on it.
+        rig.run("channel.param", json!({"channel": channel, "param": "preset", "value": 200}));
+        rig.click(&list);
+        rig.frames(3);
+        assert!(rig.has(&row(59)), "the list did not open on the preset that plays");
+        rig.key("Enter");
+        rig.frames(2);
+        assert_eq!(get(&rig), 59.0);
     }
 }
