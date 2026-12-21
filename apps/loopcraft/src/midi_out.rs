@@ -8,22 +8,58 @@
 //! as close to its frame as the system's timers wake it (well under a millisecond on Linux and
 //! macOS, about a millisecond on Windows). The time code has a thread of its own: told where the
 //! transport is once a frame, it times it itself (`loopcraft_midi::sync::Master`).
+//!
+//! Each message is for the port open when it was handed over: one still waiting when another
+//! port is chosen is not sent to the new one, and the old one is sent a note off for each note it
+//! still sounds before it is closed. A full queue drops note ons and the clock, never a note's end.
 
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use loopcraft_audio::midiout::MAX_OUTGOING;
 
-/// A message from the audio callback and the moment it is due.
+/// A message from the audio callback, the moment it is due, and the port it is for ([`OPENED`]).
 struct Timed {
     due: Instant,
     bytes: [u8; 3],
     len: usize,
+    port: u64,
+}
+
+impl Timed {
+    fn message(&self) -> &[u8] {
+        &self.bytes[..self.len.min(3)]
+    }
 }
 
 /// To the thread that sends what the audio callback hands over; set by the first output made.
 static LANE: OnceLock<SyncSender<Timed>> = OnceLock::new();
+/// Messages handed to the lane and not yet taken by its thread.
+static QUEUED: AtomicUsize = AtomicUsize::new(0);
+/// How many ports have been opened: the one open now is the last.
+static OPENED: AtomicU64 = AtomicU64::new(0);
+
+/// Room kept, in the lane and in what waits, for note offs and stop: as many as notes can sound.
+const RESERVE: usize = 256;
+
+/// Whether `message` lets go of something a device already heard: a note off (or a note on at
+/// velocity 0), or stop.
+fn releases(message: &[u8]) -> bool {
+    match message {
+        [status, ..] if status & 0xF0 == 0x80 => true,
+        [status, _, 0] if status & 0xF0 == 0x90 => true,
+        [0xFC, ..] => true,
+        _ => false,
+    }
+}
+
+/// Whether `message` is taken where `held` are held of `cap`: releases to the last place, the rest
+/// only while the reserve is left free.
+fn admit(held: usize, cap: usize, message: &[u8]) -> bool {
+    held < if releases(message) { cap } else { cap.saturating_sub(RESERVE) }
+}
 
 /// From the audio callback: `message` (three bytes at most) goes out at `due`. Never waits: with
 /// no output made, or the lane full, it is dropped.
@@ -31,32 +67,60 @@ pub fn timed(due: Instant, message: &[u8]) {
     let mut bytes = [0; 3];
     let len = message.len().min(3);
     bytes[..len].copy_from_slice(&message[..len]);
-    if let Some(lane) = LANE.get() {
-        let _ = lane.try_send(Timed { due, bytes, len });
+    let Some(lane) = LANE.get() else { return };
+    if !admit(QUEUED.fetch_add(1, Ordering::AcqRel), MAX_OUTGOING, message)
+        || lane.try_send(Timed { due, bytes, len, port: OPENED.load(Ordering::Acquire) }).is_err()
+    {
+        taken();
     }
+}
+
+/// One message fewer in the lane. (Each is counted before it is handed over, so this never goes below 0.)
+fn taken() {
+    QUEUED.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// Most messages kept waiting for their moment; more are dropped.
 const MAX_WAITING: usize = 4 * MAX_OUTGOING;
 
-/// The thread that holds each message until it is due, then sends it: in the order they are due,
-/// and those due at once in the order they came.
-fn lane(port: &Port, timed: &Receiver<Timed>) {
-    let mut waiting: Vec<Timed> = Vec::new();
-    loop {
-        let now = Instant::now();
-        waiting.sort_by_key(|t| t.due);
-        let due = waiting.partition_point(|t| t.due <= now);
-        for t in waiting.drain(..due) {
-            send(port, &t.bytes[..t.len]);
+/// What the lane holds until it is due.
+#[derive(Default)]
+struct Waiting(Vec<Timed>);
+
+impl Waiting {
+    /// Keeps `t` if there is room for it ([`admit`]).
+    fn take(&mut self, t: Timed) {
+        if admit(self.0.len(), MAX_WAITING, t.message()) {
+            self.0.push(t);
         }
-        let next = match waiting.first() {
-            Some(first) => timed.recv_timeout(first.due.saturating_duration_since(now)),
+    }
+
+    /// Sends what is due by `now`: in the order they are due, and those due at once in the order
+    /// they came. Answers when the next one is due.
+    fn send(&mut self, now: Instant, mut send: impl FnMut(&Timed)) -> Option<Instant> {
+        self.0.sort_by_key(|t| t.due);
+        let due = self.0.partition_point(|t| t.due <= now);
+        self.0.drain(..due).for_each(|t| send(&t));
+        self.0.first().map(|t| t.due)
+    }
+}
+
+/// The thread that holds each message until it is due, then sends it to the port it is for.
+fn lane(port: &Port, timed: &Receiver<Timed>) {
+    let mut waiting = Waiting::default();
+    loop {
+        let next = waiting.send(Instant::now(), |t| send_to(port, Some(t.port), t.message()));
+        // Sending takes time: the wait is from after it.
+        let next = match next {
+            Some(due) => timed.recv_timeout(due.saturating_duration_since(Instant::now())),
             None => timed.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match next {
-            Ok(t) if waiting.len() < MAX_WAITING => waiting.push(t),
-            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(t) => {
+                taken();
+                waiting.take(t);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
     }
@@ -67,8 +131,27 @@ use loopcraft_project::PPQ;
 use loopcraft_ui_egui::midi::MidiOutputHost;
 use midir::{MidiOutput, MidiOutputConnection};
 
-/// The open port, shared with the sync thread; dropping the connection closes it.
-type Port = Arc<Mutex<Option<MidiOutputConnection>>>;
+/// Where the messages go: a port, or a test's stand-in.
+trait Sink: Send {
+    fn send(&mut self, message: &[u8]);
+}
+
+impl Sink for MidiOutputConnection {
+    fn send(&mut self, message: &[u8]) {
+        // A port that was unplugged mid-song drops what is sent to it: the song plays on.
+        let _ = MidiOutputConnection::send(self, message);
+    }
+}
+
+/// The open port: which one it is ([`OPENED`]), and the notes it sounds (a bit a key, by channel).
+struct Open {
+    sink: Box<dyn Sink>,
+    number: u64,
+    sounding: [u128; 16],
+}
+
+/// The open port, shared with the sync thread and the lane; dropping the connection closes it.
+type Port = Arc<Mutex<Option<Open>>>;
 
 pub struct MidirOut {
     port: Port,
@@ -102,10 +185,37 @@ fn client() -> Result<MidiOutput, String> {
 }
 
 fn send(port: &Port, message: &[u8]) {
-    // A port that was unplugged mid-song drops what is sent to it: the song plays on.
-    if let Some(port) = port.lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
-        let _ = port.send(message);
+    send_to(port, None, message);
+}
+
+/// Sends `message` to the open port if it is port `number` (any, for `None`), and notes what it sounds.
+fn send_to(port: &Port, number: Option<u64>, message: &[u8]) {
+    let mut open = port.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(open) = open.as_mut().filter(|open| number.is_none_or(|n| n == open.number)) else { return };
+    if let [status, key, vel] = *message
+        && matches!(status & 0xF0, 0x80 | 0x90)
+    {
+        let (channel, bit) = (usize::from(status & 0x0F), 1u128 << (key & 0x7F));
+        if let Some(keys) = open.sounding.get_mut(channel) {
+            *keys = if status & 0xF0 == 0x90 && vel > 0 { *keys | bit } else { *keys & !bit };
+        }
     }
+    open.sink.send(message);
+}
+
+/// Closes the open port, after a note off for each note it still sounds, and opens `sink` (none
+/// for no port) in its place: what was handed over for the old one is not sent to it.
+fn switch(port: &Port, sink: Option<Box<dyn Sink>>) {
+    let mut open = port.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(mut old) = open.take() {
+        for (channel, keys) in (0u8..).zip(old.sounding) {
+            for key in (0u8..128).filter(|key| keys & (1u128 << key) != 0) {
+                old.sink.send(&[0x80 | channel, key, 0]);
+            }
+        }
+    }
+    let number = OPENED.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    *open = sink.map(|sink| Open { sink, number, sounding: [0; 16] });
 }
 
 /// The sync thread: asleep until a cue says there is something to time, then awake every
@@ -136,14 +246,14 @@ impl MidiOutputHost for MidirOut {
     }
 
     fn open(&mut self, name: &str) -> Result<(), String> {
-        let mut open = self.port.lock().unwrap_or_else(PoisonError::into_inner);
-        *open = None;
+        switch(&self.port, None);
         if name.is_empty() {
             return Ok(());
         }
         let client = client()?;
         let Some(port) = client.ports().into_iter().find(|port| client.port_name(port).is_ok_and(|n| n == name)) else { return Ok(()) };
-        *open = Some(client.connect(&port, "loopcraft-out").map_err(|e| format!("{name}: {e}"))?);
+        let connection = client.connect(&port, "loopcraft-out").map_err(|e| format!("{name}: {e}"))?;
+        switch(&self.port, Some(Box::new(connection)));
         Ok(())
     }
 
@@ -158,5 +268,57 @@ impl MidiOutputHost for MidirOut {
             let _ = tx.send((cue, Instant::now()));
         }
         self.syncing = syncing;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A device that keeps what it is sent.
+    struct Fake(Arc<Mutex<Vec<Vec<u8>>>>);
+
+    impl Sink for Fake {
+        fn send(&mut self, message: &[u8]) {
+            self.0.lock().unwrap().push(message.to_vec());
+        }
+    }
+
+    fn timed(due: Instant, message: &[u8], port: u64) -> Timed {
+        let mut bytes = [0; 3];
+        bytes[..message.len()].copy_from_slice(message);
+        Timed { due, bytes, len: message.len(), port }
+    }
+
+    #[test]
+    fn a_full_queue_still_takes_the_end_of_a_note() {
+        let now = Instant::now();
+        let mut waiting = Waiting::default();
+        for _ in 0..MAX_WAITING {
+            waiting.take(timed(now, &[0x90, 60, 100], 0));
+        }
+        let ons = waiting.0.len();
+        waiting.take(timed(now, &[0x90, 61, 100], 0));
+        waiting.take(timed(now, &[0x80, 60, 0], 0));
+        waiting.take(timed(now, &[0xFC], 0));
+        assert_eq!(waiting.0.len(), ons + 2);
+        let mut sent = Vec::new();
+        waiting.send(now, |t| sent.push(t.message().to_vec()));
+        assert_eq!(sent[ons..], [vec![0x80, 60, 0], vec![0xFC]]);
+    }
+
+    #[test]
+    fn a_message_goes_only_to_the_port_it_was_for_and_the_old_one_is_let_go() {
+        let (a, b) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let port = Port::default();
+        switch(&port, Some(Box::new(Fake(a.clone()))));
+        let first = OPENED.load(Ordering::Acquire);
+        send_to(&port, Some(first), &[0x91, 60, 100]);
+        switch(&port, Some(Box::new(Fake(b.clone()))));
+        // Still waiting for the old port when the new one opened: its end and a later note go nowhere new.
+        send_to(&port, Some(first), &[0x81, 60, 0]);
+        send_to(&port, Some(first), &[0x91, 62, 100]);
+        assert_eq!(*a.lock().unwrap(), [vec![0x91, 60, 100], vec![0x81, 60, 0]]);
+        assert!(b.lock().unwrap().is_empty());
     }
 }
