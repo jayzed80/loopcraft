@@ -1025,6 +1025,9 @@ impl Session {
         self.record_audio = prefs.record_audio;
         self.record = prefs.record;
         self.controllers.switches = prefs.controllers;
+        // The renderer sends the MIDI notes and clock: it hears of the switches before it renders again.
+        let (notes, sync) = (prefs.controllers.midi_output, prefs.controllers.midi_sync);
+        self.with_renderer(|r| r.set_midi_out(notes, sync));
         store(Some(prefs.clone().clamped()));
         self.sync();
     }

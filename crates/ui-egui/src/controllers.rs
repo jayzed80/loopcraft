@@ -63,7 +63,7 @@ impl LoopcraftApp {
         let mut late = Vec::new();
         self.session.with_renderer(|r| {
             r.set_midi_out(midi_output, midi_sync);
-            r.drain_midi(|o| late.push(o.message().to_vec()));
+            r.drain_midi_unheard(|o| late.push(o.message().to_vec()));
         });
         for message in late {
             self.settings.midi_send(&message);

@@ -668,4 +668,19 @@ mod tests {
         });
         assert_eq!(after, [vec![0x80, 60, 0], vec![0xFC]]);
     }
+
+    #[test]
+    fn midi_output_preferences_reach_the_renderer_before_it_renders() {
+        let mut s = Session::default();
+        run(&mut s, "note.add", json!({"channel": 0, "start": 0, "key": 60, "len": 96, "vel": 1.0}));
+        run(&mut s, "options.set", json!({"midi_output": true, "midi_sync": true}));
+        run(&mut s, "transport.play", json!({}));
+        let mut sent = Vec::new();
+        s.with_renderer(|r| {
+            r.render(&mut vec![0.0; 2 * 512]);
+            r.drain_midi(|o| sent.push(o.message().to_vec()));
+        });
+        run(&mut s, "options.set", json!({"midi_output": false, "midi_sync": false}));
+        assert!(sent.contains(&vec![0xFA]) && sent.contains(&vec![0x90, 60, 127]), "{sent:?}");
+    }
 }
