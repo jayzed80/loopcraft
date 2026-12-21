@@ -129,11 +129,15 @@ pub fn show_windows(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect
         if let Some((_, at)) = stood.iter().find(|(moved, _)| *moved == target) {
             window = window.current_pos(*at);
         }
+        if app.plugin_raise == Some(target) {
+            ctx.move_to_top(egui::LayerId::new(egui::Order::Middle, window_id(target)));
+        }
         window.show(ctx, |ui| editor(app, ui, &project, place, plugin));
         if !open || app.escaped(ctx, window_id(target)) {
             app.plugin_windows.retain(|w| *w != target);
         }
     }
+    app.plugin_raise = None;
 }
 
 /// The egui id of a plugin's editor window.
@@ -327,7 +331,13 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
             ),
             _ => ("Sample", "a sample", "Sample: click to load an audio file"),
         };
-        let resp = widgets::hit(app, ui, &format!("{tag}.sample"), wave, Sense::click(), tip);
+        // Keep the file name clickable above a loaded SoundFont's preset selector.
+        let loaded = match plugin.kind {
+            PluginKind::SoundFont => app.session.soundfont(&plugin.sample).filter(|sf| !sf.presets.is_empty()).cloned(),
+            _ => None,
+        };
+        let load = if loaded.is_some() { wave.with_max_y(wave.top() + 24.0) } else { wave };
+        let resp = widgets::hit(app, ui, &format!("{tag}.sample"), load, Sense::click(), tip);
         widgets::lcd(&p, wave, "", 10.0, t::TEXT(), Align2::LEFT_TOP);
         // An audio file from the browser, let go over an effect's display, becomes its file.
         if let Place::Effect(insert, slot) = target
@@ -339,11 +349,9 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
         }
         let inner = wave.shrink(3.0);
         let shown = if plugin.kind == PluginKind::SoundFont {
-            app.session.soundfont(&plugin.sample).map(|sf| {
-                // The preset the knob picks: its place in the file and its name.
-                let index = (plugin.get(soundfont::PRESET).round() as usize).min(sf.presets.len().saturating_sub(1));
-                let name = sf.preset(index).map_or("", |preset| preset.name.as_str());
-                p.text(wave.center(), Align2::CENTER_CENTER, format!("{} / {}  {name}", index + 1, sf.presets.len()), t::display(13.0), t::TEXT());
+            loaded.map(|sf| {
+                let selector = inner.with_min_y(load.bottom());
+                soundfont_picker(app, ui, selector, &format!("{tag}.instrument"), target, plugin, &sf);
             })
         } else {
             // A response the reverb cannot play is not drawn as if it played: the hint says so.
@@ -511,6 +519,52 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
             app.exec("channel.settings", json!({"channel": index, field.desc.id: v, "drag": app.drag_key(&id)}));
         }
     }
+}
+
+/// A SoundFont's own instruments, in the same order as the preset knob. Bank and program
+/// distinguish instruments with the same name.
+fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, target: Place, plugin: &Plugin, sf: &loopcraft_dsp::SoundFont) {
+    let Some(d) = plugin.kind.params().get(soundfont::PRESET) else { return };
+    let count = sf.presets.len();
+    let knob = plugin.get(soundfont::PRESET);
+    let current = (knob.round() as usize).min(count.saturating_sub(1));
+    let Some(preset) = sf.preset(current) else { return };
+    let label = |p: &loopcraft_dsp::Preset| format!("{} ({}:{})", p.name, p.bank, p.program);
+    let value = format!("{} / {count}  {}", current + 1, label(preset));
+    let resp = widgets::hit(app, ui, id, rect, Sense::click(), "SoundFont preset: choose an instrument by name, bank and program");
+    widgets::button_face(ui.painter(), rect, &resp, t::BUTTON(), false);
+    widgets::label(ui.painter(), rect.shrink2(vec2(18.0, 0.0)), &format!("SoundFont preset  {value}"), t::BODY, t::TEXT());
+    widgets::caret(ui.painter(), rect.right_center() - vec2(10.0, 0.0), t::TEXT());
+    let limit = d.max as usize + 1;
+    let menu = egui::Popup::menu(&resp).show(|ui| {
+        // Use up Escape here before the player window checks it too.
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            ui.close();
+            resp.request_focus();
+            return;
+        }
+        if count > limit {
+            ui.label(format!("The player can select the first {limit} presets"));
+        }
+        widgets::menu_scroll(ui, id, |ui| {
+            for (i, preset) in sf.presets.iter().take(limit).enumerate() {
+                let name = label(preset);
+                let row = widgets::MenuRow::new(name.as_str()).mark(widgets::Mark::Radio(i == current));
+                if widgets::menu_entry(app, ui, id, &i.to_string(), &name, row, true) && knob != i as f32 {
+                    // Omit the drag key so each choice is its own undo step.
+                    let (command, mut params) = param_command(target);
+                    params["param"] = json!(d.id);
+                    params["value"] = json!(i);
+                    app.exec(command, params);
+                }
+            }
+        });
+    });
+    widgets::access(app, ui, resp.id, |node| {
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.set_expanded(menu.is_some_and(|m| !m.response.should_close()));
+        node.set_value(value);
+    });
 }
 
 /// The channel an Envelope Controller listens to, in a cell of its grid: a selector that shows
@@ -1075,6 +1129,67 @@ impl LoopcraftApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_soundfont_player_picks_a_named_preset_with_the_keyboard() {
+        use crate::rig::Rig;
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut session = loopcraft_engine::Session::default();
+        let presets = [0, 8].map(|bank| loopcraft_dsp::Preset { name: "Piano".into(), bank, program: 5, regions: Vec::new() });
+        session.add_soundfont("keys.sf2", loopcraft_dsp::SoundFont { presets: presets.into(), ..Default::default() });
+        session.execute("channel.add", &json!({"kind": "sound-font", "sample": "keys.sf2"})).unwrap();
+        let (channel, id) = (session.channel, session.project.channels[session.channel].id);
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
+        rig.frames(3);
+        let tag = format!("plugin.Channel({channel})");
+        let current = |rig: &Rig| rig.app().session.project.channels[channel].plugin.get(soundfont::PRESET);
+        assert!(rig.has(&format!("{tag}.preset")) && rig.has(&format!("{tag}.sample")));
+        rig.h.get_by_role_and_label(Role::Button, "SoundFont preset").focus();
+        rig.frames(3);
+        let press = |rig: &mut Rig, key| {
+            rig.h.key_press_modifiers(Modifiers::NONE, key);
+            rig.frames(8);
+        };
+        press(&mut rig, Key::Enter);
+        assert_eq!(rig.h.get_by_label("SoundFont preset").accesskit_node().data().is_expanded(), Some(true));
+        assert!(rig.h.get_by_label("Piano (0:5)").accesskit_node().is_focused());
+        press(&mut rig, Key::ArrowDown);
+        assert!(rig.h.get_by_label("Piano (8:5)").accesskit_node().is_focused());
+        press(&mut rig, Key::Escape);
+        let selector = rig.h.get_by_role_and_label(Role::Button, "SoundFont preset").accesskit_node();
+        assert!(selector.is_focused());
+        assert_eq!(selector.data().is_expanded(), Some(false));
+        assert_eq!(current(&rig), 0.0);
+        press(&mut rig, Key::Enter);
+        press(&mut rig, Key::ArrowDown);
+        press(&mut rig, Key::Enter);
+        assert_eq!(current(&rig), 1.0);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(current(&rig), 0.0);
+    }
+
+    #[test]
+    fn a_channel_click_brings_its_open_editor_back_in_front_of_the_floating_rack() {
+        use crate::rig::Rig;
+        let mut session = loopcraft_engine::Session::default();
+        session.execute("channel.add", &json!({"kind": "triple-osc"})).unwrap();
+        session.execute("view.layout", &json!({"tiled": false})).unwrap();
+        session.execute("view.arrange", &json!({})).unwrap();
+        let mut rig = Rig::windows(session, 1.0 / 60.0, |app| app);
+        let id = rig.app().session.project.channels[0].id;
+        let editor = window_id(PluginTarget::Channel(id));
+        let front = |rig: &Rig| rig.h.ctx.memory(|m| m.layer_ids().filter(|l| l.order == egui::Order::Middle).last().map(|l| l.id));
+        rig.click("rack.0.name");
+        assert_eq!((rig.app().plugin_windows.as_slice(), front(&rig)), ([PluginTarget::Channel(id)].as_slice(), Some(editor)));
+        // A press on the rack brings the rack in front of the editor, which stays open behind it.
+        rig.click("panel.channelRack.titlebar");
+        assert!(rig.app().plugin_windows.len() == 1 && front(&rig) != Some(editor));
+        // The channel clicked again: its editor comes back in front.
+        rig.click("rack.0.name");
+        assert_eq!((rig.app().plugin_windows.as_slice(), front(&rig)), ([PluginTarget::Channel(id)].as_slice(), Some(editor)));
+    }
 
     #[test]
     fn an_envelope_controllers_channel_is_picked_from_the_rack_by_name() {

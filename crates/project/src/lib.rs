@@ -249,6 +249,9 @@ pub struct AudioProps {
     pub curve_out: FadeCurve,
     /// How many times as long the clip plays its sample, at the pitch it has (1 = as it is).
     pub stretch: f32,
+    /// When stretched, change speed and pitch together (tape-style resampling) instead of
+    /// preserving pitch.
+    pub resample: bool,
     /// The clip's own pitch, in semitones and cents. An unstretched clip is repitched by playing
     /// its sample faster or slower, so what it plays gets shorter or longer; a stretched one, or
     /// one that keeps its length, keeps its length.
@@ -264,6 +267,10 @@ pub struct AudioProps {
     /// Whether this automation placement has its own length. Absent in older files and on other clip types.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automation_trimmed: Option<bool>,
+    /// Source ticks of the last jump and the first tick added for it. They
+    /// differ when part of that step already fit in the placement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation_tail: Option<(Tick, Tick)>,
 }
 
 impl Default for AudioProps {
@@ -277,11 +284,13 @@ impl Default for AudioProps {
             curve_in,
             curve_out,
             stretch: 1.0,
+            resample: false,
             transpose: 0.0,
             fine: 0.0,
             keep_length: false,
             frozen: 0,
             automation_trimmed: None,
+            automation_tail: None,
         }
     }
 }
@@ -703,6 +712,19 @@ impl Clip {
         self.start.saturating_add(self.len)
     }
 
+    /// Where the automatically added part of a final step yields to other clips.
+    /// Slicing changes the offset, but keeps the original source ticks.
+    pub fn automation_tail_start(&self, project: &Project) -> Option<Tick> {
+        let (jump, added) = self.audio.automation_tail?;
+        let limit = self.offset.saturating_add(self.len);
+        if limit > jump.saturating_add(STEP) {
+            return None;
+        }
+        let bar = project.bar_len_at(self.start.saturating_sub(self.offset));
+        let tail = added.max(jump).max(bar);
+        (tail < limit).then(|| self.start.saturating_add(tail.saturating_sub(self.offset)))
+    }
+
     /// A clip a frozen track's audio stands for: muted and out of sight until the track is unfrozen.
     pub fn frozen_original(&self) -> bool {
         self.audio.frozen != 0 && self.source != ClipSource::Audio { channel: self.audio.frozen }
@@ -854,11 +876,13 @@ impl Default for EffectSlot {
     }
 }
 
-/// Whether every mixer track of `a` and `b` holds the same effects in the same order, as the
+/// Whether `a` and `b` hold the same tracks and effects in the same order, as the
 /// renderer knows them ([`EffectSlot::instance`]): where projects that compare equal still differ
 /// for it (a copy and its original moved past each other, a paste over its like).
 pub fn same_effects(a: &Project, b: &Project) -> bool {
-    let same = |x: &Insert, y: &Insert| x.effects.len() == y.effects.len() && x.effects.iter().zip(&y.effects).all(|(s, t)| s.instance == t.instance);
+    let same = |x: &Insert, y: &Insert| {
+        x.instance == y.instance && x.effects.len() == y.effects.len() && x.effects.iter().zip(&y.effects).all(|(s, t)| s.instance == t.instance)
+    };
     a.mixer.len() == b.mixer.len() && a.mixer.iter().zip(&b.mixer).all(|(x, y)| same(x, y))
 }
 
@@ -880,9 +904,12 @@ pub struct Send {
     pub sidechain: bool,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Insert {
+    /// The same track through mixer edits and undo. Like an effect instance, this is never saved.
+    #[serde(skip, default = "next_instance")]
+    pub instance: u64,
     pub name: String,
     pub color: Rgb,
     /// Linear gain; 1.0 = 0 dB.
@@ -900,9 +927,30 @@ pub struct Insert {
     pub sends: Vec<Send>,
 }
 
+impl PartialEq for Insert {
+    fn eq(&self, other: &Self) -> bool {
+        let Insert { instance: _, name, color, volume, pan, invert, width, muted, solo, effects, to_master, sends } = self;
+        (name, color, volume, pan, invert, width, muted, solo, effects, to_master, sends)
+            == (
+                &other.name,
+                &other.color,
+                &other.volume,
+                &other.pan,
+                &other.invert,
+                &other.width,
+                &other.muted,
+                &other.solo,
+                &other.effects,
+                &other.to_master,
+                &other.sends,
+            )
+    }
+}
+
 impl Default for Insert {
     fn default() -> Self {
         Insert {
+            instance: next_instance(),
             name: String::new(),
             color: [86, 98, 108],
             volume: 1.0,
@@ -1023,7 +1071,7 @@ impl Default for Project {
             automation: Vec::new(),
             markers: Vec::new(),
             info: ProjectInfo::default(),
-            mixer: vec![Insert::default(); DEFAULT_INSERTS],
+            mixer: (0..DEFAULT_INSERTS).map(|_| Insert::default()).collect(),
             controllers: Vec::new(),
             surface: Vec::new(),
             arrangements: vec![Arrangement { name: "Arrangement 1".into(), ..Arrangement::default() }],

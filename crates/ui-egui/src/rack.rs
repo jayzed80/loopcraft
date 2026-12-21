@@ -12,7 +12,7 @@ use loopcraft_engine::{Session, prefs, steps};
 use loopcraft_project::{ClipSource, Note, PluginKind, Project, ROOT_KEY, STEP, drum_pads};
 use serde_json::json;
 
-use crate::focus::Cell;
+use crate::focus::{self, Cell};
 use crate::midi::MidiNote;
 use crate::theme as t;
 use crate::widgets::{self, Icon};
@@ -128,6 +128,37 @@ impl Graph {
             Graph::Pitch => (frac * 48.0 - 24.0).round(),
         }
     }
+
+    /// The values the bar holds, where an arrow goes to the next one: a semitone, a tick.
+    fn choices(self) -> Option<usize> {
+        match self {
+            Graph::Pitch => Some(48),
+            Graph::Shift => Some(STEP as usize),
+            Graph::Velocity | Graph::Pan => None,
+        }
+    }
+
+    /// Where the bar rests, as a fraction of its height: a new step's value.
+    fn rest(self) -> f32 {
+        match self {
+            Graph::Velocity => Note::default().vel,
+            Graph::Pan | Graph::Pitch => 0.5,
+            Graph::Shift => 0.0,
+        }
+    }
+
+    /// A height on the bar as a screen reader tells it.
+    fn reading(self, frac: f32) -> String {
+        let value = self.value(frac);
+        match self {
+            Graph::Velocity => format!("{:.0}%", value * 100.0),
+            Graph::Pan if (value * 100.0).round() == 0.0 => "Centre".into(),
+            Graph::Pan => format!("{:.0}% {}", value.abs() * 100.0, if value < 0.0 { "left" } else { "right" }),
+            Graph::Pitch if value.abs() == 1.0 => format!("{value:+} semitone"),
+            Graph::Pitch => format!("{value:+} semitones"),
+            Graph::Shift => format!("{:.0}% of a step late", value * 100.0),
+        }
+    }
 }
 
 /// A held pointer button, for gestures that paint across a group of controls (the step buttons,
@@ -227,11 +258,14 @@ pub(crate) fn release(app: &mut LoopcraftApp, port: &str, note: MidiNote) -> boo
     note.vel == 0
 }
 
-/// Ends every note the rack preview holds: the MIDI inputs were connected again, and the key-up
+/// Ends preview notes on ports outside the retained set: the MIDI inputs were connected again, and the key-up
 /// of a key held through that may never come (its device was unplugged, or another took its name).
-pub(crate) fn release_all(app: &mut LoopcraftApp) {
+pub(crate) fn release_except(app: &mut LoopcraftApp, kept: &std::collections::BTreeSet<String>) {
     // Keep the key's route until its key-up or next strike, even after its voice has ended.
     for i in 0..app.previewed.len() {
+        if kept.contains(&*app.previewed[i].port) {
+            continue;
+        }
         let note = app.previewed[i].note.take();
         let_go(app, note);
     }
@@ -250,7 +284,7 @@ pub(crate) fn midi(app: &mut LoopcraftApp, port: &Arc<str>, note: MidiNote) -> b
     let target = preview_channel(&app.session, note.key).and_then(|channel| Some((channel, app.session.project.channels.get(channel)?.id)));
     // Each held note of a channel is let go by a hold of its own.
     let note_of = target.and_then(|(channel, id)| {
-        let hold = (128..=u8::MAX).find(|hold| !app.previewed.iter().any(|p| p.note == Some((id, *hold))))?;
+        let hold = (128..crate::piano::PREVIEW_HOLD).find(|hold| !app.previewed.iter().any(|p| p.note == Some((id, *hold))))?;
         Some((channel, id, hold))
     });
     if let Some((channel, _, hold)) = note_of {
@@ -822,15 +856,32 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         let notes = ch.map_or(&no_notes, |ch| notes_of(ch.id));
         for step in 0..steps {
             let r = Rect::from_min_max(pos2(rect.left() + beats.x(step), strip.top()), pos2(rect.left() + beats.x(step) + 13.0, strip.bottom()));
-            let resp =
-                widgets::hit(app, ui, &format!("rack.graph.bar{step}"), r, Sense::click(), "Graph: click or drag across the bars to set each step's value");
+            let note = steps::in_cell(notes, step).and_then(|at| notes.get(at));
+            // A column with no note has nothing to turn, so it takes no Tab stop; a sweep may still begin on it.
+            let sense = if note.is_some() { Sense::click() } else { Sense::CLICK };
+            let resp = widgets::hit(app, ui, &format!("rack.graph.bar{step}"), r, sense, "Graph: click or drag across the bars to set each step's value");
             widgets::sunken(&p, r, 2.0, t::INSET_DARK());
             let inner = r.shrink(2.0);
             if graph_kind.bipolar() {
                 p.line_segment([inner.left_center(), inner.right_center()], t::line(t::TEXT_DIM().gamma_multiply(0.45)));
             }
-            let Some(note) = steps::in_cell(notes, step).and_then(|at| notes.get(at)) else { continue };
+            // A bar is a slider named by its step, which the arrows turn as they turn a knob.
+            widgets::access(app, ui, resp.id, |node| {
+                node.set_label(format!("{label}, step {}", step + 1));
+                match note.map(|n| graph_kind.frac(n)) {
+                    Some(frac) => focus::slider(node, frac, Some(graph_kind.reading(frac))),
+                    None => node.set_role(egui::accesskit::Role::Label),
+                }
+            });
+            let Some(note) = note else { continue };
             let frac = graph_kind.frac(note);
+            let nudged = app.focus.nudge(ui, &resp).map(|nudge| {
+                let to = nudge.of(frac, graph_kind.rest());
+                match (nudge, graph_kind.choices()) {
+                    (focus::Nudge::By(_), Some(choices)) if to != frac => (frac + (to - frac).signum() / choices as f32).clamp(0.0, 1.0),
+                    _ => to,
+                }
+            });
             let (y, base) = (inner.bottom() - frac * inner.height(), if graph_kind.bipolar() { inner.center().y } else { inner.bottom() });
             let color = widgets::tint(if beats.alt(step) { t::STEP_B_ON() } else { t::STEP_A_ON() }, 0.2 * widgets::hover(&p, &resp));
             p.rect_filled(Rect::from_two_pos(pos2(inner.left(), base), pos2(inner.right(), y)), 0.0, color.gamma_multiply(0.55));
@@ -843,7 +894,7 @@ pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
             // Only the column counts, so a sweep above or below the strip pins the value.
             let painted = press.filter(|d| !d.secondary && d.began_on(ui, "rack.bars", &resp));
             let at = painted.and_then(|d| d.crossing(r.x_range())).or_else(|| resp.clicked().then(|| resp.interact_pointer_pos()).flatten().map(|at| at.y));
-            let value = at.map(|y| graph_kind.value(((inner.bottom() - y) / inner.height()).clamp(0.0, 1.0)));
+            let value = nudged.or_else(|| at.map(|y| ((inner.bottom() - y) / inner.height()).clamp(0.0, 1.0))).map(|frac| graph_kind.value(frac));
             if let Some(value) = value.filter(|v| (v - graph_kind.value(frac)).abs() > 1e-4) {
                 let mut params = json!({"channel": channel, "step": step, "drag": painted.map(|d| d.key("bars"))});
                 params[param] = json!(value);
@@ -1333,5 +1384,53 @@ mod tests {
         let project = &rig.app().session.project;
         let kit = &project.channels[last - 1].plugin;
         assert!(project.channels.len() == last && kit.kind == PluginKind::DrumPads && kit.samples[..2] == ["kick", "snare"], "{}", rig.app().status);
+    }
+
+    #[test]
+    fn the_graph_editors_bars_are_sliders_named_by_their_step_that_the_arrows_turn() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+        let mut session = Session::default();
+        for step in [0, 2] {
+            session.execute("channel.step", &json!({"channel": 0, "step": step, "on": true})).unwrap();
+        }
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        let graph = egui::Id::unique("rack.graph");
+        rig.h.ctx.data_mut(|d| d.insert_temp(graph, true));
+        rig.frames(4);
+        let notes = |rig: &crate::rig::Rig| {
+            let s = &rig.app().session;
+            s.project.patterns[0].notes[&s.project.channels[0].id].iter().map(|n| ((n.vel * 100.0).round(), n.key)).collect::<Vec<_>>()
+        };
+        let undo = |rig: &crate::rig::Rig| rig.app().session.history().0.len();
+        let bar = rig.h.get_by_role_and_label(Role::Slider, "Velocity, step 3");
+        assert_eq!(bar.value().as_deref(), Some("78%"));
+        bar.focus();
+        rig.frames(3);
+        let before = undo(&rig);
+        for key in [egui::Key::ArrowUp, egui::Key::ArrowUp] {
+            rig.h.key_press(key);
+            rig.frames(4);
+        }
+        assert_eq!((notes(&rig), undo(&rig) - before), (vec![(78.0, ROOT_KEY), (80.0, ROOT_KEY)], 2), "a step's velocity, an undo step a key");
+        assert_eq!(rig.h.get_by_role_and_label(Role::Slider, "Velocity, step 3").value().as_deref(), Some("80%"));
+
+        // Tab goes from one note's bar to the next, over the empty columns between them.
+        rig.h.get_by_role_and_label(Role::Slider, "Velocity, step 1").focus();
+        rig.frames(3);
+        rig.h.key_press(egui::Key::Tab);
+        rig.frames(3);
+        assert!(rig.h.get_by_role_and_label(Role::Slider, "Velocity, step 3").is_focused(), "Tab skips the empty step 2");
+        assert!(rig.h.query_by_role_and_label(Role::Button, "Velocity, step 2").is_none(), "an empty column is no control");
+
+        // A pitch goes a semitone a key, however small a hundredth of the bar is.
+        rig.h.ctx.data_mut(|d| d.insert_temp(graph, Graph::Pitch));
+        rig.frames(4);
+        rig.h.get_by_role_and_label(Role::Slider, "Pitch, step 1").focus();
+        rig.frames(3);
+        rig.h.key_press(egui::Key::ArrowUp);
+        rig.frames(4);
+        assert_eq!(notes(&rig), [(78.0, ROOT_KEY + 1), (80.0, ROOT_KEY)]);
+        assert_eq!(rig.h.get_by_role_and_label(Role::Slider, "Pitch, step 1").value().as_deref(), Some("+1 semitone"));
     }
 }

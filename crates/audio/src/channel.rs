@@ -86,7 +86,13 @@ pub fn start(ch: &Channel, start: Tick, swing: f64, ms: f64) -> f64 {
     (f64::from(start) + swung + f64::from(s.offset()) * ms).max(0.0)
 }
 
-/// The written starts a note of `ch` can have to play in `[a, b)` ticks as [`start`] has it: a
+/// Swing and early notes belong where they sound. A positive channel delay can
+/// ring out past the end of the piece the note was written in.
+pub fn placement_tick(ch: &Channel, written: Tick, onset: f64) -> f64 {
+    if ch.settings.offset() > 0.0 { f64::from(written).min(onset) } else { onset }
+}
+
+/// The written starts a note of `ch` can have to play in `[a, b)` ticks or ring out past `b`: a
 /// range that leaves out no such note (it is wider by a tick each way than the swing and the
 /// offset make it), for telling the notes far from a block without working out where each plays.
 pub fn near(ch: &Channel, a: f64, b: f64, swing: f64, ms: f64) -> std::ops::RangeInclusive<Tick> {
@@ -97,7 +103,7 @@ pub fn near(ch: &Channel, a: f64, b: f64, swing: f64, ms: f64) -> std::ops::Rang
     }
     // A note that would play before the song starts plays at its start: from there, any early note is near.
     let from = if a <= 0.0 { 0.0 } else { (a - shift - late - 1.0).floor().max(0.0) };
-    let to = (b - shift + late + 1.0).ceil().max(0.0);
+    let to = (b - shift.min(0.0) + late + 1.0).ceil().max(0.0);
     // (The casts saturate: a bound past the last tick is the last tick.)
     from as Tick..=to as Tick
 }

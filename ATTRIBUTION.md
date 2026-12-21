@@ -106,6 +106,7 @@ Nothing here was traced, sampled or copied from another product.
 | Knobs, LEDs, faders, meters, step buttons, piano keys | `crates/ui-egui/src/widgets.rs`, panel modules | Painted with egui primitives |
 | Colour scheme | `crates/ui-egui/src/theme.rs` | Our own palette in three themes (cool slate with a violet accent, dark, light) |
 | Drum sounds (kick, snare, clap, hats, tom) | `crates/audio/src/voice.rs` | Synthesised from sine sweeps and filtered noise; no samples |
+| Metronome sounds (Beep, Wood, Cowbell, Tick) | `crates/audio/src/lib.rs` (`ClickSound`) | Original synthesised tones for playback and count-in |
 | Demo song "First Light" | `crates/engine/src/demo.rs` | Original composition, written as code; plays only LoopCraft's synthesised instruments |
 | Demo songs "After Hours", "Rainy Window" and "Tide Pools" | `crates/engine/src/songs.rs` | Original compositions, written as code; they play only LoopCraft's synthesised instruments |
 | Starter templates | `crates/engine/src/templates.rs` | Original project layouts, written as code; two come with one bar of drums written for them |

@@ -2435,6 +2435,7 @@ version = "0.1.1"
 dependencies = [
  "loopcraft-dsp",
  "loopcraft-project",
+ "serde",
 ]
 
 [[package]]

@@ -31,6 +31,7 @@ use loopcraft_project::{ChannelSettings, PluginKind, Project};
 use serde_json::{Map, Value, json};
 
 mod formats;
+mod pattern_transpose;
 mod regressions;
 /// The SoundFont writer of `loopcraft-audiofile`'s tests: the one encoder the crate does not export.
 #[path = "../../../audiofile/src/sf2_fixture.rs"]

@@ -111,7 +111,7 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, project: &Project, grid
     let channels: Vec<String> = std::iter::once("MIDI pads: off".to_string()).chain((1..=16).map(|c| format!("MIDI pads: ch {c}"))).collect();
     let names: Vec<&str> = channels.iter().map(String::as_str).collect();
     let at = perform.midi.map_or(0, |c| usize::from(c) + 1);
-    let hint = "The MIDI channel whose notes launch the pads: from C2 (note 36) on, eight to a track";
+    let hint = "The MIDI channel whose notes launch the pads: from C3 (note 36) on, eight to a track";
     if let Some(channel) = widgets::dropdown(app, ui, "perform.midi", next(126.0), names.get(at).copied().unwrap_or_default(), &names, Some(at), hint) {
         asked.push(("perform.midi", json!({"channel": channel})));
     }

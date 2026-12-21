@@ -25,8 +25,9 @@ recording was checked against a scripted clock; what needs a device was not.
 
   ![The Touch controller: a four by four grid of pads beside a two-octave piano keyboard](images/touch-controller.png)
 
-- **MIDI keyboards**: switch the port on under **Options ▸ MIDI settings**. Its notes play the
-  selected channel, and the keyboard plays like an instrument:
+- **MIDI keyboards**: when you plug in a keyboard while LoopCraft is running, choose **Enable** on
+  the notification that names it. You can also switch its port on under **Options ▸ MIDI settings**.
+  Its notes play the selected channel, and the keyboard plays like an instrument:
   - **Velocity**: beside each port, a curve for how hard its notes play. **Soft** makes light
     touches louder, **Hard** asks for a firmer strike, **Fixed** plays every note at one velocity;
     the percentage is how far the curve bends (or that one velocity). **Custom** follows points you
@@ -99,7 +100,7 @@ Options that change how a take is made, all in the Options menu:
 
 | Option | What it does |
 |---|---|
-| Metronome (<kbd>Ctrl</kbd>+<kbd>M</kbd>) | A click on every beat while playing |
+| Metronome (<kbd>Ctrl</kbd>+<kbd>M</kbd>) | A click on every beat while playing, higher on the first beat of a bar. Right-click the toolbar metronome or open Settings ▸ General ▸ Metronome sound to choose Beep, Wood, Cowbell or Tick for playback and count-in |
 | Recording precount | Recording starts after a count-in of one to four bars (right-click the switch in the top bar to choose how many) |
 | Start on input | The song waits; the first note or sound starts it. With Record off, the first note starts playback and is not written |
 | Blend recorded notes | On: new notes join what the pattern holds. Off: the pass replaces what it plays over |
@@ -139,9 +140,13 @@ take away without writing a file.
   with none, the loop region) is kept, placed at its start. Start the song before it to hear a
   run-up: that part is not kept.
 - **Takes:** with a loop region set and **Loop record** on, every time the song goes round the loop
-  makes a take of its own, all on the same track, grouped, and all muted but the last. A clip's
+  makes a take of its own, all on the same track, grouped, and all muted but the last. With no loop
+  region or loop marker, a song with an End marker goes round the whole song, and each pass through
+  it is a take the same way. A clip's
   menu then has **Use this take**, **Use next take**, **Use previous take** and **Delete other
-  takes**; the take that plays is drawn on top. With Loop record off only the first pass is kept.
+  takes**; the take that plays is drawn on top. With Loop record off, a loop region or loop marker
+  keeps only its first pass, while going round the whole song keeps the recording whole as one
+  clip, as does a song with no End marker, which plays on.
   A sliver of a pass after the last wrap (under a quarter of a second) is not kept; at most the
   last 32 passes are.
 

@@ -41,6 +41,8 @@ Each row is a channel: one instrument. From left to right:
 Select a channel and click **Graph editor**. A bar appears under each lit step. Click in a bar, or
 drag across the bars, to set the value. The box at the left chooses what the bars edit: **Velocity**,
 **Pan**, **Pitch** (semitones from the root key) or **Shift** (how late in the step the note plays).
+From the keyboard each bar is a slider: <kbd>↑</kbd> <kbd>↓</kbd> change it (a semitone or a tick
+at a time for Pitch and Shift), as they turn a knob.
 
 ![The graph editor open under the rows, showing the velocity of the selected channel's steps](images/channel-rack-graph.png)
 

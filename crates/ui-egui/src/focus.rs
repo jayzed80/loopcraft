@@ -1429,6 +1429,48 @@ mod tests {
         assert!(at(&rig) == first && shown(&rig, &first), "{}", at(&rig));
     }
 
+    /// A 1024 × 600 window at 200 %: the main menus taller than the window scroll, so that their
+    /// last entry is reached by keys and by the wheel.
+    #[test]
+    fn a_window_too_short_for_a_main_menu_still_reaches_its_last_entry() {
+        use serde_json::json;
+        let mut session = Session::default();
+        session.view.browser = false;
+        crate::rig::tiled(&mut session);
+        let mut rig = Rig::sized(session, 1.0 / 60.0, egui::vec2(512.0, 300.0), 2.0, |app| app);
+        let none = Modifiers::NONE;
+        let shown = |rig: &Rig, id: &str| {
+            let app = rig.app();
+            app.last_widgets.iter().rposition(|(w, _)| w == id).is_some_and(|n| !app.last_clipped.contains(&n)) && rig.rect(id).bottom() <= 300.0
+        };
+        for menu in ["menu.file", "menu.view", "menu.tools", "menu.help"] {
+            press(&mut rig, none, Key::F10);
+            while at(&rig) != menu {
+                press(&mut rig, none, Key::ArrowRight);
+            }
+            press(&mut rig, none, Key::ArrowDown);
+            let first = at(&rig);
+            // By keys: End goes to the last entry, which the window is too short to show unscrolled.
+            press(&mut rig, none, Key::End);
+            let last = at(&rig);
+            assert!(last != first && shown(&rig, &last), "{menu}: the keys bring {last} into sight");
+            press(&mut rig, none, Key::Home);
+            assert!(at(&rig) == first && shown(&rig, &first) && !shown(&rig, &last), "{menu} is taller than the window");
+            // By the wheel over the menu.
+            let over = rig.rect(&first).center();
+            for _ in 0..30 {
+                if shown(&rig, &last) {
+                    break;
+                }
+                rig.send("ui.scroll", json!({"x": over.x, "y": over.y, "dy": -60.0}));
+                rig.frames(4);
+            }
+            assert!(shown(&rig, &last), "{menu}: the wheel brings {last} into sight");
+            press(&mut rig, none, Key::Escape);
+            press(&mut rig, none, Key::Escape);
+        }
+    }
+
     #[test]
     fn the_menu_bar_is_opened_walked_and_left_by_keys() {
         let mut rig = rig();

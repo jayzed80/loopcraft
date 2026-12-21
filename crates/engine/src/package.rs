@@ -37,7 +37,7 @@ const PROJECT_ENTRY: &str = "project.loopproj";
 /// Where a package keeps its samples. Only entries below it are ever unpacked.
 const SAMPLES: &str = "samples/";
 // A stored entry can take as much memory as the package while its checksum is checked.
-const MAX_PACKAGE_BYTES: u64 = 256 << 20;
+pub(crate) const MAX_PACKAGE_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -499,7 +499,7 @@ fn read_package(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
+pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let path = path_of(p)?;
     let io = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
     let bytes = read_package(Path::new(path), limit).map_err(|e| io(&e))?;
@@ -619,6 +619,17 @@ mod tests {
         assert_eq!(without_paths(&t.project), without_paths(&before));
         let (original, reopened) = (render(&s), render(&t));
         assert!(original.peak() > 0.1 && original == reopened, "the audio is identical");
+        // File ▸ Open takes the package too, over another project: untitled, and the same audio plays.
+        let mut u = Session::default();
+        run(&mut u, "channel.step", json!({"step": 3}));
+        run(&mut u, "file.open", json!({"path": zip_path}));
+        assert!(u.path.is_none() && !u.dirty && !u.can_undo() && render(&u) == original);
+        // A project saved under a `.zip` name is no package: it reopens as the project it is.
+        let named = dir.join("named.zip");
+        run(&mut u, "file.saveAs", json!({"path": named.to_str().unwrap()}));
+        let mut v = Session::default();
+        run(&mut v, "file.open", json!({"path": named.to_str().unwrap()}));
+        assert!(*v.project == *u.project && v.path.as_deref() == named.to_str());
 
         // A sample that can't be found is reported and left out; the rest still exports.
         let missing = dir.join("missing.wav");
@@ -804,6 +815,9 @@ mod tests {
         }
         assert!(s.execute("file.openZip", &json!({"path": dir.join("nowhere.zip").to_str().unwrap()})).is_err());
         assert!(s.execute("file.openZip", &json!({})).is_err());
+        // File ▸ Open reports a package without a project the same way and keeps the open one.
+        assert!(s.execute("file.open", &json!({"path": dir.join("no project.zip").to_str().unwrap()})).is_err());
+        assert!(*s.project == *before && s.can_undo());
         // Nothing was unpacked, inside or outside the folder.
         let files = |d: &Path| std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert!(files(&dir).iter().all(|f| f.ends_with(".zip")), "{:?}", files(&dir));

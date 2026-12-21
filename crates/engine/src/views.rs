@@ -84,14 +84,25 @@ pub struct Tools {
     pub exit: bool,
 }
 
+/// The narrowest cell of the playlist's Line grid, in points: a beat at the usual zoom, an eighth one too.
+pub const PLAYLIST_LINE_PX: f32 = 7.0;
+
 /// What edits in the playlist and the piano roll snap to (the toolbar's Snap display).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Snap {
-    /// Each editor's own grid: steps in the piano roll, beats in the playlist.
+    /// Each editor's own grid, which follows its zoom (see [`Snap::line`]): steps in the piano
+    /// roll and beats in the playlist at their usual zoom, finer zoomed in, coarser zoomed out.
     #[default]
     Auto,
+    SixthStep,
+    QuarterStep,
+    ThirdStep,
+    HalfStep,
     Step,
+    SixthBeat,
+    QuarterBeat,
+    ThirdBeat,
     HalfBeat,
     Beat,
     Bar,
@@ -102,7 +113,14 @@ impl Snap {
     pub fn label(self) -> &'static str {
         match self {
             Snap::Auto => "Line",
+            Snap::SixthStep => "1/6 step",
+            Snap::QuarterStep => "1/4 step",
+            Snap::ThirdStep => "1/3 step",
+            Snap::HalfStep => "1/2 step",
             Snap::Step => "Step",
+            Snap::SixthBeat => "1/6 beat",
+            Snap::QuarterBeat => "1/4 beat",
+            Snap::ThirdBeat => "1/3 beat",
             Snap::HalfBeat => "Half beat",
             Snap::Beat => "Beat",
             Snap::Bar => "Bar",
@@ -113,14 +131,37 @@ impl Snap {
     /// The ticks between its lines, where `auto` is the editor's own grid and `beat` and `bar` the
     /// signature's in force.
     pub fn cell(self, auto: u32, beat: u32, bar: u32) -> u32 {
+        let step = loopcraft_project::STEP;
         match self {
             Snap::Auto => auto,
-            Snap::Step => loopcraft_project::STEP,
+            Snap::SixthStep => (step / 6).max(1),
+            Snap::QuarterStep => (step / 4).max(1),
+            Snap::ThirdStep => (step / 3).max(1),
+            Snap::HalfStep => (step / 2).max(1),
+            Snap::Step => step,
+            Snap::SixthBeat => (beat / 6).max(1),
+            Snap::QuarterBeat => (beat / 4).max(1),
+            Snap::ThirdBeat => (beat / 3).max(1),
             Snap::HalfBeat => (beat / 2).max(1),
             Snap::Beat => beat,
             Snap::Bar => bar.max(1),
             Snap::None => 1,
         }
+    }
+
+    /// An editor's adaptive grid at a zoom (what [`Snap::Auto`] snaps to): the finest of quarter
+    /// steps, half steps, steps, beats, bars and runs of 2, 4, 8… bars whose cells are at least
+    /// `min_px` wide at `px_per_tick`, where `beat` and `bar` are the signature's in force.
+    pub fn line(px_per_tick: f32, min_px: f32, beat: u32, bar: u32) -> u32 {
+        let step = loopcraft_project::STEP;
+        let wide = |cell: &u32| *cell as f32 * px_per_tick >= min_px;
+        let bars = |k: u32| bar.max(1).saturating_mul(1 << k);
+        [step / 4, step / 2, step, beat.max(1)].into_iter().filter(wide).min().or_else(|| (0..16).map(bars).find(wide)).unwrap_or(bars(15))
+    }
+
+    /// The playlist's adaptive grid ([`PLAYLIST_LINE_PX`]) at `zoom` points a tick in a signature section.
+    pub fn playlist_line(zoom: f32, s: &loopcraft_project::Section) -> u32 {
+        Snap::line(zoom, PLAYLIST_LINE_PX, s.beat, s.len)
     }
 
     pub fn next(self) -> Self {
@@ -130,7 +171,14 @@ impl Snap {
             Snap::HalfBeat => Snap::Beat,
             Snap::Beat => Snap::Bar,
             Snap::Bar => Snap::None,
-            Snap::None => Snap::Auto,
+            Snap::None => Snap::SixthStep,
+            Snap::SixthStep => Snap::QuarterStep,
+            Snap::QuarterStep => Snap::ThirdStep,
+            Snap::ThirdStep => Snap::HalfStep,
+            Snap::HalfStep => Snap::SixthBeat,
+            Snap::SixthBeat => Snap::QuarterBeat,
+            Snap::QuarterBeat => Snap::ThirdBeat,
+            Snap::ThirdBeat => Snap::Auto,
         }
     }
 }
@@ -541,5 +589,49 @@ mod tests {
         // A file with a beat unit that is no note value plays in quarters.
         let odd: Project = serde_json::from_str(r#"{"beats_per_bar": 5, "beat_unit": 3}"#).unwrap();
         assert_eq!((odd.beat_ticks(), odd.bar_ticks(), Project::default().beat_unit), (96, 480, 4));
+    }
+
+    #[test]
+    fn fine_snap_subdivisions_scale_with_step_and_active_beat_length() {
+        let step = loopcraft_project::STEP;
+        // 4/4: beat = 96 ticks, bar = 384 ticks.
+        assert_eq!(Snap::SixthStep.cell(step, 96, 384), step / 6);
+        assert_eq!(Snap::QuarterStep.cell(step, 96, 384), step / 4);
+        assert_eq!(Snap::ThirdStep.cell(step, 96, 384), step / 3);
+        assert_eq!(Snap::HalfStep.cell(step, 96, 384), step / 2);
+        assert_eq!(Snap::SixthBeat.cell(step, 96, 384), 16);
+        assert_eq!(Snap::QuarterBeat.cell(step, 96, 384), 24);
+        assert_eq!(Snap::ThirdBeat.cell(step, 96, 384), 32);
+        // Non-quarter-note 6/8: beat = 48 ticks (eighth note), bar = 288 ticks.
+        assert_eq!(Snap::SixthBeat.cell(step, 48, 288), 8);
+        assert_eq!(Snap::QuarterBeat.cell(step, 48, 288), 12);
+        assert_eq!(Snap::ThirdBeat.cell(step, 48, 288), 16);
+        // Cycling covers every subdivision and returns to Auto without skipping any.
+        let mut cur = Snap::Auto;
+        let mut seen = Vec::new();
+        for _ in 0..13 {
+            seen.push(cur);
+            cur = cur.next();
+        }
+        assert_eq!(cur, Snap::Auto);
+        assert_eq!(seen[1], Snap::Step);
+        for expected in [Snap::SixthStep, Snap::QuarterStep, Snap::ThirdStep, Snap::HalfStep, Snap::SixthBeat, Snap::QuarterBeat, Snap::ThirdBeat] {
+            assert!(seen.contains(&expected), "missing {expected:?} in toolbar cycle");
+        }
+    }
+
+    #[test]
+    fn the_line_grid_subdivides_zoomed_in_and_thins_out_zoomed_out() {
+        let step = loopcraft_project::STEP;
+        let line = |ppt: f32| Snap::line(ppt, 20.0, 96, 384);
+        // The cell is the finest one at least 20 points wide.
+        assert_eq!([line(8.0), line(1.0), line(0.5), line(0.1), line(0.05), line(0.01)], [step / 4, step, 96, 384, 768, 3072]);
+        assert_eq!(line(2.0), step / 2);
+        // In 6/8 a beat is an eighth, and a bar six of them.
+        assert_eq!([Snap::line(0.3, 14.0, 48, 288), Snap::line(0.04, 14.0, 48, 288)], [48, 576]);
+        // Never zero, and no zoom is so far out that it runs past the last run of bars.
+        assert_eq!([Snap::line(0.0, 20.0, 0, 0), Snap::line(f32::NAN, 20.0, 96, 384)], [1 << 15, 384 << 15]);
+        // Line snaps to it; the other settings keep their own cells whatever the zoom.
+        assert_eq!([Snap::Auto.cell(line(0.1), 96, 384), Snap::Step.cell(line(0.1), 96, 384)], [384, step]);
     }
 }

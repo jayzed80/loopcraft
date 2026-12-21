@@ -91,8 +91,16 @@ for the curve at full size.
 - **Snap**: points land on the grid of the toolbar's snap setting.
 - **Slide**: dragging a point takes every point after it along, keeping their spacing and levels.
   The switch also applies when you drag a single point with Select or in the Playlist.
-  Full-length Playlist clips follow the end of the curve. Trimmed clips keep their length.
 - The scale at the left reads in the target's units.
+
+Full-length Playlist clips follow the end of the curve when you slide points, move a selection,
+draw, paste or stretch time. Moving a selection and pasting work this way even with Slide off.
+When the level jumps at the last tick (Hold, Stairs or points sharing a tick), the clip leaves
+one step for that level to play, even if you drag the point straight up or down with Slide off.
+A full-length clip lasts at least one bar. Inside that bar overlapping clips keep their usual
+order. In the extra time added for a jump, the next clip on the same control takes over.
+Mute it or move it away to hear the last level again.
+Trimmed clips and clips that start partway through the curve keep their length.
 
 Along the bottom: **Simplify** (drops points a straight line already covers, within the tolerance in
 the box beside Paste), **Flip vertically**, **Flip horizontally**, **Copy**, **Paste** (after the
@@ -121,7 +129,8 @@ the export, the random shape included.
 
 1. Switch on **Options ▸ Record automation**.
 2. Arm **Record** and play the song.
-3. Move a fader or knob.
+3. Move a fader or knob. With **Remote control** on, you can also move a MIDI controller
+   [linked to that parameter](#midi-controller-links).
 
 The move is written as a curve for that parameter, thinned to a point a sixteenth, in a new clip if
 the parameter had none. The whole pass is one undo step.
@@ -143,7 +152,8 @@ controller. From then on that controller moves the parameter. The hint bar says 
   move their parameter instead of holding or bending the notes; unlinked, they keep playing the
   selected channel.
 
-Links are saved with the project. Controller moves are not undo steps.
+Links are saved with the project. Ordinary controller moves stay outside the undo history.
+Moves recorded as automation belong to the pass's single undo step.
 
 ## Known limits
 
@@ -159,5 +169,5 @@ Links are saved with the project. Controller moves are not undo steps.
 - A [Peak Controller](effects.md#peak-controller) and an [Envelope Controller](effects.md#envelope-controller)
   are effects: each drives one control, from the level of its mixer track or from an envelope its
   notes start.
-- Recording automation was checked with a standing playhead only; controller links were checked
-  with simulated controller messages, not hardware.
+- Controller recording was checked during song playback with simulated MIDI messages. Testing
+  with a hardware controller is still pending.

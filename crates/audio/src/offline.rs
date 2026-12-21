@@ -248,7 +248,7 @@ impl Offline {
                     }
                     Phase::Held(if self.body == 0 { 0 } else { self.r.latency() })
                 } else {
-                    let frames = (left as usize).min(BLOCK);
+                    let frames = self.r.turn((left as usize).min(BLOCK));
                     self.more(frames);
                     self.body += frames;
                     Phase::Body

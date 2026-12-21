@@ -98,11 +98,55 @@ fn a_clip_stretched_twice_lasts_twice_as_long_at_its_pitch() {
         // Keeping its length, a clip at a stretch of one is repitched and lasts as long.
         (AudioProps { transpose: 12.0, keep_length: true, ..AudioProps::default() }, 1.0, 880.0),
         (AudioProps { transpose: -12.0, keep_length: true, ..AudioProps::default() }, 1.0, 220.0),
+        // Resample links pitch and speed while keeping independent transpose/fine active and preserving duration.
+        (AudioProps { transpose: 12.0, resample: true, ..AudioProps::default() }, 0.5, 880.0),
+        (AudioProps { transpose: 12.0, keep_length: true, resample: true, ..AudioProps::default() }, 1.0, 880.0),
+        (AudioProps { stretch: 2.0, resample: true, ..AudioProps::default() }, 2.0, 220.0),
+        (AudioProps { stretch: 2.0, fine: -50.0, resample: true, ..AudioProps::default() }, 2.0, 220.0 * 2.0f32.powf(-0.5 / 12.0)),
+        (AudioProps { stretch: 2.0, fine: 50.0, resample: true, ..AudioProps::default() }, 2.0, 220.0 * 2.0f32.powf(0.5 / 12.0)),
+        (AudioProps { stretch: 2.0, transpose: 12.0, resample: true, ..AudioProps::default() }, 2.0, 440.0),
     ] {
         let (project, bank) = song(tone(440.0, 1.0), audio);
         let (secs, hz) = heard(&render(project, bank));
         assert!((secs / long - 1.0).abs() < 0.05 && (hz / pitch - 1.0).abs() < 0.03, "{audio:?}: {secs} s at {hz} Hz");
     }
+    // Fine tuning on a resampled stretched clip moves pitch on opposite sides of the zero-Fine render.
+    let measure = |fine: f32| {
+        let (project, bank) = song(tone(440.0, 1.0), AudioProps { stretch: 2.0, fine, resample: true, ..AudioProps::default() });
+        heard(&render(project, bank)).1
+    };
+    let (down, zero, up) = (measure(-50.0), measure(0.0), measure(50.0));
+    assert!(down < zero - 3.0 && up > zero + 3.0, "expected fine to move pitch around {zero} Hz: down={down}, up={up}");
+}
+
+#[test]
+fn a_reversed_resampled_clip_plays_the_same_span_backwards() {
+    // First half-second is 220 Hz, second half-second is 880 Hz.
+    let mut wave = tone(220.0, 0.5);
+    wave.extend(tone(880.0, 0.5));
+    let audio = AudioProps { stretch: 2.0, resample: true, reversed: true, ..AudioProps::default() };
+    let (mut project, bank) = song(wave, audio);
+    Arc::make_mut(&mut project).clips[0].len = PPQ;
+    // Forward stretched 2× consumes source seconds 0–0.5 at 110 Hz; reversed must stay in that same span.
+    let (secs, hz) = heard(&render(project.clone(), bank.clone()));
+    assert!((secs - 1.0).abs() < 0.05 && (hz / 110.0 - 1.0).abs() < 0.05, "from start: {secs} s at {hz} Hz");
+    // Seeking halfway into the clip (0.5 s = PPQ / 2 ticks at 60 BPM) still plays the first half of the sample (~110 Hz), not the 880 Hz tail.
+    let seeked = render_span(project, bank, RATE as u32, PlayMode::Song, Some((PPQ / 2, PPQ)), 0.0).0.channels.swap_remove(0);
+    let (secs, hz) = heard(&seeked);
+    assert!((secs - 0.5).abs() < 0.05 && (hz / 110.0 - 1.0).abs() < 0.05, "after seek: {secs} s at {hz} Hz");
+    // A 1.1× reversed resampled clip seeked a quarter of the way in matches the suffix of an uninterrupted render.
+    let mut wave = tone(220.0, 0.5);
+    wave.extend(tone(660.0, 0.5));
+    let audio = AudioProps { stretch: 1.1, resample: true, reversed: true, ..AudioProps::default() };
+    let (mut project, bank) = song(wave, audio);
+    Arc::make_mut(&mut project).clips[0].len = PPQ;
+    let full = render_span(project.clone(), bank.clone(), RATE as u32, PlayMode::Song, Some((0, PPQ)), 0.0).0.channels.swap_remove(0);
+    let seeked = render_span(project, bank, RATE as u32, PlayMode::Song, Some((PPQ / 4, PPQ)), 0.0).0.channels.swap_remove(0);
+    let suffix = &full[full.len() - seeked.len()..];
+    // Skip the first few milliseconds where the voice attack envelope ramps in after a seek.
+    let skip = RATE / 100;
+    let diff = seeked[skip..].iter().zip(&suffix[skip..]).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+    assert!(diff < 1e-3, "1.1× reversed seek diverged from uninterrupted render: max diff {diff}");
 }
 
 #[test]

@@ -64,7 +64,7 @@ needs a selection says so in the hint bar. The boxes along the bottom set what t
 | Trim silence | Removes what lies under the **Threshold** at both ends of the sample |
 | Stretch | Makes the selection as many times as long as the **Stretch** box says, at its own pitch |
 | Pitch | Moves the selection up or down by the semitones in the **Pitch** box, keeping its length. **Quality** Tonal keeps notes whole, Rhythmic keeps the attack of every hit |
-| Effect | Runs the effect in the **Effect** box over the selection: one of the mixer's effects as you set it there, or any effect with a **Preset**. With a **Tail**, what rings on after the selection is mixed over what follows. It renders in the background; the render strip shows how far it is |
+| Effect | Runs the effect in the **Effect** box over the selection: one of the mixer's effects as you set it there (every one loaded in a slot, even one hidden in **Options ▸ Manage plugins**), or a built-in effect with a **Preset**: the ones Manage plugins offers, the ★ favourites first. With a **Tail**, what rings on after the selection is mixed over what follows. It renders in the background; the render strip shows how far it is |
 | Resample | Converts the whole sample to the **Rate** |
 | To mono | Mixes the channels into one |
 | Tempo | Finds the tempo from the hits; **Use as stretch tempo** then makes it the Sampler's own |

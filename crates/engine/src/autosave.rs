@@ -15,6 +15,8 @@ use crate::{Error, Result, Session};
 pub const COMMANDS: &[Command] = &[
     no_history(cmd("file.recover", "Recover unsaved work", "", "", "", |s, _| {
         let project = recovery().ok_or_else(|| Error::NotFound("nothing to recover".into()))?;
+        // The copy being recovered stays on disk, even when this session wrote it.
+        s.autosaved = None;
         let warnings = s.replace_project(project, None);
         // Recovered work has never been saved anywhere the user chose, and its copy is still on disk.
         s.dirty = true;
@@ -138,6 +140,18 @@ mod tests {
         s.autosave().unwrap();
         s.execute("file.discardRecovery", &json!({})).unwrap();
         assert!(recovery().is_none());
+
+        // Replacing the project (new, template, demo, open, revert) drops the discarded work's copy.
+        s.execute("transport.tempo", &json!({"bpm": 97})).unwrap();
+        assert!(s.autosave().unwrap());
+        s.execute("file.new", &json!({})).unwrap();
+        assert!(recovery().is_none() && s.autosaved.is_none());
+        // Recovering this session's own copy keeps it on disk until the work is saved.
+        s.execute("transport.tempo", &json!({"bpm": 96})).unwrap();
+        assert!(s.autosave().unwrap());
+        s.execute("file.recover", &json!({})).unwrap();
+        assert_eq!(recovery().unwrap().tempo, 96.0);
+        clear();
 
         std::fs::write(dir.join("autosave.loopproj"), b"{ damaged").unwrap();
         assert!(recovery().is_none(), "a damaged copy is ignored, not fatal");

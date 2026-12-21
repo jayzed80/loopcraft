@@ -7,11 +7,15 @@
 //! saved file all go through the same validation; what the engine then holds is applied here once
 //! per change (see [`sync`]), whether it came from this window or from a command.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::sync::Arc;
 
 use egui::{Align2, Pos2, Rect, Sense, Ui, pos2, vec2};
+use loopcraft_audio::ClickSound;
 use loopcraft_engine::prefs::{self, Tab};
 use loopcraft_engine::{COMMANDS, Theme};
+use loopcraft_midi::sync::SyncMessage;
+use loopcraft_project::PITCH_BEND;
 use serde_json::{Value, json};
 
 use crate::midi::{MidiEvent, MidiInputHost, MidiOutputHost};
@@ -47,6 +51,17 @@ pub(crate) struct State {
     midi: Option<Box<dyn MidiInputHost>>,
     /// The MIDI input ports last handed to the host to open.
     midi_applied: Option<BTreeSet<String>>,
+    /// The MIDI input ports connected when they were last listed, and when they are listed next
+    /// (see [`hotplug`]).
+    midi_seen: Option<BTreeSet<String>>,
+    midi_scan: f64,
+    /// Newly connected inputs waiting for an Enable or Dismiss response, oldest scan first.
+    midi_pending: VecDeque<String>,
+    midi_error: Option<(String, String)>,
+    /// The last [`HEARD`] messages from the MIDI inputs, oldest first, as the MIDI tab's monitor lists them.
+    heard: VecDeque<(Arc<str>, MidiEvent)>,
+    /// How many messages the monitor has ever listed: the newest is number `heard_count - 1`.
+    heard_count: u64,
     midi_out: Option<Box<dyn MidiOutputHost>>,
     /// The MIDI output port last handed to the host to open.
     midi_out_applied: Option<String>,
@@ -105,6 +120,12 @@ impl State {
             said: None,
             midi: None,
             midi_applied: None,
+            midi_seen: None,
+            midi_scan: 0.0,
+            midi_pending: VecDeque::new(),
+            midi_error: None,
+            heard: VecDeque::new(),
+            heard_count: 0,
             midi_out: None,
             midi_out_applied: None,
             system_host: None,
@@ -161,9 +182,25 @@ impl State {
         self.host.as_ref().and_then(|host| host.latency())
     }
 
-    /// What arrived on the MIDI inputs since the last frame.
-    pub fn midi_events(&mut self) -> Vec<(std::sync::Arc<str>, MidiEvent)> {
-        self.midi.as_mut().map(|host| host.poll()).unwrap_or_default()
+    /// What arrived on the MIDI inputs since the last frame. The monitor keeps it too, before
+    /// anything acts on it.
+    pub fn midi_events(&mut self) -> Vec<(Arc<str>, MidiEvent)> {
+        let events = self.midi.as_mut().map(|host| host.poll()).unwrap_or_default();
+        for (port, event) in &events {
+            self.note_message(port, *event);
+        }
+        events
+    }
+
+    fn note_message(&mut self, port: &Arc<str>, event: MidiEvent) {
+        // The clock comes 24 times a beat: listed, it would push out everything else.
+        if !matches!(event, MidiEvent::Sync { message: SyncMessage::Clock, .. }) {
+            if self.heard.len() == HEARD {
+                self.heard.pop_front();
+            }
+            self.heard.push_back((port.clone(), event));
+            self.heard_count += 1;
+        }
     }
 
     /// A pending reconnect drains the old inputs later in this frame, with disabled ports
@@ -473,31 +510,41 @@ fn sync(app: &mut LoopcraftApp, ctx: &egui::Context) {
         ctx.request_repaint();
     }
     apply_sight(app, ctx, false);
+    let ports_changed = hotplug(app, ctx);
     let revision = prefs::revision();
-    if app.settings.seen == Some(revision) {
+    if !ports_changed && app.settings.seen == Some(revision) {
         return;
     }
     app.settings.seen = Some(revision);
     let prefs = app.session.prefs();
     app.settings.autosave_secs = f64::from(prefs.autosave_secs);
-    if app.settings.midi_applied.as_ref() != Some(&prefs.midi_inputs)
+    if (ports_changed || app.settings.midi_applied.as_ref() != Some(&prefs.midi_inputs))
         && let Some(midi) = app.settings.midi.as_mut()
     {
+        app.settings.midi_pending.retain(|name| !prefs.midi_inputs.contains(name));
+        // Drain old callbacks before opening missing ports. A manual rescan rebuilds every
+        // connection, while a preference or hot-plug change keeps the surviving inputs live.
+        let previous = app.settings.midi_applied.as_ref();
+        let kept: BTreeSet<_> = previous
+            .into_iter()
+            .flatten()
+            .filter(|name| prefs.midi_inputs.contains(*name) && app.settings.midi_seen.as_ref().is_some_and(|ports| ports.contains(*name)))
+            .cloned()
+            .collect();
         let mut pending = midi.poll();
-        // With the old connections closed, collect their last callbacks before a new
-        // connection can send anything under the same port name.
-        let mut error = midi.open(&BTreeSet::new()).err();
-        pending.extend(midi.poll());
-        // A port that is switched on but not connected is no error: it is simply not heard.
-        if !prefs.midi_inputs.is_empty()
-            && let Err(e) = midi.open(&prefs.midi_inputs)
-        {
-            error = Some(e);
+        if previous.is_none_or(|ports| !ports.is_subset(&kept)) {
+            let _ = midi.open(&kept);
+            pending.extend(midi.poll());
         }
+        let error = midi.open(&prefs.midi_inputs).err();
         app.settings.midi_applied = Some(prefs.midi_inputs.clone());
+        for (port, event) in &pending {
+            if prefs.midi_inputs.contains(port.as_ref()) {
+                app.settings.note_message(port, *event);
+            }
+        }
         app.route_midi(pending, Some(&prefs.midi_inputs));
-        // Every connection was made again: the rack preview lets go of what it held through that.
-        crate::rack::release_all(app);
+        crate::rack::release_except(app, &kept);
         if let Some(e) = error {
             app.status = format!("MIDI input: {e}");
         }
@@ -552,8 +599,116 @@ fn delivered(app: &mut LoopcraftApp, opened: Result<String, String>) {
     app.settings.opened = Some(opened);
 }
 
+/// Seconds between listings of the MIDI input ports.
+const PORT_SCAN_SECS: f64 = 2.0;
+
+/// Lists the MIDI input ports every few seconds, the settings open or not. A port connected since
+/// the last listing is opened when it is switched on, and otherwise offered in a notice (see
+/// [`connected`]); what is connected when the app starts is no news.
+fn hotplug(app: &mut LoopcraftApp, ctx: &egui::Context) -> bool {
+    let Some(midi) = app.settings.midi.as_ref() else { return false };
+    ctx.request_repaint_after(std::time::Duration::from_secs_f64(PORT_SCAN_SECS));
+    if app.now < app.settings.midi_scan {
+        return false;
+    }
+    let ports: BTreeSet<String> = midi.ports().into_iter().collect();
+    let state = &mut app.settings;
+    state.midi_scan = app.now + PORT_SCAN_SECS;
+    let Some(seen) = state.midi_seen.replace(ports.clone()).filter(|seen| *seen != ports) else { return false };
+    // An open Settings window lists the ports anew.
+    state.devices = None;
+    state.midi_pending.retain(|name| ports.contains(name));
+    let enabled = app.session.prefs().midi_inputs;
+    if state.midi_error.as_ref().is_some_and(|(name, _)| !ports.contains(name)) {
+        state.midi_error = None;
+    }
+    state.midi_pending.extend(ports.difference(&seen).filter(|name| !enabled.contains(*name)).cloned());
+    seen.symmetric_difference(&ports).any(|name| enabled.contains(name))
+}
+
+/// The notice at the top right of the workspace that names a MIDI keyboard connected while the
+/// app runs (`settings.midi.connected`): Enable switches it on beside the ports that are on
+/// already (`settings.midi.connected.enable`), Dismiss leaves it off.
+fn connected(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect) {
+    let Some(name) = app.settings.midi_pending.front().cloned() else { return };
+    let full = app.settings.midi_applied.as_ref().is_some_and(|ports| ports.len() >= prefs::MAX_PORTS);
+    let width = (workspace.width() - 2.0 * PAD).clamp(1.0, 380.0);
+    let title = format!("MIDI keyboard connected: {name}");
+    let error = app.settings.midi_error.as_ref().filter(|(port, _)| port == &name);
+    let message = if full {
+        format!("All {} inputs are enabled. Switch one off in MIDI settings.", prefs::MAX_PORTS)
+    } else if let Some((_, why)) = error {
+        // A host reports every input that failed to open, "name: why" joined by "; ": say this one's.
+        let own = format!("{name}: ");
+        why.split("; ").find(|part| part.starts_with(&own)).unwrap_or(why).to_owned()
+    } else {
+        "Enable it to play and record with it".into()
+    };
+    let action = if error.is_some() { "Retry" } else { "Enable" };
+    let origin = pos2(workspace.right() - width - PAD, workspace.top() + PAD);
+    egui::Area::new(egui::Id::unique("settings.midi.connected.area")).order(egui::Order::Foreground).fixed_pos(origin).show(ctx, |ui| {
+        let p = ui.painter().clone();
+        let wrap = (width - 16.0).max(1.0);
+        let heading = p.layout(title.clone(), t::font(12.0), t::TEXT(), wrap);
+        let mut job = egui::text::LayoutJob::simple(message, t::font(11.0), t::TEXT(), wrap);
+        let mut body = p.layout_job(job.clone());
+        // Elided to the rows the workspace has room for, so the buttons below stay on screen.
+        let room = workspace.height() - 2.0 * PAD - (16.0 + heading.size().y + 4.0 + 6.0 + 24.0);
+        if body.size().y > room {
+            let row = body.size().y / body.rows.len().max(1) as f32;
+            job.wrap.max_rows = ((room / row).floor() as usize).max(1);
+            body = p.layout_job(job);
+        }
+        let size = vec2(width, 16.0 + heading.size().y + 4.0 + body.size().y + 6.0 + 24.0);
+        let (panel, _) = ui.allocate_exact_size(size, Sense::hover());
+        // The panel takes the clicks that land on it.
+        ui.interact(panel, egui::Id::unique("settings.midi.connected.panel"), Sense::CLICK);
+        p.rect_filled(panel.translate(vec2(0.0, 3.0)).expand(2.0), 6.0, egui::Color32::from_black_alpha(46));
+        p.rect_filled(panel, 4.0, t::WINDOW());
+        p.rect_stroke(panel, 4.0, t::line(t::BORDER()), egui::StrokeKind::Inside);
+        let inner = panel.shrink(8.0);
+        let (top, bottom) = inner.split_top_bottom_at_y(inner.top() + heading.size().y);
+        let resp = widgets::hit(app, ui, "settings.midi.connected", top, Sense::hover(), &title);
+        // Named whole: a port's name may hold the punctuation a hint's name ends at.
+        widgets::access(app, ui, resp.id, |node| {
+            node.clear_label();
+            node.clear_description();
+            node.set_value(title.as_str());
+            node.set_live(egui::accesskit::Live::Polite);
+        });
+        p.galley(top.min, heading, t::TEXT());
+        let message_rect = Rect::from_min_size(bottom.min + vec2(0.0, 4.0), vec2(wrap, body.size().y));
+        ui.put(message_rect, egui::Label::new(body).selectable(false));
+        let keys = Rect::from_min_max(pos2((inner.right() - 140.0).max(inner.left()), inner.bottom() - 24.0), inner.max);
+        let (enable, dismiss) = keys.split_left_right_at_x(keys.center().x);
+        let hint = "Listen to this MIDI input port, as well as the ones switched on already";
+        if text_button(app, ui, "settings.midi.connected.enable", enable.shrink2(vec2(3.0, 0.0)), action, false, hint) {
+            let mut wanted = app.session.prefs().midi_inputs;
+            if wanted.len() >= prefs::MAX_PORTS {
+                app.status = format!("All {} MIDI inputs are enabled. Switch one off in MIDI settings to enable {name}.", prefs::MAX_PORTS);
+            } else if let Some(midi) = app.settings.midi.as_mut() {
+                wanted.insert(name.clone());
+                match midi.enable(&name, &wanted) {
+                    Ok(()) => {
+                        app.exec("options.set", json!({"midi_inputs": wanted}));
+                        app.settings.midi_applied = Some(wanted);
+                        app.settings.midi_pending.pop_front();
+                        app.settings.midi_error = None;
+                    }
+                    Err(error) => app.settings.midi_error = Some((name, error)),
+                }
+            }
+        }
+        if text_button(app, ui, "settings.midi.connected.dismiss", dismiss.shrink2(vec2(3.0, 0.0)), "Dismiss", false, "Leave this port off") {
+            app.settings.midi_error = None;
+            app.settings.midi_pending.pop_front();
+        }
+    });
+}
+
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
     sync(app, ctx);
+    connected(app, ctx, workspace);
     let Some(tab) = app.session.view.settings else {
         // Listed again the next time the window opens: devices come and go.
         app.settings.devices = None;
@@ -605,15 +760,14 @@ fn pick(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, value: &Value, op
     p.add(egui::Shape::convex_polygon(vec![tip - vec2(4.0, 5.0), tip + vec2(4.0, -5.0), tip], t::TEXT_DIM(), egui::Stroke::NONE));
     let mut picked = None;
     egui::Popup::menu(&resp).show(|ui| {
-        for (n, (name, option)) in options.iter().enumerate() {
-            let item = widgets::menu_row(ui, widgets::MenuRow::new(name.as_str()).mark(widgets::Mark::Radio(option == value)), Sense::click());
-            app.register(&format!("{id}.{n}"), item.rect);
-            app.focus.entry(&item, name, crate::focus::Menu::Item);
-            if item.clicked() {
-                picked = Some(option.clone());
-                ui.close();
+        widgets::menu_scroll(ui, id, |ui| {
+            for (n, (name, option)) in options.iter().enumerate() {
+                let row = widgets::MenuRow::new(name.as_str()).mark(widgets::Mark::Radio(option == value));
+                if widgets::menu_entry(app, ui, id, &n.to_string(), name, row, true) {
+                    picked = Some(option.clone());
+                }
             }
-        }
+        });
     });
     picked
 }
@@ -677,6 +831,26 @@ fn rescan(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect) {
     }
 }
 
+/// The mixer tracks to pick for the setting `key`, track 0 named `zero`; a saved one that is not
+/// in this project stays on show, saying it plays as `zero` does. A named track shows its slot
+/// too, since two (a duplicate and its source) can share a name.
+fn tracks(app: &LoopcraftApp, current: &Value, key: &str, zero: &str) -> Vec<(String, Value)> {
+    let name = |i: usize, name: &str| {
+        if i == 0 {
+            zero.to_string()
+        } else if name.is_empty() {
+            format!("Insert {i}")
+        } else {
+            format!("{i}: {name}")
+        }
+    };
+    let mut tracks: Vec<(String, Value)> = app.session.project.mixer.iter().enumerate().map(|(i, insert)| (name(i, &insert.name), json!(i))).collect();
+    if let Some(gone) = current[key].as_u64().filter(|track| *track as usize >= tracks.len()) {
+        tracks.push((format!("Insert {gone} (not here: {})", zero.to_lowercase()), json!(gone)));
+    }
+    tracks
+}
+
 fn audio(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) {
     let listed = listed(&mut app.settings);
     let (outputs, inputs) = (devices("System default", &listed[0]), devices("System default", &listed[1]));
@@ -733,7 +907,13 @@ fn audio(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) {
         recording(app, ui, rows, current);
     }
 
-    let (tone, rescan) = Rect::from_min_size(pos2(rows.left, rows.y), vec2(rows.right - rows.left, 24.0)).split_left_right_at_fraction(0.5);
+    let row = rows.next(ui, "Metronome destination");
+    let (through, actions) = row.split_left_right_at_x(row.left() + 124.0);
+    let mut destinations = tracks(app, current, "metronome_track", "Output");
+    destinations.insert(0, ("Master".into(), json!(-1)));
+    let hint = "Metronome destination: Output bypasses the mixer. Master and inserts apply their fader, mute and effects to the click";
+    choice(app, ui, "settings.audio.metronomeTrack", through, "metronome_track", current, &destinations, hint);
+    let (tone, rescan) = actions.split_left_right_at_fraction(0.44);
     let sounding = app.settings.tone.is_some();
     if text_button(app, ui, "settings.audio.test", tone.shrink2(vec2(3.0, 0.0)), "Test tone", sounding, "Plays a short note on the selected channel")
         && !sounding
@@ -887,19 +1067,7 @@ fn recording(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) 
         app.exec("options.monitorInput", json!({}));
     }
     let (through, meter) = row.with_min_x(lamp.right() + 6.0).split_left_right_at_x(lamp.right() + 6.0 + 124.0);
-    let name = |i: usize, name: &str| {
-        if i == 0 {
-            "Master".to_string()
-        } else if name.is_empty() {
-            format!("Insert {i}")
-        } else {
-            name.to_string()
-        }
-    };
-    let mut tracks: Vec<(String, Value)> = app.session.project.mixer.iter().enumerate().map(|(i, insert)| (name(i, &insert.name), json!(i))).collect();
-    if let Some(gone) = current["monitor_track"].as_u64().filter(|track| *track as usize >= tracks.len()) {
-        tracks.push((format!("Insert {gone} (not here: master)"), json!(gone)));
-    }
+    let tracks = tracks(app, current, "monitor_track", "Master");
     choice(
         app,
         ui,
@@ -942,6 +1110,8 @@ fn midi(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, current: &Value) {
     let custom = |port: &String| ports.iter().any(|(name, _)| *name == port.as_str()) && prefs::velocity_of(port).curve == prefs::VelocityCurve::Custom;
     let shaping = app.settings.velocity_port.clone().filter(custom);
     let (body, editor) = if shaping.is_some() { body.split_top_bottom_at_y(body.bottom() - CURVE_H) } else { (body, Rect::NOTHING) };
+    let port_rows = if shaping.is_some() { 3.0 } else { 4.0 };
+    let (body, monitor) = body.split_top_bottom_at_y(body.top() + port_rows * LINE);
     let about = match (&app.settings.midi, ports.is_empty()) {
         (None, _) => "This version of LoopCraft has no MIDI input.",
         (_, true) => "No MIDI input ports found. Connect a keyboard, then rescan.",
@@ -968,6 +1138,7 @@ fn midi(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, current: &Value) {
         let (text, curve) = Rect::from_min_max(pos2(lamp.right() + 6.0, line.top()), line.max).split_left_right_at_x(line.right() - VELOCITY_W);
         let (caption, color) = if connected { (name.to_string(), t::TEXT()) } else { (format!("{name} (not connected)"), t::TEXT_DIM()) };
         widgets::label(ui.painter(), text, &caption, 12.0, color);
+        ui.interact(text, egui::Id::unique((&id, "name")), Sense::hover()).on_hover_text(&caption);
         // How hard its notes play: a curve, and how far it bends (or the one velocity of Fixed, or
         // the points of Custom, shaped below the list).
         let velocity = prefs::velocity_of(name);
@@ -1010,6 +1181,7 @@ fn midi(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, current: &Value) {
         let group = widgets::group(app, ui, egui::Id::unique("settings.midi.curve.group"), editor, || format!("Velocity curve of {port}"));
         velocity_curve(app, &group, editor.with_min_y(editor.top() + 6.0), &port);
     }
+    heard(app, ui, monitor);
     let (output, rest) = foot.with_min_y(foot.bottom() - 24.0).split_left_right_at_fraction(0.4);
     let (preview, at) = rest.split_left_right_at_fraction(0.5);
     let hint = "The MIDI output port: notes and clock go there when Options > Enable MIDI output and Enable MIDI master sync are on";
@@ -1029,6 +1201,94 @@ fn midi(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, current: &Value) {
 
 /// The width of a MIDI input's velocity curve and its amount.
 const VELOCITY_W: f32 = 156.0;
+/// How many messages the MIDI monitor keeps.
+const HEARD: usize = 64;
+
+/// The MIDI monitor: the latest messages from the inputs switched on, in the order they arrived,
+/// the newest at the bottom, each with its port and MIDI channel. Only listed: whatever they play
+/// or record has happened already. With the keyboard on it, the arrow keys, Page Up and Down,
+/// Home and End scroll it.
+fn heard(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect) {
+    let p = ui.painter();
+    let (head, well) = area.split_top_bottom_at_y(area.top() + LINE);
+    widgets::label(p, head, "Incoming MIDI: what arrives, newest last, whether or not it plays", 12.0, t::TEXT_DIM());
+    let well = well.with_max_y(well.bottom() - 6.0);
+    widgets::sunken(p, well, 3.0, t::INSET_DARK());
+    let hint = "Incoming MIDI history: the arrow keys, Page Up, Page Down, Home and End scroll it";
+    let resp = widgets::hit(app, ui, "settings.midi.monitor", well, Sense::focusable_noninteractive(), hint);
+    let messages: Vec<_> = app
+        .settings
+        .heard
+        .iter()
+        .map(|(port, event)| {
+            let (channel, message) = describe(event);
+            match channel {
+                Some(channel) => format!("{port}   Ch {}   {message}", channel + 1),
+                None => format!("{port}   {message}"),
+            }
+        })
+        .collect();
+    widgets::access(app, ui, resp.id, |node| {
+        node.set_role(egui::accesskit::Role::ScrollView);
+        node.set_value(messages.join("\n"));
+    });
+    let pages = [egui::Key::PageUp, egui::Key::PageDown, egui::Key::Home, egui::Key::End];
+    let keys = app.focus.canvas_with(ui, &resp, pages.map(|key| egui::KeyboardShortcut::new(egui::Modifiers::NONE, key)).into());
+    let inner = well.shrink2(vec2(8.0, 3.0));
+    // Positive scrolls back, towards the oldest; the scroll area keeps it within the history.
+    let page = (inner.height() - LINE).max(LINE);
+    let scroll: f32 = keys
+        .iter()
+        .map(|(_, key)| match key {
+            egui::Key::ArrowUp => LINE,
+            egui::Key::ArrowDown => -LINE,
+            egui::Key::PageUp => page,
+            egui::Key::PageDown => -page,
+            egui::Key::Home => 1e6,
+            egui::Key::End => -1e6,
+            _ => 0.0,
+        })
+        .sum();
+    let mut log = widgets::group(app, ui, egui::Id::unique("settings.midi.monitor"), inner, || "Incoming MIDI".into());
+    widgets::access(app, &log, log.unique_id(), |node| {
+        node.set_role(egui::accesskit::Role::Log);
+        node.set_live(egui::accesskit::Live::Polite);
+        node.set_read_only();
+    });
+    egui::ScrollArea::vertical().min_scrolled_height(0.0).stick_to_bottom(true).auto_shrink(false).show(&mut log, |ui| {
+        if scroll != 0.0 {
+            ui.scroll_with_delta(vec2(0.0, scroll));
+        }
+        let row = |ui: &mut Ui, text: String| {
+            ui.add(egui::Label::new(egui::RichText::new(text).font(t::font(11.0)).color(t::TEXT())).wrap().selectable(false));
+        };
+        if app.settings.heard.is_empty() {
+            row(ui, "Play a key or move a control on a port that is switched on".into());
+        }
+        // Each message keeps its number as its row's identity, so that only a new one is announced.
+        let first = app.settings.heard_count.saturating_sub(app.settings.heard.len() as u64);
+        for (number, text) in (first..).zip(messages) {
+            ui.scope_builder(egui::UiBuilder::new().scope_id(egui::Id::unique(("settings.midi.monitor", number))), |ui| row(ui, text));
+        }
+    });
+}
+
+/// A message as the MIDI monitor lists it: its MIDI channel (none for sync), and what it says in
+/// the numbers the device sent.
+fn describe(event: &MidiEvent) -> (Option<u8>, String) {
+    let key = |key: u8| format!("{} ({key})", crate::piano::key_name(key));
+    let byte = |value: f32| (value * 127.0).round() as u8;
+    match *event {
+        MidiEvent::Note(note) if note.vel == 0 => (Some(note.channel), format!("Note off {}", key(note.key))),
+        MidiEvent::Note(note) => (Some(note.channel), format!("Note on {} vel {}", key(note.key), note.vel)),
+        MidiEvent::Control(control) if control.cc == PITCH_BEND => (Some(control.channel), format!("Pitch bend {}", (control.value * 16383.0).round() as u16)),
+        MidiEvent::Control(control) => (Some(control.channel), format!("CC {} = {}", control.cc, byte(control.value))),
+        MidiEvent::Pressure { channel, key: Some(at), value } => (Some(channel), format!("Key pressure {} = {}", key(at), byte(value))),
+        MidiEvent::Pressure { channel, key: None, value } => (Some(channel), format!("Channel pressure = {}", byte(value))),
+        MidiEvent::Sync { message: SyncMessage::Position(at), .. } => (None, format!("Song position {at}")),
+        MidiEvent::Sync { message, .. } => (None, format!("{message:?}")),
+    }
+}
 
 fn curves() -> [(String, Value); 5] {
     use prefs::VelocityCurve::*;
@@ -1399,12 +1659,17 @@ fn general(app: &mut LoopcraftApp, ui: &Ui, rows: &mut Rows, current: &Value) {
         "The computer keyboard plays the selected channel",
     );
     toggle(app, ui, "settings.general.metronome", rows.next(ui, "Metronome"), "metronome", current, "A click on every beat while playing");
+    let sounds: Vec<(String, Value)> = ClickSound::ALL.iter().map(|s| (format!("{s:?}"), json!(s))).collect();
+    let hint = "What the metronome and the recording count-in click with";
+    choice(app, ui, "settings.general.metronomeSound", rows.next(ui, "Metronome sound"), "metronome_sound", current, &sounds, hint);
     let hint = "When LoopCraft starts: open the project you last opened or saved, instead of a new one";
     toggle(app, ui, "settings.general.reopen", rows.next(ui, "Reopen last project"), "reopen_last", current, hint);
     let hint = "When LoopCraft starts without a project: show the welcome window (Help > Welcome)";
     toggle(app, ui, "settings.general.welcome", rows.next(ui, "Welcome on start"), "show_welcome", current, hint);
     let hint = "A double-click on a pattern opens the piano roll, even when the pattern is only steps (off: those open in the channel rack)";
     toggle(app, ui, "settings.general.alwaysPianoRoll", rows.next(ui, "Always open piano roll"), "always_piano_roll", current, hint);
+    let hint = "Piano roll at clicked bar: double-click a pattern clip to open its piano roll at that bar (off: at the pattern's first bar)";
+    toggle(app, ui, "settings.general.pianoRollAtClick", rows.next(ui, "Piano roll at clicked bar"), "piano_roll_at_click", current, hint);
     let hint = "High contrast: stronger lettering and outlines around every control, in the theme you use";
     let (high_contrast, reduce_motion) = (t::high_contrast(), !t::eases());
     let setting = ("high_contrast", "High contrast");
@@ -1497,9 +1762,88 @@ mod tests {
     use std::rc::Rc;
 
     use egui::{Event, Key, Modifiers};
+    use egui_kittest::kittest::Queryable;
 
     use super::*;
     use crate::rig::sandbox;
+
+    #[test]
+    fn clicked_bar_switch_announces_its_label_and_state() {
+        use crate::rig::Rig;
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let mut rig = Rig::with(loopcraft_engine::Session::default(), 0.1);
+        rig.run("options.general", json!({}));
+        let toggled = |rig: &Rig| rig.h.get_by_role_and_label(Role::Switch, "Piano roll at clicked bar").accesskit_node().toggled();
+        assert_eq!(toggled(&rig), Some(false.into()));
+        rig.click("settings.general.pianoRollAtClick");
+        assert_eq!(toggled(&rig), Some(true.into()));
+    }
+
+    const METRONOME_PICKER: &str = "settings.audio.metronomeTrack";
+
+    fn metronome_settings() -> crate::rig::Rig {
+        let mut session = loopcraft_engine::Session::default();
+        std::sync::Arc::make_mut(&mut session.project).mixer.resize_with(loopcraft_project::MAX_INSERTS, Default::default);
+        session.view.settings = Some(Tab::Audio);
+        crate::rig::Rig::with(session, 1.0 / 60.0)
+    }
+
+    #[test]
+    fn metronome_destinations_that_share_a_name_show_their_slots() {
+        let mut session = loopcraft_engine::Session::default();
+        session.execute("mixer.set", &json!({"insert": 2, "name": "Click"})).unwrap();
+        session.execute("mixer.set", &json!({"insert": 3, "name": "Click"})).unwrap();
+        let rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        let labels: Vec<String> = tracks(rig.app(), &json!({}), "metronome_track", "Output").into_iter().map(|(label, _)| label).collect();
+        assert_eq!(labels[..4], ["Output", "Insert 1", "2: Click", "3: Click"]);
+    }
+
+    #[test]
+    fn audio_settings_can_pick_master_and_the_last_metronome_insert() {
+        let mut rig = metronome_settings();
+        let picker = METRONOME_PICKER;
+        let count = loopcraft_project::MAX_INSERTS;
+        rig.click(picker);
+        rig.click(&format!("{picker}.0"));
+        assert_eq!(rig.app().session.prefs().metronome_track, -1);
+        rig.click(picker);
+        let last = format!("{picker}.{count}");
+        let screen = rig.h.ctx.content_rect();
+        assert!(!screen.contains(rig.rect(&last).center()));
+        let over = rig.rect(&format!("{picker}.2")).center();
+        rig.send("ui.scroll", json!({"x": over.x, "y": over.y, "dy": -5000}));
+        assert!(screen.contains(rig.rect(&last).center()));
+        rig.click(&last);
+        assert_eq!(rig.app().session.prefs().metronome_track as usize, count - 1);
+    }
+
+    #[test]
+    fn keyboard_reveals_the_metronome_destination_before_selecting_it() {
+        let mut rig = metronome_settings();
+        let count = loopcraft_project::MAX_INSERTS;
+        let last = format!("{METRONOME_PICKER}.{count}");
+        let master = format!("{METRONOME_PICKER}.0");
+        let open = |rig: &mut crate::rig::Rig| {
+            rig.h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(METRONOME_PICKER)));
+            rig.key("Enter");
+        };
+        open(&mut rig);
+        assert!(rig.app().out_of_sight(&last));
+        rig.key("End");
+        assert!(rig.has(&last) && !rig.app().out_of_sight(&last));
+        rig.key("Enter");
+        assert_eq!(rig.app().session.prefs().metronome_track as usize, count - 1);
+
+        open(&mut rig);
+        rig.key("End");
+        assert!(rig.app().out_of_sight(&master));
+        rig.key("Home");
+        assert!(rig.has(&master) && !rig.app().out_of_sight(&master));
+        rig.key("Enter");
+        assert_eq!(rig.app().session.prefs().metronome_track, -1);
+    }
 
     /// Record armed and the pattern playing from its start, as the app's frame sees it: the take is open.
     fn start_take(app: &mut LoopcraftApp) {
@@ -1714,21 +2058,33 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Two ports, "Keys" and "Pads"; a port delivers only while it is open.
+    /// Keys, Pads, any extra test ports and those plugged in since. A port delivers only while it is open.
     #[derive(Clone, Default)]
     struct Ports {
+        extra: Vec<&'static str>,
         open: Rc<RefCell<BTreeSet<String>>>,
         sent: Rc<RefCell<Vec<(&'static str, [u8; 3])>>>,
+        plugged: Rc<RefCell<Vec<String>>>,
+        busy_released: Rc<std::cell::Cell<bool>>,
     }
 
     impl MidiInputHost for Ports {
         fn ports(&self) -> Vec<String> {
-            vec!["Keys".into(), "Pads".into()]
+            ["Keys", "Pads"].into_iter().chain(self.extra.iter().copied()).map(String::from).chain(self.plugged.borrow().iter().cloned()).collect()
         }
 
         fn open(&mut self, ports: &BTreeSet<String>) -> Result<(), String> {
-            *self.open.borrow_mut() = ports.clone();
-            if ports.contains("Busy") { Err("Busy: in use".into()) } else { Ok(()) }
+            // "Busy" opens once released; a "Stuck …" port never does. Every failure is said, as a system host does.
+            let busy = |name: &String| name.starts_with("Stuck") || (name == "Busy" && !self.busy_released.get());
+            *self.open.borrow_mut() = self.ports().into_iter().filter(|name| ports.contains(name) && !busy(name)).collect();
+            let failed: Vec<_> = ports.iter().filter(|name| busy(name)).map(|name| format!("{name}: in use")).collect();
+            if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+        }
+
+        /// As the system host does: the named port opening is success, whatever else failed.
+        fn enable(&mut self, name: &str, wanted: &BTreeSet<String>) -> Result<(), String> {
+            let result = self.open(wanted);
+            if self.open.borrow().contains(name) { Ok(()) } else { result.and(Err(format!("{name}: disconnected"))) }
         }
 
         fn poll(&mut self) -> Vec<(std::sync::Arc<str>, MidiEvent)> {
@@ -1737,7 +2093,8 @@ mod tests {
                 .borrow_mut()
                 .drain(..)
                 .filter(|(port, _)| open.contains(*port))
-                .filter_map(|(port, message)| Some((port.into(), MidiEvent::parse(&message)?)))
+                // A sync message takes its first byte alone.
+                .filter_map(|(port, message)| Some((port.into(), MidiEvent::parse(&message).or_else(|| MidiEvent::parse_at(&message[..1], 0))?)))
                 .collect()
         }
     }
@@ -1797,6 +2154,267 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn midi_rig(ports: &Ports) -> crate::rig::Rig {
+        let host = ports.clone();
+        // Four frames a second: a scan of the ports every eight.
+        crate::rig::Rig::hosted(loopcraft_engine::Session::default(), 0.25, move |app| app.with_midi_input(Box::new(host)))
+    }
+
+    #[test]
+    fn a_keyboard_connected_while_the_app_runs_is_named_in_a_notice_that_switches_it_on() {
+        let dir = sandbox("midi-hotplug");
+        let ports = Ports::default();
+        let mut rig = midi_rig(&ports);
+        rig.run("options.set", json!({"midi_inputs": ["Keys", "Unplugged"]}));
+        let notices = |rig: &crate::rig::Rig| rig.app().last_widgets.iter().filter(|(id, _)| id == "settings.midi.connected").count();
+
+        // What is connected as the app starts is no news: Pads stays off, unannounced.
+        rig.frames(12);
+        assert_eq!(notices(&rig), 0);
+
+        // Plugged in with Settings closed: one notice names it, and keeps naming only it.
+        assert!(rig.app().session.view.settings.is_none());
+        ports.plugged.borrow_mut().push("Synth (USB)".into());
+        rig.frames(12);
+        assert_eq!(notices(&rig), 1);
+        rig.h.get_by_label("MIDI keyboard connected: Synth (USB)");
+        assert!(!ports.open.borrow().contains("Synth (USB)"), "not on until asked");
+
+        // Enable switches it on beside the ports that were on, and its next note lands in the armed pattern.
+        rig.click("settings.midi.connected.enable");
+        assert_eq!(notices(&rig), 0);
+        assert_eq!(rig.app().session.prefs().midi_inputs, ["Keys", "Synth (USB)", "Unplugged"].map(String::from).into());
+        assert_eq!(*ports.open.borrow(), ["Keys", "Synth (USB)"].map(String::from).into());
+        let app = rig.h.state_mut();
+        start_take(app);
+        ports.sent.borrow_mut().push(("Synth (USB)", [0x90, 64, 127]));
+        app.midi_input();
+        app.transport.tick = 24.0;
+        ports.sent.borrow_mut().push(("Synth (USB)", [0x80, 64, 0]));
+        app.midi_input();
+        let notes: Vec<_> = app.session.project.patterns[0].notes.values().flatten().map(|n| (n.key, n.start, n.len)).collect();
+        assert_eq!(notes, [(64, 0, 24)]);
+        app.recording = false;
+
+        // Unplugged and plugged again it is on already: no notice, it is simply opened again.
+        ports.plugged.borrow_mut().clear();
+        rig.frames(12);
+        assert_eq!(*ports.open.borrow(), ["Keys".to_owned()].into());
+        ports.plugged.borrow_mut().push("Synth (USB)".into());
+        rig.frames(12);
+        assert_eq!(notices(&rig), 0);
+        assert!(ports.open.borrow().contains("Synth (USB)"));
+
+        // Another one, dismissed, stays off.
+        ports.plugged.borrow_mut().push("Drums".into());
+        rig.frames(12);
+        assert_eq!(notices(&rig), 1);
+        rig.click("settings.midi.connected.dismiss");
+        assert_eq!(notices(&rig), 0);
+        assert!(!rig.app().session.prefs().midi_inputs.contains("Drums"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_busy_keyboard_can_retry_or_dismiss_while_settings_is_closed() {
+        let ports = Ports::default();
+        let mut rig = midi_rig(&ports);
+        rig.run("options.set", json!({"midi_inputs": ["Keys"]}));
+        for retry in [false, true] {
+            ports.plugged.borrow_mut().push("Busy".into());
+            rig.frames(12);
+            rig.click("settings.midi.connected.enable");
+            rig.h.get_by_label("Retry");
+            assert!(rig.h.output().shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.text() == "Busy: in use")));
+            assert!(rig.app().session.view.settings.is_none());
+            assert_eq!(*ports.open.borrow(), ["Keys".to_owned()].into());
+            assert_eq!(rig.app().session.prefs().midi_inputs, *ports.open.borrow());
+            if retry {
+                ports.busy_released.set(true);
+                rig.click("settings.midi.connected.enable");
+                start_take(rig.h.state_mut());
+                ports.sent.borrow_mut().push(("Busy", [0x90, 64, 127]));
+                rig.h.state_mut().midi_input();
+                rig.h.state_mut().transport.tick += 24.0;
+                ports.sent.borrow_mut().push(("Busy", [0x80, 64, 0]));
+                rig.h.state_mut().midi_input();
+                assert!(rig.app().session.project.patterns[0].notes.values().flatten().any(|note| note.key == 64 && note.len == 24));
+                assert_eq!(*ports.open.borrow(), ["Busy", "Keys"].map(String::from).into());
+            } else {
+                rig.click("settings.midi.connected.dismiss");
+                ports.plugged.borrow_mut().clear();
+                rig.frames(12);
+            }
+            assert!(!rig.has("settings.midi.connected"));
+        }
+    }
+
+    #[test]
+    fn a_busy_keyboard_beside_failing_inputs_keeps_its_actions_on_a_small_scaled_screen() {
+        let stuck = ["Stuck Controller One", "Stuck Controller Two", "Stuck Controller Three", "Stuck Controller Four", "Stuck Controller Five"];
+        let ports = Ports { extra: stuck.to_vec(), ..Ports::default() };
+        let mut rig = midi_rig(&ports);
+        rig.run("options.set", json!({"ui_scale": 2.5}));
+        rig.h.set_size(vec2(1024.0, 600.0) / 2.5);
+        rig.h.state_mut().session.view.browser = true;
+        let mut saved: BTreeSet<String> = stuck.map(String::from).into();
+        saved.insert("Keys".into());
+        rig.run("options.set", json!({"midi_inputs": saved}));
+        rig.frames(12);
+        ports.plugged.borrow_mut().push("Busy".into());
+        rig.frames(12);
+        rig.click("settings.midi.connected.enable");
+        let actions_fit = |rig: &crate::rig::Rig| {
+            let screen = rig.h.ctx.content_rect();
+            let (enable, dismiss) = (rig.rect("settings.midi.connected.enable"), rig.rect("settings.midi.connected.dismiss"));
+            screen.contains_rect(enable) && screen.contains_rect(dismiss)
+        };
+        // Only the named keyboard's failure is said, not every saved input's.
+        rig.h.get_by_label("Retry");
+        let texts = |rig: &crate::rig::Rig| -> Vec<String> {
+            rig.h
+                .output()
+                .shapes
+                .iter()
+                .filter_map(|shape| if let egui::Shape::Text(t) = &shape.shape { Some(t.galley.text().to_owned()) } else { None })
+                .collect()
+        };
+        assert!(texts(&rig).iter().any(|text| text == "Busy: in use") && !texts(&rig).iter().any(|text| text.contains("Stuck")));
+        assert!(actions_fit(&rig));
+        assert_eq!(*ports.open.borrow(), ["Keys".to_owned()].into());
+
+        // However long the failure, it is cut to the room there is and the actions stay on screen.
+        rig.h.state_mut().settings.midi_error = Some(("Busy".into(), "The port could not be opened. ".repeat(40)));
+        rig.frames(1);
+        assert!(actions_fit(&rig));
+        assert!(
+            rig.h
+                .output()
+                .shapes
+                .iter()
+                .any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.elided && t.galley.text().starts_with("The port")))
+        );
+
+        // Retried once free: the next note is recorded and Keys stays on beside it.
+        ports.busy_released.set(true);
+        rig.click("settings.midi.connected.enable");
+        assert!(!rig.has("settings.midi.connected"));
+        saved.insert("Busy".into());
+        assert_eq!(rig.app().session.prefs().midi_inputs, saved);
+        assert_eq!(*ports.open.borrow(), ["Busy", "Keys"].map(String::from).into());
+        let app = rig.h.state_mut();
+        start_take(app);
+        ports.sent.borrow_mut().push(("Busy", [0x90, 64, 127]));
+        app.midi_input();
+        app.transport.tick += 24.0;
+        ports.sent.borrow_mut().push(("Busy", [0x80, 64, 0]));
+        app.midi_input();
+        assert!(app.session.project.patterns[0].notes.values().flatten().any(|note| note.key == 64 && note.len == 24));
+    }
+
+    #[test]
+    fn midi_notices_keep_each_keyboard_until_answered_or_disconnected() {
+        let ports = Ports::default();
+        let mut rig = midi_rig(&ports);
+        ports.plugged.borrow_mut().extend(["Bass", "Organ", "Spare"].map(String::from));
+        rig.frames(12);
+        ports.plugged.borrow_mut().retain(|name| name != "Spare");
+        ports.plugged.borrow_mut().push("Accordion".into());
+        rig.frames(12);
+        assert!(rig.app().session.view.settings.is_none());
+        for name in ["Bass", "Organ", "Accordion"] {
+            rig.h.get_by_label(&format!("MIDI keyboard connected: {name}"));
+            rig.click("settings.midi.connected.enable");
+        }
+        assert!(!rig.has("settings.midi.connected"));
+        assert_eq!(*ports.open.borrow(), ["Bass", "Organ", "Accordion"].map(String::from).into());
+    }
+
+    #[test]
+    fn midi_notice_announces_each_displayed_name_once_without_moving_focus() {
+        use egui_kittest::kittest::NodeT;
+
+        let ports = Ports::default();
+        let mut rig = midi_rig(&ports);
+        let focus = egui::Id::unique("transport.play");
+        rig.h.ctx.memory_mut(|m| m.request_focus(focus));
+        ports.plugged.borrow_mut().extend(["Bass (USB)", "Organ: Keys"].map(String::from));
+        let mut changes = Vec::new();
+        let mut previous = None;
+        for frame in 0..24 {
+            if frame == 12 {
+                ports.plugged.borrow_mut().remove(0);
+            }
+            rig.frames(1);
+            assert_eq!(rig.h.ctx.memory(|m| m.focused()), Some(focus));
+            let current = rig.h.query_by(|node| node.live() == egui::accesskit::Live::Polite).map(|node| (node.accesskit_node().id(), node.value()));
+            if current != previous
+                && let Some((_, name)) = &current
+            {
+                changes.push(name.clone());
+            }
+            previous = current;
+        }
+        let names: Vec<_> = changes.iter().map(|name| name.as_deref()).collect();
+        assert_eq!(names, [Some("MIDI keyboard connected: Bass (USB)"), Some("MIDI keyboard connected: Organ: Keys")]);
+    }
+
+    #[test]
+    fn midi_notice_preserves_every_saved_input_at_capacity() {
+        let ports = Ports::default();
+        let mut rig = midi_rig(&ports);
+        rig.run("options.set", json!({"ui_scale": 2.5}));
+        assert_eq!(rig.h.ctx.zoom_factor(), 2.5);
+        rig.h.set_size(vec2(1024.0, 600.0) / 2.5);
+        rig.h.state_mut().session.view.browser = true;
+        let mut saved: BTreeSet<_> = (1..prefs::MAX_PORTS).map(|i| format!("Keyboard {i}")).collect();
+        saved.insert("Keys".into());
+        rig.run("options.set", json!({"midi_inputs": saved}));
+        ports.plugged.borrow_mut().extend(["Launchkey Mini MK3", "Zither"].map(String::from));
+        rig.frames(12);
+        for name in ["Launchkey Mini MK3", "Zither"] {
+            rig.click("settings.midi.connected.enable");
+            assert_eq!(rig.app().session.prefs().midi_inputs, saved);
+            assert_eq!(*ports.open.borrow(), ["Keys".to_owned()].into());
+            assert!(rig.app().status.contains("Switch one off") && rig.app().status.contains(name));
+            assert!(rig.app().session.view.settings.is_none());
+            let title = rig.rect("settings.midi.connected");
+            let enable = rig.rect("settings.midi.connected.enable");
+            let dismiss = rig.rect("settings.midi.connected.dismiss");
+            let screen = rig.h.ctx.content_rect();
+            assert!(screen.contains_rect(enable) && screen.contains_rect(dismiss) && enable.right() <= dismiss.left());
+            let message_row = Rect::from_min_max(title.left_bottom(), pos2(title.right(), enable.top()));
+            for (label, row) in
+                [(format!("MIDI keyboard connected: {name}"), title), ("All 64 inputs are enabled. Switch one off in MIDI settings.".into(), message_row)]
+            {
+                let (ink, clip) = rig
+                    .h
+                    .output()
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            assert!(!text.galley.elided);
+                            Some((text.visual_bounding_rect(), shape.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .expect("notice text painted");
+                assert!(row.intersect(clip).intersect(screen).contains_rect(ink), "{label}: ink {ink:?}, row {row:?}, clip {clip:?}");
+            }
+            rig.h.get_by_label(&format!("MIDI keyboard connected: {name}"));
+            if name == "Launchkey Mini MK3" {
+                rig.click("settings.midi.connected.dismiss");
+            }
+        }
+        saved.remove("Keyboard 1");
+        rig.run("options.set", json!({ "midi_inputs": saved }));
+        rig.click("settings.midi.connected.enable");
+        saved.insert("Zither".into());
+        assert_eq!(rig.app().session.prefs().midi_inputs, saved);
+        assert!(!rig.has("settings.midi.connected"));
+    }
+
     /// Two ports, "Keys" and "Pads", as a system has them: one can fail to open, and what a port
     /// sent waits to be taken whether or not it is still open (as the native host's inbox does).
     #[derive(Clone, Default)]
@@ -1850,9 +2468,12 @@ mod tests {
                 r.voice_count()
             })
         };
-        app.exec("options.set", json!({"midi_inputs": ["Keys", "Pads"], "midi_rack_preview": 10}));
+        app.exec("options.set", json!({"midi_inputs": ["Keys"], "midi_rack_preview": 10}));
         sync(&mut app, &ctx);
         play(&mut app, "Keys", [0x99, key, 100]);
+        app.exec("options.set", json!({"midi_inputs": ["Keys", "Pads"]}));
+        sync(&mut app, &ctx);
+        assert_eq!(settled(&app), 1, "enabling Pads preserves the Keys preview");
         play(&mut app, "Pads", [0x99, key, 100]);
         play(&mut app, "Keys", [0x90, key, 100]);
         assert_eq!(settled(&app), 3);
@@ -1925,6 +2546,232 @@ mod tests {
         assert_eq!(settled(&app), 1);
         play(&mut app, "Pads", [0x80, 48, 0]);
         assert_eq!(settled(&app), 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_midi_monitor_lists_what_arrives_in_order_and_leaves_the_score_alone() {
+        let dir = sandbox("midi-monitor");
+        let ctx = egui::Context::default();
+        let ports = Ports::default();
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_midi_input(Box::new(ports.clone()));
+        app.exec("options.set", json!({"midi_inputs": ["Keys"]}));
+        sync(&mut app, &ctx);
+        let before = json!(*app.session.project);
+        let listed = |app: &LoopcraftApp| -> Vec<(String, Option<u8>, String)> {
+            app.settings.heard.iter().map(|(port, event)| (port.to_string(), describe(event).0, describe(event).1)).collect()
+        };
+
+        // Record disarmed: a note on, controller 74 (linked to nothing), a message on the port that
+        // is off, and a note off, all in one frame.
+        assert!(!app.recording);
+        for (port, message) in [("Keys", [0x92, 60, 100]), ("Keys", [0xB2, 74, 64]), ("Pads", [0x90, 64, 100]), ("Keys", [0x82, 60, 42])] {
+            ports.sent.borrow_mut().push((port, message));
+        }
+        app.settings.rescan();
+        sync(&mut app, &ctx);
+        assert!(MidiEvent::parse_at(&[0xC2, 10], 0).is_none(), "program changes are unsupported");
+        let keys = || "Keys".to_string();
+        assert_eq!(
+            listed(&app),
+            [(keys(), Some(2), "Note on C5 (60) vel 100".into()), (keys(), Some(2), "CC 74 = 64".into()), (keys(), Some(2), "Note off C5 (60)".into())]
+        );
+        assert_eq!(json!(*app.session.project), before, "the score is untouched");
+
+        // The rest of what is taken reads in the device's own numbers; the clock is not listed.
+        let others = [
+            (MidiEvent::parse(&[0xE0, 0, 64]).unwrap(), Some(0), "Pitch bend 8192"),
+            (MidiEvent::Pressure { channel: 1, key: Some(61), value: 1.0 }, Some(1), "Key pressure C#5 (61) = 127"),
+            (MidiEvent::Pressure { channel: 15, key: None, value: 0.0 }, Some(15), "Channel pressure = 0"),
+            (MidiEvent::Sync { message: SyncMessage::Start, micros: 0 }, None, "Start"),
+            (MidiEvent::Sync { message: SyncMessage::Position(16), micros: 0 }, None, "Song position 16"),
+        ];
+        for (event, channel, said) in others {
+            assert_eq!(describe(&event), (channel, said.to_string()));
+        }
+        for message in [[0xF8, 0, 0]; 3] {
+            ports.sent.borrow_mut().push(("Keys", message));
+        }
+        assert_eq!(app.settings.midi_events().len(), 3, "clocks are delivered");
+        assert_eq!(app.settings.heard.len(), 3, "but not listed");
+
+        // It keeps the latest few, oldest first.
+        for key in 0..HEARD as u8 + 10 {
+            ports.sent.borrow_mut().push(("Keys", [0x90, key, 1]));
+        }
+        app.settings.midi_events();
+        let heard = listed(&app);
+        assert_eq!((heard.len(), heard[0].2.as_str(), heard[HEARD - 1].2.as_str()), (HEARD, "Note on A#0 (10) vel 1", "Note on C#6 (73) vel 1"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn midi_monitor_exposes_full_sources_in_order_and_scrolls_back() {
+        use crate::rig::Rig;
+        use egui::accesskit::{Live, Role};
+        use egui_kittest::kittest::{NodeT, Queryable};
+
+        let dir = sandbox("midi-monitor-log");
+        let keys = "Studio controller with a shared port name - Keyboard";
+        let pads = "Studio controller with a shared port name - Pads";
+        let ports = Ports { extra: vec![keys, pads], ..Default::default() };
+        let hosted = ports.clone();
+        let mut rig = Rig::hosted(loopcraft_engine::Session::default(), 1.0 / 60.0, move |app| app.with_midi_input(Box::new(hosted)));
+        rig.run("options.set", json!({"midi_inputs": [keys, pads]}));
+        rig.run("options.midi", json!({}));
+        ports.sent.borrow_mut().extend([(keys, [0x92, 60, 100]), (pads, [0xb2, 74, 64]), (keys, [0x82, 60, 42])]);
+        rig.frames(3);
+        let log = rig.h.get_by_role_and_label(Role::Log, "Incoming MIDI");
+        assert!(log.accesskit_node().is_read_only());
+        assert_eq!(log.accesskit_node().live(), Live::Polite);
+        let rows: Vec<_> = log.query_all_by_role(Role::Label).filter_map(|node| node.value()).collect();
+        let first = format!("{keys}   Ch 3   Note on C5 (60) vel 100");
+        assert_eq!(rows, [first.clone(), format!("{pads}   Ch 3   CC 74 = 64"), format!("{keys}   Ch 3   Note off C5 (60)")]);
+
+        let widgets = rig.send("ui.widgets", json!({"prefix": "settings.midi.monitor"}));
+        assert_eq!(widgets[0]["value"], rows.join("\n"));
+
+        for value in 0..24 {
+            ports.sent.borrow_mut().push((pads, [0xb2, 74, value]));
+        }
+        rig.frames(4);
+        let visible = |rig: &Rig, text: &str| {
+            rig.h
+                .query_by(|node| node.role() == Role::Label && node.value().as_deref() == Some(text))
+                .is_some_and(|node| rig.rect("settings.midi.monitor").contains(node.rect().center()))
+        };
+        assert!(visible(&rig, &format!("{pads}   Ch 3   CC 74 = 23")));
+        assert!(!visible(&rig, &first));
+        rig.send("ui.scroll", json!({"id": "settings.midi.monitor", "dy": 1500}));
+        assert!(visible(&rig, &first));
+
+        // The keyboard reaches it with Tab, scrolls it, and goes on past it. (Opened while a
+        // control has the keyboard, the window takes it.)
+        let newest = format!("{pads}   Ch 3   CC 74 = 23");
+        rig.h.state_mut().session.view.settings = None;
+        rig.key("Tab");
+        rig.h.state_mut().invoke("options.midi");
+        rig.frames(3);
+        let mut went = Vec::new();
+        while crate::tests_journeys::on(&rig) != "settings.midi.monitor" {
+            went.push(crate::tests_journeys::on(&rig));
+            rig.key("Tab");
+            assert!(went.len() < 40, "Tab never reaches the MIDI monitor: {went:?}");
+        }
+        rig.key("End");
+        assert!(visible(&rig, &newest) && !visible(&rig, &first));
+        rig.key("Home");
+        assert!(visible(&rig, &first) && !visible(&rig, &newest));
+        rig.key("PageDown");
+        rig.key("ArrowDown");
+        assert!(!visible(&rig, &first));
+        rig.key("ArrowUp");
+        rig.key("PageUp");
+        assert!(visible(&rig, &first));
+        rig.key("Tab");
+        assert_ne!(crate::tests_journeys::on(&rig), "settings.midi.monitor");
+
+        // Full of the same message, one more is a new row, and only the oldest row goes.
+        let rows = |rig: &Rig| -> BTreeSet<_> {
+            rig.h.get_by_role_and_label(Role::Log, "Incoming MIDI").query_all_by_role(Role::Label).map(|node| node.accesskit_node().id()).collect()
+        };
+        ports.sent.borrow_mut().extend([(pads, [0xb2, 74, 7]); HEARD]);
+        rig.frames(3);
+        let before = rows(&rig);
+        ports.sent.borrow_mut().push((pads, [0xb2, 74, 7]));
+        rig.frames(3);
+        let after = rows(&rig);
+        assert_eq!((before.len(), before.difference(&after).count(), after.difference(&before).count()), (HEARD, 1, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn input_scale_keeps_each_midi_ports_and_channels_pitch_until_release() {
+        let dir = sandbox("midi-scale");
+        for (port, channel) in [("Pads", 0), ("Keys", 1)] {
+            for reverse in [false, true] {
+                let ports = Ports::default();
+                let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_midi_input(Box::new(ports.clone()));
+                app.exec("options.set", json!({"midi_inputs": ["Keys", "Pads"]}));
+                sync(&mut app, &egui::Context::default());
+                let play = |app: &mut LoopcraftApp, port, message| {
+                    ports.sent.borrow_mut().push((port, message));
+                    app.midi_input();
+                };
+                let pressure = |app: &mut LoopcraftApp, status, expected| {
+                    play(app, "Keys", if status == 0xD0 { [status, 127, 0] } else { [status, 66, 127] });
+                    let entry = app.session.log().back().unwrap();
+                    assert_eq!(entry.command, "channel.pressure");
+                    let p: Value = serde_json::from_str(&entry.params).unwrap();
+                    assert_eq!((p["channel"].clone(), p["key"].clone()), expected);
+                };
+                app.exec("piano.scale", json!({"scale": "major", "midi": true}));
+                start_take(&mut app);
+                play(&mut app, "Keys", [0x90, 66, 100]);
+                pressure(&mut app, 0xA0, (json!(0), json!(65)));
+                app.exec("piano.scale", json!({"root": 2}));
+                play(&mut app, port, [0x90 + channel, 66, 100]);
+                app.exec("channel.select", json!({"channel": 1}));
+                pressure(&mut app, 0xA0, (json!(0), json!(65)));
+                pressure(&mut app, 0xD0, (json!(1), Value::Null));
+                let mut releases = [("Keys", 0, 65), (port, channel, 66)];
+                if reverse {
+                    releases.reverse();
+                }
+                for (i, (port, channel, pitch)) in releases.into_iter().enumerate() {
+                    app.transport.tick = (i + 1) as f64 * 48.0;
+                    play(&mut app, port, [0x80 + channel, 66, 0]);
+                    let written = &app.session.project.patterns[0].notes[&app.session.project.channels[0].id];
+                    assert_eq!(written.len(), i + 1);
+                    assert!(written.iter().any(|n| n.key == pitch && n.len == (i as u32 + 1) * 48));
+                }
+                assert!(app.held.is_empty());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn snapped_keys_on_two_channels_and_on_screen_keys_keep_their_own_notes() {
+        use loopcraft_engine::pianoroll::InputSource;
+        let dir = sandbox("midi-scale-channels");
+        for reverse in [false, true] {
+            let ports = Ports::default();
+            let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_midi_input(Box::new(ports.clone()));
+            app.exec("options.set", json!({"midi_inputs": ["Keys"]}));
+            sync(&mut app, &egui::Context::default());
+            let play = |app: &mut LoopcraftApp, message| {
+                ports.sent.borrow_mut().push(("Keys", message));
+                app.midi_input();
+            };
+            let voices = |app: &LoopcraftApp| app.session.with_renderer(|r| r.voice_count());
+            let channels = |app: &LoopcraftApp| app.held.iter().filter_map(|h| h.1.index(&app.session.project).map(|ch| (ch, h.0))).collect::<Vec<_>>();
+            app.exec("piano.scale", json!({"scale": "major", "midi": true}));
+            start_take(&mut app);
+            // F on the first channel, then F♯ (snapped to F) on the second: both sound.
+            play(&mut app, [0x90, 65, 100]);
+            app.exec("channel.select", json!({"channel": 1}));
+            play(&mut app, [0x90, 66, 100]);
+            assert_eq!((channels(&app), voices(&app)), (vec![(0, 65), (1, 65)], 2));
+            // The touch controller's F on the second channel shares its voice, and its release leaves it.
+            app.input_key(InputSource::Touch, 65, true, Some(1.0));
+            app.input_key(InputSource::Touch, 65, false, None);
+            assert_eq!((channels(&app), voices(&app)), (vec![(0, 65), (1, 65)], 2));
+            // Either can be let go first; each channel records its own F.
+            let mut releases = [(0, 65), (1, 66)];
+            if reverse {
+                releases.reverse();
+            }
+            for (i, (channel, key)) in releases.into_iter().enumerate() {
+                app.transport.tick = (i + 1) as f64 * 48.0;
+                play(&mut app, [0x80, key, 0]);
+                assert_eq!(channels(&app).len(), 1 - i);
+                let id = app.session.project.channels[channel].id;
+                let written: Vec<_> = app.session.project.patterns[0].notes[&id].iter().map(|n| (n.key, n.len)).collect();
+                assert_eq!(written, [(65, (i as u32 + 1) * 48)]);
+            }
+            assert!(app.held.is_empty() && app.keyed.is_empty());
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2239,7 +3086,7 @@ mod tests {
         // The pedal holds the key let go; lifted, it lets it go.
         play(&mut app, [0xB0, 64, 127]);
         play(&mut app, [0x80, 69, 0]);
-        assert_eq!((app.held.len(), app.sustained.as_slice()), (1, &[69][..]));
+        assert_eq!((app.held.len(), app.sustained.iter().map(|s| s.0).collect::<Vec<_>>()), (1, vec![69]));
         play(&mut app, [0xB0, 64, 0]);
         assert!(app.held.is_empty() && app.sustained.is_empty());
 
@@ -2283,7 +3130,7 @@ mod tests {
         play(&mut app, [0xB0, 64, 0]);
         play(&mut app, [0xE0, 0, 0x40]);
         assert!(app.session.project.channels[ch].volume == 0.0 && app.session.project.tempo < TEMPO_RANGE.1);
-        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice(), app.bent), (&[1][..], &[62][..], Some((ch, 1))));
+        assert_eq!((app.pedal.as_slice(), app.sustained.iter().map(|s| s.0).collect::<Vec<_>>(), app.bent), (&[1][..], vec![62], Some((ch, 1))));
 
         // The pedal learns the volume it is linked to, and with multilink on, tweaked, the volume
         // waits for a controller again. In one poll the pedal moves it, a knob relearns it, and the
@@ -2301,7 +3148,7 @@ mod tests {
         assert_eq!((app.pedal.as_slice(), app.session.project.channels[ch].volume), (&[1, 0][..], 1.0));
         // One pedal coming up leaves what the other still holds.
         play(&mut app, [0xB1, 64, 0]);
-        assert_eq!((app.pedal.as_slice(), app.sustained.as_slice()), (&[0][..], &[62][..]));
+        assert_eq!((app.pedal.as_slice(), app.sustained.iter().map(|s| s.0).collect::<Vec<_>>()), (&[0][..], vec![62]));
         play(&mut app, [0xB0, 64, 0]);
         play(&mut app, [0xE1, 0, 0x40]);
         assert!(app.pedal.is_empty() && app.sustained.is_empty() && app.held.is_empty() && app.bent.is_none());
@@ -2931,6 +3778,42 @@ mod tests {
         sync(&mut app, &ctx);
         deliver(&mut app, &[down]);
         assert_eq!(app.status, "No audio: Host is down");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_combination_bound_to_nothing_runs_nothing_though_it_holds_a_shortcut() {
+        let dir = sandbox("unbound-keys");
+        let ctx = egui::Context::default();
+        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default());
+        let ctrl = Modifiers::CTRL | Modifiers::COMMAND;
+        app.exec("transport.tempo", json!({"bpm": 150}));
+        // Redo moved to Ctrl+Y: Ctrl+Shift+Z is no one's now, and is not Undo's Ctrl+Z either.
+        app.exec("options.shortcut", json!({"command": "edit.redo", "shortcut": "Ctrl+Y"}));
+        press(&mut app, &ctx, Key::Z, ctrl | Modifiers::SHIFT);
+        release(&ctx, Key::Z);
+        // Nor is Ctrl+Alt+Z, which nothing ever had.
+        press(&mut app, &ctx, Key::Z, ctrl | Modifiers::ALT);
+        release(&ctx, Key::Z);
+        assert_eq!(app.session.project.tempo, 150.0, "an undo the user never asked for");
+        // Shift+F5 is not the playlist's F5.
+        app.exec("view.playlist", json!({"open": false}));
+        let closed = serde_json::to_value(&app.session.view).ok();
+        press(&mut app, &ctx, Key::F5, Modifiers::SHIFT);
+        assert_eq!(serde_json::to_value(&app.session.view).ok(), closed);
+        // The keys themselves still run their commands, with Ctrl and without.
+        press(&mut app, &ctx, Key::Z, ctrl);
+        assert_ne!(app.session.project.tempo, 150.0);
+        press(&mut app, &ctx, Key::F5, Modifiers::NONE);
+        assert_ne!(serde_json::to_value(&app.session.view).ok(), closed);
+        // Shift counts with Minus too: Undo on Ctrl+Shift+Minus leaves Ctrl+Minus unbound.
+        app.exec("transport.tempo", json!({"bpm": 150}));
+        app.exec("options.shortcut", json!({"command": "edit.undo", "shortcut": "Ctrl+Shift+Minus"}));
+        press(&mut app, &ctx, Key::Minus, ctrl);
+        release(&ctx, Key::Minus);
+        assert_eq!(app.session.project.tempo, 150.0, "Ctrl+Minus is bound to nothing");
+        press(&mut app, &ctx, Key::Minus, ctrl | Modifiers::SHIFT);
+        assert_ne!(app.session.project.tempo, 150.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

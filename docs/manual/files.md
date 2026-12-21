@@ -106,7 +106,10 @@ when the package is written is left out, and that includes a SoundFont, even one
 its `.sf2` is needed. The export still finishes; the hint bar names what it left out on one line,
 which a long path or several files can cut short. `file.exportZip` run by a script or an agent
 lists every file left out in its answer's `warnings`. **File ▸ Open zipped loop package…** unpacks the samples into a folder beside the zip (named
-after it, ending `_unpacked`) and opens the project unsaved: save it where you want to keep it.
+after it, ending `_unpacked`) and opens the project unsaved: save it where you want to keep it. **File ▸ Open…** (Ctrl+O) and
+dropping a `.zip` on the window open a package the same way. Like opening a project, each asks
+first when the open project has unsaved changes, and a zip without a project in it is reported
+without closing the open one.
 
 The size limit for opening and exporting a package is 256 MiB, including ZIP headers. Export
 stores every entry without compression. If you repack the ZIP, choose **Store** for every entry,
@@ -172,7 +175,8 @@ What becomes of what is in a MIDI file:
 | Tempo changes | The project's tempo (the first) and, when there are more, a tempo automation clip of steps. With none, a new project is at 120 BPM and a project the file is added to keeps its tempo |
 | Time signature | The project's, in a new project; added to an existing project, the file does not change the signature it starts in. Each later change becomes a [signature change](playlist.md#tempo-and-time-signature) of the song. One that is not on a bar line counts from the next bar line; one a project cannot keep (more than 32 beats, or a 64th-note beat) is dropped and counted |
 | Markers and cue points | Playlist markers |
-| Pitch bend, other controllers, channel pressure, later program changes | Dropped, and counted in the report |
+| Pitch bend | A "*channel* pitch" automation clip of steps, in semitones: the wheel all the way up or down bends by the channel's bend range, which the file sets with registered parameter 0 (controllers 101 and 100 at 0, then data entry, controllers 6 and 38), or two semitones when it sets none. It starts at rest. A channel that merges several MIDI channels follows the bend of the one that plays most of its notes; the others' bends are dropped and counted unless they are the same. Notes for a pattern have no place for it, so there it is dropped and counted. Instruments that take their pitch when a note starts (the Pluck, for one) bend the notes that start during a bend, not the notes already ringing |
+| Other controllers, channel pressure, later program changes | Dropped, and counted in the report |
 | Lyrics, polyphonic aftertouch, system exclusive data, key signatures | Left out |
 
 A file that is cut short, has wrong lengths in it or garbage after its end gives what could be read
@@ -301,7 +305,8 @@ longer have any.
 - A MIDI export uses only the range (full song or pattern) and its own two choices; the audio
   options do not apply to it.
 - MIDI import and export were tested on files LoopCraft's tests build by hand and on its own
-  exports, not on files from other programs. Pitch bend is not imported.
+  exports, not on files from other programs. A MIDI export writes no pitch bend or controller
+  curves: only each channel's volume and pan at the start.
 - Controllers belong to a MIDI channel: every channel of the project that plays a MIDI channel's
   notes follows its controllers, wherever they are in the file (on a mixing track, say, or on
   another track that plays it too). What a track sets up to the MIDI channel's first note (on any

@@ -243,18 +243,22 @@ fn move_effect(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(serde_json::json!({"slot": to}))
 }
 
-/// Renumbers the effect slots of insert `at` in everything that names one: `to` says where a slot
-/// went, `None` that its effect is gone, and what named it with it.
-pub(crate) fn reslot(s: &mut Session, at: usize, to: impl Fn(usize) -> Option<usize>) {
-    retarget(s, |target| match target {
+/// The insert and slot inside a target that names an effect.
+fn target_effect(target: &mut Target) -> Option<(&mut usize, &mut usize)> {
+    match target {
         Target::EffectMix { insert, slot }
         | Target::EffectParam { insert, slot, .. }
         | Target::EffectEnabled { insert, slot }
-        | Target::EffectPluginParam { insert, slot, .. }
-            if *insert == at =>
-        {
-            to(*slot).map(|new| *slot = new).is_some()
-        }
+        | Target::EffectPluginParam { insert, slot, .. } => Some((insert, slot)),
+        _ => None,
+    }
+}
+
+/// Renumbers the effect slots of insert `at` in everything that names one: `to` says where a slot
+/// went, `None` that its effect is gone, and what named it with it.
+pub(crate) fn reslot(s: &mut Session, at: usize, to: impl Fn(usize) -> Option<usize>) {
+    retarget(s, |target| match target_effect(target) {
+        Some((insert, slot)) if *insert == at => to(*slot).map(|new| *slot = new).is_some(),
         _ => true,
     });
 }
@@ -295,22 +299,44 @@ fn replace_effect(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+pub(super) struct CopiedEffect {
+    effect: EffectSlot,
+    // The clipboard survives edits and undo. Resolve the effect's current slot on each paste.
+    target_instance: Option<u64>,
+}
+
 fn copy_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let (i, slot) = (index(p, "insert", s.insert)?, need_index(p, "slot")?);
     let fx = s.project.mixer.get(i).ok_or_else(|| missing("mixer track", i))?.effects.get(slot).ok_or_else(|| missing("effect slot", slot))?;
     let kind = fx.plugin.kind.id();
-    s.effect_clip = Some(fx.clone());
+    let mut effect = fx.clone();
+    let target_instance = effect.link.as_mut().and_then(target_effect).and_then(|(i, n)| s.project.mixer.get(*i)?.effects.get(*n)).map(|fx| fx.instance);
+    s.effect_clip = Some(CopiedEffect { effect, target_instance });
     Ok(json!({"kind": kind}))
 }
 
 fn paste_effect(s: &mut Session, p: &Value) -> Result<Value> {
-    let mut fx = s.effect_clip.clone().ok_or_else(|| Error::BadParam("no effect has been copied (mixer.copyEffect)".into()))?;
-    // What a copied Peak Controller drove may have left the project since.
-    fx.link = fx.link.filter(|target| s.project.can_link(target));
+    let copied = s.effect_clip.as_ref().ok_or_else(|| Error::BadParam("no effect has been copied (mixer.copyEffect)".into()))?;
+    let replacing = p.get("slot").is_some_and(|slot| !slot.is_null()).then(|| slot_at(s, p)).transpose()?;
+    let mut fx = copied.effect.clone();
+    fx.link = fx.link.and_then(|mut target| {
+        if let Some((insert, slot)) = target_effect(&mut target) {
+            let instance = copied.target_instance?;
+            let at = s.project.mixer.iter().enumerate().find_map(|(i, track)| {
+                let n = track.effects.iter().position(|effect| effect.instance == instance)?;
+                Some((i, n))
+            })?;
+            if Some(at) == replacing {
+                return None;
+            }
+            (*insert, *slot) = at;
+        }
+        s.project.can_link(&target).then_some(target)
+    });
     // A paste is an effect of its own, not the one it was copied from.
     fx.renew();
-    if p.get("slot").is_some_and(|slot| !slot.is_null()) {
-        let (at, kind) = (slot_at(s, p)?, fx.plugin.kind);
+    if let Some(at) = replacing {
+        let kind = fx.plugin.kind;
         let was = std::mem::replace(slot_mut(s, p)?, fx).plugin.kind;
         rekind(s, at, was, kind);
         return Ok(json!({"slot": at.1}));
@@ -627,7 +653,9 @@ fn layout(s: &mut Session, p: &Value) -> Result<Value> {
 fn reset_track(s: &mut Session, p: &Value) -> Result<Value> {
     let at = index(p, "insert", s.insert)?;
     keep_sends(s, at, |_| false);
-    *insert_mut(s, p)? = Default::default();
+    let insert = insert_mut(s, p)?;
+    // Still the same track: what is bound to it (the click) stays on it.
+    *insert = Insert { instance: insert.instance, ..Default::default() };
     reslot(s, at, |_| None);
     Ok(Value::Null)
 }
@@ -1041,6 +1069,55 @@ mod tests {
         let warnings = opened.replace_project((*cached.project).clone(), None);
         assert!(warnings.iter().filter(|w| w.starts_with("silent.wav: ") && w.contains("silence")).count() == 1, "{warnings:?}");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_copied_controller_follows_its_effect_through_slot_and_track_moves_and_undo() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        for kind in ["peak-controller", "delay", "reverb"] {
+            run(&mut s, "mixer.addEffect", json!({"insert": 2, "kind": kind}));
+        }
+        run(&mut s, "mixer.linkEffect", json!({"insert": 2, "slot": 0, "target": {"type": "effect-mix", "insert": 2, "slot": 1}}));
+        run(&mut s, "mixer.copyEffect", json!({"insert": 2, "slot": 0}));
+        run(&mut s, "mixer.moveEffect", json!({"insert": 2, "slot": 2, "to": 1}));
+        run(&mut s, "mixer.pasteEffect", json!({"insert": 2}));
+        assert_eq!(s.project.mixer[2].effects[3].link, Some(Target::EffectMix { insert: 2, slot: 2 }));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "mixer.moveInsert", json!({"insert": 2, "to": 4}));
+        run(&mut s, "mixer.pasteEffect", json!({"insert": 2}));
+        assert_eq!(s.project.mixer[2].effects[0].link, Some(Target::EffectMix { insert: 4, slot: 1 }));
+    }
+
+    #[test]
+    fn a_pasted_controller_does_not_drive_what_took_its_targets_place() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        for kind in ["envelope-controller", "delay", "delay"] {
+            run(&mut s, "mixer.addEffect", json!({"insert": 2, "kind": kind}));
+        }
+        run(&mut s, "mixer.linkEffect", json!({"insert": 2, "slot": 0, "target": {"type": "effect-enabled", "insert": 2, "slot": 1}}));
+        run(&mut s, "mixer.copyEffect", json!({"insert": 2, "slot": 0}));
+        // A second Delay in the same slot has a perfectly valid switch of its own.
+        for (id, p) in [("mixer.removeEffect", json!({"insert": 2, "slot": 1})), ("mixer.replaceEffect", json!({"insert": 2, "slot": 1, "kind": "delay"}))] {
+            run(&mut s, id, p);
+            run(&mut s, "mixer.pasteEffect", json!({"insert": 3}));
+            assert_eq!(s.project.mixer[3].effects[0].link, None, "{id}");
+            run(&mut s, "edit.undo", json!({}));
+            run(&mut s, "edit.undo", json!({}));
+        }
+        run(&mut s, "mixer.pasteEffect", json!({"insert": 2, "slot": 1}));
+        assert_eq!(s.project.mixer[2].effects[1].link, None, "the paste itself replaced the target");
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "mixer.pasteEffect", json!({"insert": 3}));
+        assert_eq!(s.project.mixer[3].effects[0].link, Some(Target::EffectEnabled { insert: 2, slot: 1 }));
+
+        // A link to the track itself needs no effect instance.
+        run(&mut s, "mixer.linkEffect", json!({"insert": 2, "slot": 0, "target": {"type": "insert-volume", "insert": 2}}));
+        run(&mut s, "mixer.copyEffect", json!({"insert": 2, "slot": 0}));
+        run(&mut s, "mixer.pasteEffect", json!({"insert": 2, "slot": 1}));
+        assert_eq!(s.project.mixer[2].effects[1].link, Some(Target::InsertVolume { insert: 2 }));
     }
 
     #[test]

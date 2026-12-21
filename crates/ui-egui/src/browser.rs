@@ -730,13 +730,14 @@ fn build(app: &mut LoopcraftApp, st: &mut State, favorites: &[String], roots: Ve
             let factory = presets::FACTORY.iter().map(|preset| (preset.kind, preset.name, ""));
             for (kind, name, mark) in factory.chain(own.iter().map(|(kind, name)| (*kind, name.as_str(), "  (yours)"))) {
                 // An instrument's preset goes to the selected channel, an effect's to the first
-                // such effect on the selected mixer track.
+                // such effect on the selected mixer track; the kind refuses another plugin's
+                // preset of the same name.
                 let (params, menu) = if kind.is_generator() {
-                    (json!({"name": name}), "Load into selected channel")
+                    (json!({"name": name, "kind": kind.id()}), "Load into selected channel")
                 } else {
                     let effects = project.mixer.get(app.session.insert).map(|insert| &insert.effects);
                     let slot = effects.and_then(|fx| fx.iter().position(|slot| slot.plugin.kind == kind)).unwrap_or(0);
-                    (json!({"name": name, "slot": slot}), "Load into selected mixer track")
+                    (json!({"name": name, "kind": kind.id(), "slot": slot}), "Load into selected mixer track")
                 };
                 let (icon, tint) = look(kind.is_generator());
                 let text = format!("{}: {name}{mark}", kind.label());
@@ -1702,6 +1703,33 @@ mod tests {
         drag(&mut h, "browser.plugin.pluck", "rack.0.name", vec2(0.0, -14.0));
         assert_eq!((names(&h).len(), names(&h)[0].as_str()), (10, "Pluck"));
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_preset_row_never_loads_another_plugins_preset_of_the_same_name() {
+        crate::rig::scratch_data();
+        let mut s = loopcraft_engine::Session::default();
+        let channel = s.execute("channel.add", &json!({"kind": "additive"})).unwrap()["channel"].as_u64().unwrap() as usize;
+        s.execute("channel.select", &json!({"channel": channel})).unwrap();
+        s.execute("mixer.addEffect", &json!({"insert": 1, "kind": "multiband"})).unwrap();
+        s.execute("mixer.select", &json!({"insert": 1})).unwrap();
+        let mut rig = crate::rig::Rig::with(s, 1.0 / 60.0);
+        let before = rig.app().session.project.clone();
+        for (query, row) in [("bell", "browser.preset.fm.Bell"), ("loud", "browser.preset.limiter.Loud")] {
+            rig.run("tools.browserFind", json!({"query": query}));
+            rig.frames(3);
+            rig.click(row);
+            assert_eq!(*rig.app().session.project, *before, "{row} loaded another plugin's preset");
+            assert!(!rig.app().status.is_empty(), "{row} says why");
+        }
+        // The rows of the plugins that are there load their own.
+        rig.click("browser.preset.multiband.Loud");
+        rig.run("tools.browserFind", json!({"query": "bell"}));
+        rig.frames(3);
+        rig.click("browser.preset.additive.Bell");
+        let project = &rig.app().session.project;
+        assert!(project.mixer[1].effects[0].plugin != before.mixer[1].effects[0].plugin, "{}", rig.app().status);
+        assert!(project.channels[channel].plugin != before.channels[channel].plugin, "{}", rig.app().status);
     }
 
     #[test]

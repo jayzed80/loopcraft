@@ -186,7 +186,8 @@ fn pick<T: Copy + PartialEq>(
     widgets::dropdown(app, ui, &format!("audioedit.{key}"), drop, &label(current), &names, at, hint).and_then(|n| options.get(n).copied())
 }
 
-/// The effects the Effect key can run: each mixer slot's as it is set, then every effect kind.
+/// The effects the Effect key can run: each mixer slot's as it is set, then every effect kind on
+/// offer (Options ▸ Manage plugins), the favourites first.
 fn effects(project: &Project) -> Vec<(Option<(usize, usize)>, PluginKind, String)> {
     let track = |i: usize, name: &str| {
         if !name.is_empty() {
@@ -200,7 +201,7 @@ fn effects(project: &Project) -> Vec<(Option<(usize, usize)>, PluginKind, String
     let slots = project.mixer.iter().enumerate().flat_map(|(i, insert)| {
         insert.effects.iter().enumerate().map(move |(n, fx)| (Some((i, n)), fx.plugin.kind, format!("{} · {}", track(i, &insert.name), fx.plugin.kind.label())))
     });
-    let kinds = PluginKind::ALL.iter().filter(|k| !k.is_generator()).map(|k| (None, *k, k.label().to_string()));
+    let kinds = loopcraft_engine::workspace::visible_kinds().into_iter().filter(|k| !k.is_generator()).map(|k| (None, k, k.label().to_string()));
     slots.chain(kinds).collect()
 }
 
@@ -1111,6 +1112,22 @@ mod tests {
 
     fn editor<'a>(h: &'a Harness<'_, LoopcraftApp>) -> &'a State {
         &h.state().session.view.audio_editor
+    }
+
+    #[test]
+    fn the_effect_list_offers_only_the_shown_effects_the_favourites_first() {
+        crate::rig::scratch_data();
+        let mut s = Session::default();
+        s.execute("options.plugins", &json!({"kind": "reverb", "hidden": true})).unwrap();
+        s.execute("options.plugins", &json!({"kind": "limiter", "favorite": true})).unwrap();
+        s.execute("mixer.addEffect", &json!({"insert": 1, "kind": "reverb"})).unwrap();
+        let choices = effects(&s.project);
+        // A mixer slot stays on offer as it is set, even with its kind hidden.
+        assert!(choices.iter().any(|(slot, kind, _)| *slot == Some((1, 0)) && *kind == PluginKind::Reverb), "{choices:?}");
+        let kinds: Vec<PluginKind> = choices.into_iter().filter(|(slot, ..)| slot.is_none()).map(|(_, kind, _)| kind).collect();
+        assert!(!kinds.contains(&PluginKind::Reverb), "{kinds:?}");
+        assert!(kinds.iter().all(|k| !k.is_generator()), "{kinds:?}");
+        assert_eq!(kinds.first(), Some(&PluginKind::Limiter), "{kinds:?}");
     }
 
     #[test]

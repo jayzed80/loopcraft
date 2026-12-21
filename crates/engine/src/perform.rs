@@ -466,6 +466,23 @@ mod tests {
     }
 
     #[test]
+    fn letting_go_of_a_gate_pad_keeps_the_clip_launched_after_it() {
+        let mut s = session();
+        run(&mut s, "perform.toggle", json!({"on": true}));
+        run(&mut s, "perform.mode", json!({"clip": 0, "mode": "gate"}));
+        run(&mut s, "perform.launch", json!({"clip": 0}));
+        play(&s, BAR + 10);
+        assert!(lanes(&s)[0].playing.is_some_and(|p| p.clip == 0));
+        let at = run(&mut s, "perform.launch", json!({"clip": 1}))["at"].as_f64();
+        run(&mut s, "perform.launch", json!({"clip": 0, "release": true}));
+        // The gate clip stops at once; the clip that waits still starts at its line.
+        assert_eq!(lanes(&s)[0].playing, None);
+        assert!(lanes(&s)[0].queued.is_some_and(|q| q.clip == Some(1) && Some(q.at) == at));
+        play(&s, 2 * BAR);
+        assert!(lanes(&s)[0].playing.is_some_and(|p| p.clip == 1 && Some(p.origin) == at));
+    }
+
+    #[test]
     fn a_take_is_written_into_the_playlist_where_it_played_as_one_step() {
         let mut s = session();
         run(&mut s, "tools.performanceMode", json!({}));

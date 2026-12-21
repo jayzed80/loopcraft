@@ -489,7 +489,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         Err(fault) => return Err(failed(s, fault)),
     };
     let (before, selected, undo, redo) = (s.project.clone(), (s.pattern, s.channel, s.insert), s.undo.clone(), s.redo.clone());
-    let (armed, track_edits) = (s.view.arrange.armed, s.track_edits);
+    let (armed, track_edits, mixer_edits) = (s.view.arrange.armed, s.track_edits, s.mixer_edits);
     let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
     if s.scripts.depth == 0 {
         s.scripts.left = MAX_STEPS;
@@ -514,6 +514,12 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             s.dirty |= dirty || !Arc::ptr_eq(&before, &s.project);
             (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (before, selected, undo, redo, None, path);
             s.view.arrange.armed = armed;
+            // Putting back mixer tracks the script renumbered renumbers them again: the meters'
+            // peaks gathered meanwhile, and those selected together, are by the script's order.
+            if s.mixer_edits != mixer_edits {
+                s.together.clear();
+                s.mixer_edits = s.mixer_edits.wrapping_add(1);
+            }
             s.sync();
             return Err(failed(s, fault));
         }
@@ -523,7 +529,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     // A script that undid or redid leaves the history as it would be by hand: an undo is no edit.
     if !script.each && s.path == path && s.scripts.stepped == stepped {
         // A script that only took the armed track elsewhere among tracks like it changed it too.
-        let changed = !Arc::ptr_eq(&before, &s.project) && (*before != *s.project || s.view.arrange.armed != armed);
+        let changed = !Arc::ptr_eq(&before, &s.project) && (!crate::same_project(&before, &s.project) || s.view.arrange.armed != armed);
         (s.undo, s.last_drag) = (undo, None);
         if changed {
             // Its undo or redo disarms if it put tracks elsewhere.

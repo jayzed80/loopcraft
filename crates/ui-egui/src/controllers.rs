@@ -8,6 +8,7 @@
 
 use egui::{Align2, Rect, Sense, Ui, pos2, vec2};
 use loopcraft_engine::controllers::{Controllers, Switches, relink, source_name, target_name};
+use loopcraft_engine::pianoroll::InputSource;
 use loopcraft_midi::sync::{Cue, Follower, Rate, SyncMessage};
 use loopcraft_project::{ClipSource, ControllerLink, Project, ROOT_KEY};
 use serde_json::json;
@@ -91,7 +92,7 @@ impl LoopcraftApp {
     ///
     /// shortcut: the notes are read off the transport on the UI thread, so one leaves up to a
     /// frame late (16 ms at 60 Hz). Swing is not applied, notes played live are not sent, and the
-    /// sync goes at the project's tempo, not a tempo clip's. Have the renderer collect the events
+    /// sync follows the project tempo and transport speed but ignores tempo clips. Have the renderer collect the events
     /// into a bounded queue (it knows the sample each falls on) when a device needs better.
     pub(crate) fn midi_output(&mut self) {
         let Switches { midi_output, midi_sync, midi_timecode, timecode_fps, .. } = self.session.controllers.switches;
@@ -104,7 +105,8 @@ impl LoopcraftApp {
         let (start, end) = session.loop_range.filter(|(start, end)| session.song_mode && end > start).unwrap_or((0, whole));
         let (start, end) = (f64::from(start), f64::from(end));
         let timecode = midi_timecode.then(|| Rate::of(timecode_fps));
-        settings.midi_cue(Cue { clock: midi_sync, timecode, rolling, tick, bpm: f64::from(project.tempo), wrap: Some((start, end)) });
+        let bpm = f64::from(project.tempo) * if session.half_speed_active() { 0.5 } else { 1.0 };
+        settings.midi_cue(Cue { clock: midi_sync, timecode, rolling, tick, bpm, wrap: Some((start, end)) });
         if !midi_output && state.sounding.is_empty() {
             return;
         }
@@ -271,10 +273,10 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
     let now = pressed.map(|(note, _)| note);
     if now != app.controllers.touch {
         if let Some(old) = std::mem::replace(&mut app.controllers.touch, now) {
-            app.play(old, false, None);
+            app.input_key(InputSource::Touch, old, false, None);
         }
         if let Some((note, vel)) = pressed {
-            app.play(note, true, Some(vel));
+            app.input_key(InputSource::Touch, note, true, Some(vel));
         }
     }
     if now.is_some() {
@@ -574,22 +576,25 @@ mod tests {
         advance(&mut app, &sent, 0);
         assert!(sent.0.borrow().is_empty());
 
-        // Sync: start, then 24 clocks to the quarter note, timed by the output. Just short of a
-        // second (the 49th clock is due at the second itself) is two quarter notes: 48.
+        // Stop just short of a second to exclude the first pulse of the next second.
         run(&mut app, "options.midiSync", json!({}));
         run(&mut app, "options.midiOutput", json!({}));
-        run(&mut app, "transport.play", json!({}));
-        for _ in 0..10 {
-            advance(&mut app, &sent, 4790);
+        for (half_speed, pulses) in [(true, 24), (false, 48)] {
+            run(&mut app, "transport.halfSpeed", json!({"on": half_speed}));
+            run(&mut app, "transport.play", json!({}));
+            for _ in 0..10 {
+                advance(&mut app, &sent, 4790);
+            }
+            assert_eq!(sent.0.borrow()[0], [START]);
+            assert_eq!(sent.take([START, CLOCK, CONTINUE, STOP]), [1, pulses, 0, 0]);
+            assert_eq!(app.session.project.tempo, 120.0);
+            run(&mut app, "transport.stop", json!({}));
+            advance(&mut app, &sent, 0);
+            assert_eq!(sent.take([STOP]), [1]);
         }
-        assert_eq!(sent.0.borrow()[0], [START]);
-        assert_eq!(sent.take([START, CLOCK, CONTINUE, STOP]), [1, 48, 0, 0]);
 
-        // The rest of the bar and the first quarter of the next lap: by then every note has
+        // A bar and most of the first quarter of the next lap: by then every note has
         // started and ended once, and the first one a second time, each on its channel's MIDI channel.
-        run(&mut app, "transport.stop", json!({}));
-        advance(&mut app, &sent, 0);
-        assert_eq!(sent.take([STOP]), [1]);
         run(&mut app, "transport.play", json!({}));
         for _ in 0..49 {
             advance(&mut app, &sent, 2400);

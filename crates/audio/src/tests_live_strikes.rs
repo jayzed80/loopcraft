@@ -86,6 +86,40 @@ fn a_late_channel_sounds_a_struck_step_once_then_plays_it_on_the_next_lap() {
 }
 
 #[test]
+fn half_speed_preserves_a_live_strike_until_the_written_step() {
+    let (mut r, mut p, ch, id) = rig(120.0, &[]);
+    strike(&mut r, &mut p, (ch, id), vec![Note { start: 2 * STEP, key: 60, ..Note::default() }]);
+    r.set_half_speed(true);
+    assert_eq!(run_to(&mut r, 3.0 * f64::from(STEP)).0, 0);
+    r.note_off(ch, 60);
+    assert_eq!(run_to(&mut r, 3.0 * f64::from(STEP)).0, 1);
+}
+
+#[test]
+fn half_speed_preserves_a_note_across_a_playlist_split() {
+    let (mut r, mut p, _, id) = rig(120.0, &[]);
+    p.play_cut_notes = true;
+    p.patterns[0].notes.insert(id, vec![Note { start: 0, len: 4 * STEP, ..Note::default() }]);
+    p.clips = [0, 2 * STEP]
+        .map(|start| loopcraft_project::Clip {
+            start,
+            offset: start,
+            len: 2 * STEP,
+            track: 0,
+            source: loopcraft_project::ClipSource::Pattern { index: 0 },
+            muted: false,
+            group: 0,
+            audio: Default::default(),
+        })
+        .into();
+    r.set_project(Arc::new(p));
+    r.mode = PlayMode::Song;
+    assert_eq!(run_to(&mut r, f64::from(STEP)).0, 1);
+    r.set_half_speed(true);
+    assert_eq!(run_to(&mut r, 3.0 * f64::from(STEP)).0, 0);
+}
+
+#[test]
 fn a_longer_note_in_the_struck_cell_plays_as_written() {
     let long = Note { start: 2 * STEP, len: 4 * STEP, key: 60, ..Note::default() };
     let step = Note { start: 2 * STEP, key: 60, ..Note::default() };

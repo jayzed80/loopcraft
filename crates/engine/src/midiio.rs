@@ -8,9 +8,11 @@
 //! (CC 7 times expression, CC 11) and pan (CC 10) are its settings, and its later changes become
 //! automation clips of steps on them (expression and modulation start at rest and move where the
 //! file moves them); so does modulation (CC 1), on the instrument's parameter it plainly moves (the
-//! Wavetable's LFO depth, the String Ensemble's vibrato depth). A channel's controllers on a track
+//! Wavetable's LFO depth, the String Ensemble's vibrato depth). The pitch wheel becomes a curve of
+//! steps on the channel's pitch, in semitones of the bend range the file sets (registered parameter
+//! 0; two semitones until it does). A channel's controllers on a track
 //! without its notes go to the one part that plays it; a part that merges several MIDI channels
-//! follows the controllers of the one that plays most of its notes. What a project has no place for (pitch bend,
+//! follows the controllers of the one that plays most of its notes. What a project has no place for (
 //! modulation of the other instruments, pressure, other controllers, later program changes) is
 //! counted in the answer's `dropped`, never passed over in silence.
 //!
@@ -34,8 +36,8 @@ use loopcraft_audio::channel::{self, Event, Played, Tone};
 use loopcraft_dsp::SoundFont;
 use loopcraft_midi::{self as midi, What, cc};
 use loopcraft_project::{
-    AudioProps, AutoPoint, AutomationClip, BEAT_UNITS, Channel, Clip, ClipSource, CurveMode, MAX_POINTS, MAX_TICK, Marker, MarkerKind, Note, PPQ, Pattern,
-    Plugin, PluginKind, Project, ROOT_KEY, STEP, Scale, TEMPO_RANGE, Target, drum, drum_machine, soundfont, strings, wavetable,
+    AudioProps, AutoPoint, AutomationClip, BEAT_UNITS, Channel, Clip, ClipSource, CurveMode, MAX_POINTS, MAX_TICK, Marker, MarkerKind, Note, PITCH_RANGE, PPQ,
+    Pattern, Plugin, PluginKind, Project, ROOT_KEY, STEP, Scale, TEMPO_RANGE, Target, drum, drum_machine, soundfont, strings, wavetable,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -389,9 +391,79 @@ fn load(path: &str) -> Result<midi::Smf> {
 }
 
 fn project_midi(path: &str, bytes: &[u8]) -> Result<midi::Smf> {
+    Ok(in_order(path, bytes)?.0)
+}
+
+/// The file at `path`, its ticks counted as the project's, and the file's own tick of each of
+/// each track's changes: changes at two of its ticks may meet at one of the project's.
+fn load_in_order(path: &str) -> Result<(midi::Smf, Vec<Vec<u32>>)> {
+    in_order(path, &read_midi_bytes(path)?)
+}
+
+fn in_order(path: &str, bytes: &[u8]) -> Result<(midi::Smf, Vec<Vec<u32>>)> {
     let mut smf = midi::read(bytes).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    // The reader passes ticks through 960 PPQ, which merges ticks of a finer file, and only the
+    // pitch-wheel events (see [`is_wheel`]) are ordered by the file's own ticks. Both readers read
+    // every one of those, in the file's order (track by track, each track in its own order), and
+    // nothing else is one: so each MIDI channel's wheel events in the reader pair one to one with
+    // the exact reader's, whatever other events (polyphonic aftertouch, which only the reader
+    // keeps, as a stand-in) or tracks either has. A channel whose two lists differ (a file
+    // damaged or past the readers' limits) keeps the reader's rounded ticks.
+    let mut order: Vec<Vec<u32>> = smf.tracks.iter().map(|t| t.changes.iter().map(|c| c.tick).collect()).collect();
+    // A signature after the file's start stays after the project's, as a change, however close.
+    let mut late: Vec<bool> = smf.time_signatures.iter().map(|s| s.tick > 0).collect();
+    if let Ok(exact) = midi::read_legacy(bytes) {
+        if exact.time_signatures.len() == late.len() {
+            // Rounding keeps ticks in order, so signatures that meet at one rounded tick take the
+            // same places in both lists, in the file's track order here and in its tick order
+            // there: the exact reader's order stands for them.
+            let mut at = 0;
+            for group in smf.time_signatures.chunk_by_mut(|a, b| a.tick == b.tick) {
+                let (from, to) = (at, at + group.len());
+                at = to;
+                let (Some(theirs), Some(late)) = (exact.time_signatures.get(from..to), late.get_mut(from..to)) else { break };
+                let meters = |list: &[midi::TimeSignature]| {
+                    let mut meters: Vec<_> = list.iter().map(|s| (s.beats, s.unit)).collect();
+                    meters.sort_unstable();
+                    meters
+                };
+                if meters(group) == meters(theirs) {
+                    for ((ours, theirs), late) in group.iter_mut().zip(theirs).zip(late) {
+                        (ours.beats, ours.unit, *late) = (theirs.beats, theirs.unit, theirs.tick > 0);
+                    }
+                }
+            }
+        }
+        let wheel = |smf: &midi::Smf, channel: u8| -> Vec<(usize, usize, What, i16, u32)> {
+            let changes = smf.tracks.iter().enumerate().flat_map(|(t, track)| track.changes.iter().enumerate().map(move |(i, c)| (t, i, c)));
+            changes.filter(|(_, _, c)| c.channel & 15 == channel && is_wheel(c.what)).map(|(t, i, c)| (t, i, c.what, c.value, c.tick)).collect()
+        };
+        for channel in 0..16 {
+            let (ours, theirs) = (wheel(&smf, channel), wheel(&exact, channel));
+            let same = ours.len() == theirs.len() && ours.iter().zip(&theirs).all(|(a, b)| (a.2, a.3) == (b.2, b.3));
+            if same {
+                for (a, b) in ours.iter().zip(&theirs) {
+                    if let Some(tick) = order.get_mut(a.0).and_then(|ticks| ticks.get_mut(a.1)) {
+                        *tick = b.4;
+                    }
+                }
+            }
+        }
+    }
     smf.rescale(PPQ as u16);
-    Ok(smf)
+    for (signature, late) in smf.time_signatures.iter_mut().zip(late) {
+        if late {
+            signature.tick = signature.tick.max(1);
+        }
+    }
+    smf.time_signatures.sort_by_key(|s| s.tick);
+    Ok((smf, order))
+}
+
+/// Whether a change is a pitch-wheel event: a move, or a parameter choice or data entry (which
+/// set the bend range).
+fn is_wheel(what: What) -> bool {
+    matches!(what, What::Bend | What::Control(RPN | RPN_FINE | NRPN | NRPN_FINE | DATA_ENTRY | DATA_ENTRY_FINE | RESET_ALL))
 }
 
 fn read_midi_bytes(path: &str) -> Result<Vec<u8>> {
@@ -501,8 +573,10 @@ fn render_preview(smf: &midi::Smf) -> (loopcraft_dsp::AudioBuffer, Vec<String>) 
     (loopcraft_dsp::AudioBuffer { sample_rate: PREVIEW_RATE, channels: vec![out] }, limits)
 }
 
+/// The signature the file starts in: 4/4 unless it sets one at its start.
 fn signature(smf: &midi::Smf) -> (u32, u32) {
-    smf.time_signatures.first().map_or((4, 4), |s| (u32::from(s.beats), s.unit))
+    // A file without a signature at its start is in 4/4 there.
+    smf.time_signatures.first().filter(|s| s.tick == 0).map_or((4, 4), |s| (u32::from(s.beats), s.unit))
 }
 
 /// What a file holds, for the browser, the import dialog and agents.
@@ -545,6 +619,73 @@ struct Setup {
     /// (down, up), in order.
     pedal: Vec<(u32, u32)>,
     down: Option<u32>,
+    /// (tick, the file's own tick, what) of every pitch-wheel move, parameter choice and data
+    /// entry, in the track's order. (Which parameter data entry sets is read once the tracks of
+    /// a channel are merged: a track may choose it for another track's data entry.)
+    wheel: Vec<WheelEvent>,
+}
+
+/// A pitch-wheel event: where the wheel is (-8192..=8191, 0 at rest), or a parameter number or
+/// data entry control change (CC 6, 38, 98 to 101) and its value.
+#[derive(Clone, Copy)]
+enum Wheel {
+    Bend(i16),
+    Control(u8, u8),
+}
+
+/// (tick, the file's own tick, what) of a pitch-wheel event.
+type WheelEvent = (u32, u32, Wheel);
+
+/// The bend range a channel has until a file sets one (General MIDI's default): (semitones, cents).
+const DEFAULT_BEND_RANGE: (u8, u8) = (2, 0);
+
+/// Registered and non-registered parameter numbers and data entry (MIDI 1.0's control changes 6,
+/// 38, 98 to 101).
+const DATA_ENTRY: u8 = 6;
+const DATA_ENTRY_FINE: u8 = 38;
+const NRPN_FINE: u8 = 98;
+const NRPN: u8 = 99;
+const RPN_FINE: u8 = 100;
+const RPN: u8 = 101;
+/// Reset All Controllers (CC 121): among other things, it centres the wheel and chooses no parameter.
+const RESET_ALL: u8 = 121;
+
+/// Where the wheel `events` of a channel (in the file's order) bend its pitch, in semitones: from
+/// 0 at the start, a point wherever the bend changes (at one tick, the last stands); how many
+/// wheel moves there were; and how many data entries set something other than the bend range
+/// (registered parameter 0, chosen by CC 101 and CC 100). A move bends down to its range at -8192
+/// and up to it at 8191; CC 6 sets the range's semitones (and no cents), CC 38 its cents.
+fn bends(events: &[WheelEvent]) -> (Vec<(u32, f32)>, usize, usize) {
+    let (mut range, mut wheel, mut moves, mut lost) = (DEFAULT_BEND_RANGE, 0i16, 0, 0);
+    let mut chosen: (Option<u8>, Option<u8>) = (None, None);
+    let mut curve = vec![(0, 0.0)];
+    for &(tick, _, event) in events {
+        match event {
+            Wheel::Bend(value) => {
+                wheel = value.clamp(-8192, 8191);
+                moves += 1;
+            }
+            Wheel::Control(RPN, value) => chosen.0 = Some(value),
+            Wheel::Control(RPN_FINE, value) => chosen.1 = Some(value),
+            Wheel::Control(n @ (DATA_ENTRY | DATA_ENTRY_FINE), value) if chosen == (Some(0), Some(0)) => {
+                range = if n == DATA_ENTRY { (value, 0) } else { (range.0, value) };
+            }
+            Wheel::Control(DATA_ENTRY | DATA_ENTRY_FINE, _) => lost += 1,
+            Wheel::Control(RESET_ALL, _) => (wheel, chosen) = (0, (None, None)),
+            Wheel::Control(_, _) => chosen = (None, None),
+        }
+        let range = f32::from(range.0) + f32::from(range.1.min(99)) / 100.0;
+        let full = if wheel < 0 { 8192.0 } else { 8191.0 };
+        let semitones = (f32::from(wheel) / full * range).clamp(-PITCH_RANGE, PITCH_RANGE);
+        let tick = tick.min(MAX_TICK);
+        if curve.last().is_some_and(|last| last.0 == tick) {
+            curve.pop();
+        }
+        if curve.last().is_none_or(|last| last.1 != semitones) {
+            curve.push((tick, semitones));
+        }
+    }
+    (curve, moves, lost)
 }
 
 /// A controller change: (tick, controller, value).
@@ -672,6 +813,14 @@ struct Feed {
     all: Settled,
     /// The first channel whose playing is the same as this one's.
     class: Stream,
+    /// The pitch-wheel events of every track, in the file's order of time (at one of its ticks, in
+    /// the order of the tracks), until [`Feed::prepare`] makes the bend of them: in semitones, from
+    /// 0 at the start ([`bends`]); how many wheel moves it has; and how many data entries set no
+    /// bend range.
+    wheel: Vec<WheelEvent>,
+    bend: Vec<(u32, f32)>,
+    moves: usize,
+    entries_lost: usize,
 }
 
 /// The later of two settings (at one tick, `b`, of a later track).
@@ -706,6 +855,12 @@ impl Feed {
         self.rest = Channel::default().volume;
         self.lanes = std::array::from_fn(|lane| Lane::of(&self.play, lane, self.rest));
         self.play = Vec::new();
+        (self.bend, self.moves, self.entries_lost) = bends(&std::mem::take(&mut self.wheel));
+    }
+
+    /// The bend's curve, when the wheel moves the pitch at all.
+    fn bend_curve(&self) -> Option<Curve> {
+        self.bend.iter().any(|(_, semitones)| *semitones != 0.0).then(|| thin(self.bend.clone()))
     }
 
     /// Where a part whose notes are on `tracks` starts each controller: at the tracks' own
@@ -808,10 +963,11 @@ impl Setup {
 
 /// What a track says about each of its sixteen channels. The first of each setting is the
 /// channel's; later ones that differ, and everything a project has no place for, are counted.
-/// Volume, pan, expression and modulation are kept only with `controllers`.
-fn setups(track: &midi::Track, end: u32, controllers: bool, r: &mut Report) -> [Setup; 16] {
+/// Volume, pan, expression, modulation and the pitch wheel are kept only with `controllers`.
+/// `source` is the file's own tick of each of the track's changes, where it is known.
+fn setups(track: &midi::Track, source: &[u32], end: u32, controllers: bool, r: &mut Report) -> [Setup; 16] {
     let mut setups: [Setup; 16] = Default::default();
-    for c in &track.changes {
+    for (i, c) in track.changes.iter().enumerate() {
         let Some(setup) = setups.get_mut(usize::from(c.channel & 15)) else { continue };
         let value = c.value.clamp(0, 127) as u8;
         let mut first = |slot: &mut Option<u8>, what: &'static str| r.lost(what, usize::from(*slot.get_or_insert(value) != value));
@@ -832,8 +988,29 @@ fn setups(track: &midi::Track, end: u32, controllers: bool, r: &mut Report) -> [
                 }
                 _ => {}
             },
+            // Choosing a registered parameter loses nothing; data entry for the bend range sets
+            // it, for any other parameter it is lost ([`bends`] counts it).
+            What::Control(n @ (RPN | RPN_FINE | NRPN | NRPN_FINE | DATA_ENTRY | DATA_ENTRY_FINE)) => {
+                if matches!(n, NRPN | NRPN_FINE) {
+                    r.lost("other controllers", 1);
+                }
+                if controllers {
+                    setup.wheel.push((c.tick, source.get(i).copied().unwrap_or(c.tick), Wheel::Control(n, value)));
+                }
+            }
+            // Reset All Controllers centres the wheel; what else it resets is counted.
+            What::Control(RESET_ALL) => {
+                r.lost("other controllers", 1);
+                if controllers {
+                    setup.wheel.push((c.tick, source.get(i).copied().unwrap_or(c.tick), Wheel::Control(RESET_ALL, value)));
+                }
+            }
             What::Control(_) => r.lost("other controllers", 1),
-            What::Bend => r.lost("pitch bend", 1),
+            What::Bend => {
+                if controllers {
+                    setup.wheel.push((c.tick, source.get(i).copied().unwrap_or(c.tick), Wheel::Bend(c.value)));
+                }
+            }
             What::Pressure => r.lost("channel pressure", 1),
         }
     }
@@ -901,6 +1078,25 @@ impl Part {
         others
     }
 
+    /// The bend of the channel it follows, and how many wheel moves of the other channels merged
+    /// into it it leaves out (those that do not bend just as that one does).
+    fn bend(&self, feeds: &Feeds) -> (Option<Curve>, usize) {
+        let lead = self.follows.and_then(|(source, _)| feeds.get(&source));
+        let curve = lead.and_then(Feed::bend_curve);
+        // (A channel with no controllers at all is not bent.)
+        let centred = [(0, 0.0)];
+        let lead_bend = lead.map_or(&centred[..], |lead| &lead.bend);
+        let others = self
+            .sources
+            .iter()
+            .filter(|(source, notes)| **notes > 0 && self.follows.is_none_or(|(lead, _)| lead != **source))
+            .filter_map(|(source, _)| feeds.get(source))
+            .filter(|feed| lead_bend != feed.bend.as_slice())
+            .map(|feed| feed.moves)
+            .sum();
+        (curve, others)
+    }
+
     /// How many of the changes of the controllers in `only` it takes.
     fn used(&self, feeds: &Feeds, only: u8) -> usize {
         self.uses.iter().filter_map(|source| Some(feeds.get(source)?.used(self.tracks(source), only))).sum()
@@ -939,13 +1135,16 @@ impl Part {
 /// lengthened the notes held under it, and `grid` (ticks, above 1) has moved their starts. With
 /// `controllers`, the file's controllers too (what no part takes of them is counted); without,
 /// none (the dialog lists the parts by name). Only the notes and controllers of the MIDI channels
-/// in `chosen` (bits, the first channel lowest) are taken.
-fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, controllers: bool, chosen: u16, r: &mut Report) -> (Vec<Part>, Feeds) {
+/// in `chosen` (bits, the first channel lowest) are taken. `order` is the file's own tick of each
+/// track's changes ([`load_in_order`]).
+fn parts((smf, order): (&midi::Smf, &[Vec<u32>]), split: Split, stem: &str, grid: u32, controllers: bool, chosen: u16, r: &mut Report) -> (Vec<Part>, Feeds) {
     let chose = |ch: usize| chosen & 1u16.checked_shl(ch as u32).unwrap_or(0) != 0;
     let mut parts: BTreeMap<usize, Part> = BTreeMap::new();
     let mut room = MAX_NOTES;
     // Each track's controllers of a channel; the first note of each channel.
     let mut raw: Vec<(Stream, usize, Vec<Control>)> = Vec::new();
+    // Each channel's pitch-wheel events, of the chosen channels and of the others.
+    let mut wheels: BTreeMap<(bool, Stream), Vec<WheelEvent>> = BTreeMap::new();
     let mut first_notes: BTreeMap<Stream, u32> = BTreeMap::new();
     for (t, track) in smf.tracks.iter().enumerate() {
         // The tracks of a format 2 file are sequences of their own: a channel of one is not of another.
@@ -956,7 +1155,7 @@ fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, controllers: bool
                 list.push(n);
             }
         }
-        let mut setups = setups(track, smf.ticks, controllers, r);
+        let mut setups = setups(track, order.get(t).map_or(&[], Vec::as_slice), smf.ticks, controllers, r);
         for (ch, (notes, setup)) in by_channel.iter().zip(&mut setups).enumerate() {
             if let Some(first) = notes.iter().map(|n| n.start).min() {
                 let at = first_notes.entry((sequence, ch)).or_insert(first);
@@ -964,6 +1163,9 @@ fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, controllers: bool
             }
             if !setup.controls.is_empty() && chose(ch) {
                 raw.push(((sequence, ch), t, std::mem::take(&mut setup.controls)));
+            }
+            if !setup.wheel.is_empty() {
+                wheels.entry((chose(ch), (sequence, ch))).or_default().append(&mut setup.wheel);
             }
         }
         // A track of several channels names none of them.
@@ -1037,6 +1239,19 @@ fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, controllers: bool
         }
         feed.play.extend(play);
     }
+    // A channel's wheel events are read in the file's order of time, whichever track they are on
+    // (a sort that keeps the order of events at one of its ticks: the tracks', each in its own).
+    for ((chosen, source), mut wheel) in wheels {
+        wheel.sort_by_key(|w| w.1);
+        if chosen {
+            feeds.entry(source).or_default().wheel = wheel;
+        } else {
+            // (Only a pattern's notes leave channels out.)
+            let (_, moves, lost) = bends(&wheel);
+            r.lost("pitch bend a pattern has no place for", moves);
+            r.lost("other controllers", lost);
+        }
+    }
     // (The tracks came in order, each in order of time: at one tick, the tracks keep theirs.)
     let mut seen: BTreeMap<(usize, u64), Vec<Stream>> = BTreeMap::new();
     let mut classes = Vec::new();
@@ -1061,6 +1276,7 @@ fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, controllers: bool
     // What no part that brings in notes of a channel takes is counted: all of it, with none; else
     // the settings of other tracks of the controllers every such part's own tracks set.
     for (source, feed) in &feeds {
+        r.lost("other controllers", feed.entries_lost);
         let mut masks = vec![0; feed.settings.len()];
         let mut taken = false;
         for part in parts.values().filter(|part| part.sources.get(source).is_some_and(|notes| *notes > 0)) {
@@ -1073,6 +1289,7 @@ fn parts(smf: &midi::Smf, split: Split, stem: &str, grid: u32, controllers: bool
             r.lost("controller changes on other tracks of a MIDI channel whose tracks set their own", untaken);
         } else {
             r.lost("controller changes of a MIDI channel no notes are brought in for", all);
+            r.lost("pitch bend of a MIDI channel no notes are brought in for", feed.moves);
         }
     }
     let mut parts: Vec<Part> = parts.into_values().filter(|part| !part.notes.is_empty()).collect();
@@ -1219,8 +1436,9 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
 
     // The signature first: bars are counted by it.
     let ours = (project.beats_per_bar, project.beat_unit);
-    let mut signatures = smf.time_signatures.iter().map(|s| (s.tick, (u32::from(s.beats), s.unit)));
-    let first = signatures.next().map_or((4, 4), |(_, signature)| signature);
+    let mut signatures = smf.time_signatures.iter().map(|s| (s.tick, (u32::from(s.beats), s.unit))).peekable();
+    // A file without a signature at its start is in 4/4 there; a later one is a change.
+    let first = signatures.next_if(|(tick, _)| *tick == 0).map_or((4, 4), |(_, signature)| signature);
     let fits = |signature: &(u32, u32)| (1..=32).contains(&signature.0) && BEAT_UNITS.contains(&signature.1);
     if new && fits(&first) {
         (project.beats_per_bar, project.beat_unit) = first;
@@ -1255,23 +1473,31 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
         if wheel.is_none() {
             r.lost("modulation (CC 1)", part.used(feeds, WHEEL));
         }
+        // The pitch wheel bends the channel's pitch, in semitones.
+        let (bend, unbent) = part.bend(feeds);
+        r.lost("pitch bend of another MIDI channel merged into a channel", unbent);
+        let bend = bend.map(|curve| (Target::ChannelPitch { channel: id }, curve, None));
         let targets = followed.into_iter().flat_map(|curves| {
             let volume = curves.volume.map(|curve| (Target::ChannelVolume { channel: id }, curve, None));
             let pan = curves.pan.map(|curve| (Target::ChannelPan { channel: id }, curve, None));
             let modulation = wheel.zip(curves.wheel).map(|((param, desc), curve)| (Target::ChannelParam { channel: id, param }, curve, Some(desc)));
             [volume, pan, modulation].into_iter().flatten()
         });
+        let targets = targets.chain(bend);
         for (target, (points, had), desc) in targets {
             let Some(scale) = project.automation_scale(&target) else { continue };
             let units = |value: f32| desc.map_or(value, |desc| Scale::linear(desc.min, desc.max).units(value));
             let levels: Vec<(u32, f32)> = points.iter().map(|(tick, value)| (*tick, scale.level(units(*value)))).collect();
-            if let Some((_, first)) = levels.first() {
+            // A controller's first value is the channel's setting; a bend is played, never the
+            // channel's own pitch, so its clip is kept even when it holds one bend throughout.
+            let bend = matches!(target, Target::ChannelPitch { .. });
+            if let Some((_, first)) = levels.first().filter(|_| !bend) {
                 project.apply_automation(&target, *first);
             }
             // (Thinning that left out changes is said, even where what is kept holds still.)
             let name = describe_target(project, &loopcraft_audio::Hosts::default(), &target).map_or_else(|_| String::new(), |(name, _)| name);
             said(&name, had, r);
-            if levels.len() > 1 {
+            if levels.len() > 1 || bend {
                 curves.push((name, target, levels));
             }
         }
@@ -1359,6 +1585,14 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
         if smf.tempos.iter().any(|t| !(f64::from(TEMPO_RANGE.0)..=f64::from(TEMPO_RANGE.1)).contains(&t.bpm)) {
             r.warn(format!("a tempo outside {} to {} BPM was brought into that range", TEMPO_RANGE.0, TEMPO_RANGE.1));
         }
+        // Of tempos at the same tick the file plays the last.
+        map.dedup_by(|later, earlier| {
+            let same = later.0 == earlier.0;
+            if same {
+                *earlier = *later;
+            }
+            same
+        });
         if map.first().is_none_or(|(tick, _)| *tick > 0) {
             map.insert(0, (0, 120.0));
         }
@@ -1380,7 +1614,8 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     let arranged = if arranged > 0 { arranged } else { whole(end) };
     let fitted = |last: u32| if last < arranged { arranged } else { whole(last.saturating_add(1)) };
     for (name, target, levels) in curves {
-        let changes = levels.len().saturating_sub(1);
+        // (A bend held from the start is one change.)
+        let changes = levels.len().saturating_sub(1).max(1);
         if !steps(project, name, target, levels, &fitted) {
             r.lost("controller changes with no playlist track to play them on", changes);
         }
@@ -1406,6 +1641,9 @@ fn into_pattern(s: &mut Session, parts: Vec<Part>, feeds: &Feeds, o: &ImportOpti
     let channel = s.project.channels.get(at).ok_or_else(|| missing("channel", at))?;
     let (id, kind) = (channel.id, channel.plugin.kind);
     let kit = kind == PluginKind::DrumMachine;
+    // Every bend of a channel some part plays is left out, the parts not asked for too (`parts`
+    // counted those of channels no part plays).
+    let bent: BTreeSet<Stream> = parts.iter().flat_map(|p| p.sources.iter().filter(|(_, notes)| **notes > 0).map(|(source, _)| *source)).collect();
     let parts: Vec<Part> = parts.into_iter().filter(|p| part.is_none_or(|key| p.key == key)).collect();
     // (Nothing to bring in leaves the project as it is.)
     if parts.iter().all(|part| part.notes.is_empty()) {
@@ -1422,6 +1660,7 @@ fn into_pattern(s: &mut Session, parts: Vec<Part>, feeds: &Feeds, o: &ImportOpti
         }
     }
     r.lost("controller changes a pattern has no place for", taken.iter().filter_map(|(source, masks)| Some(feeds.get(source)?.count(masks, ALL))).sum());
+    r.lost("pitch bend a pattern has no place for", bent.iter().filter_map(|source| Some(feeds.get(source)?.moves)).sum());
     let mut notes = Vec::new();
     for part in parts {
         let kit = kit && part.drums();
@@ -1446,19 +1685,19 @@ pub(crate) fn import_midi(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn import(s: &mut Session, path: &str, o: &ImportOptions) -> Result<Value> {
-    let mut smf = load(path)?;
+    let (mut smf, order) = load_in_order(path)?;
     let name = stem(path);
     let mut r = Report { warnings: std::mem::take(&mut smf.warnings), ..Report::default() };
     let split = o.split.unwrap_or(if smf.format == 0 { Split::ByChannel } else { Split::ByTrack });
     // Into a pattern, the part asked for is the one at that place in the dialog's list, which is of
     // every channel: what the chosen ones leave out of the file can move the others up.
     let part = match o.part.filter(|_| o.mode == Mode::IntoPattern) {
-        Some(at) => {
-            Some(parts(&smf, split, &name, 0, false, u16::MAX, &mut Report::default()).0.get(at).map(|part| part.key).ok_or_else(|| missing("part", at))?)
-        }
+        Some(at) => Some(
+            parts((&smf, &[]), split, &name, 0, false, u16::MAX, &mut Report::default()).0.get(at).map(|part| part.key).ok_or_else(|| missing("part", at))?,
+        ),
         None => None,
     };
-    let (mut parts, feeds) = parts(&smf, split, &name, o.quantize, true, o.chosen(), &mut r);
+    let (mut parts, feeds) = parts((&smf, &order), split, &name, o.quantize, true, o.chosen(), &mut r);
     // (Only notes for a pattern are of chosen channels: those of the others may be all there are.)
     if parts.is_empty() && o.chosen() == u16::MAX {
         return Err(Error::Io(format!("{path}: the file holds no notes")));
@@ -1509,8 +1748,10 @@ pub(crate) fn follow_patterns(s: &mut Session, now: impl Fn(usize) -> Option<usi
 }
 
 /// After a step of history or another project: the places an open import dialog names (a file
-/// dropped on the piano roll) may now hold other patterns and channels, so it closes.
+/// dropped on the piano roll) may now hold other patterns and channels, so it closes; so may an
+/// open Properties dialog's ([`crate::pianoroll::forget`]).
 pub(crate) fn forget_places(s: &mut Session) {
+    crate::pianoroll::forget(s);
     if s.view.midi_import.as_ref().is_some_and(|dialog| dialog.options.pattern.is_some() || dialog.options.channel_id.is_some()) {
         s.view.midi_import = None;
     }
@@ -1540,7 +1781,7 @@ fn dialog(s: &mut Session, p: &Value) -> Result<Value> {
     let o = shown.filter(|shown| shown.path == path).map_or_else(ImportOptions::default, |shown| shown.options).with(p)?;
     let smf = load(&path)?;
     let split = o.split.unwrap_or(if smf.format == 0 { Split::ByChannel } else { Split::ByTrack });
-    let listed = parts(&smf, split, &stem(&path), 0, false, u16::MAX, &mut Report::default()).0;
+    let listed = parts((&smf, &[]), split, &stem(&path), 0, false, u16::MAX, &mut Report::default()).0;
     if listed.is_empty() {
         return Err(Error::Io(format!("{path}: the file holds no notes")));
     }
@@ -1558,22 +1799,9 @@ fn dialog(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---- export ----
 
-/// The tempo at song position `pos`, as playback has it: the stored one unless a tempo clip plays there.
+/// The exact tempo at song position `pos`: the stored one unless a tempo clip plays there.
 pub fn tempo_at(project: &Project, pos: f64) -> f64 {
-    let playing = tempo_clips(project).filter_map(|(clip, auto)| {
-        let (start, end) = (f64::from(clip.start), f64::from(clip.end()));
-        auto.value_at(pos - start + f64::from(clip.offset), project.tempo).filter(|_| pos >= start && pos < end)
-    });
-    let bpm = f64::from(playing.last().map_or(project.tempo, Target::tempo));
-    if bpm.is_finite() { bpm.clamp(10.0, 999.0) } else { 130.0 }
-}
-
-/// The tempo automation clips that play, each with its curve.
-fn tempo_clips(project: &Project) -> impl Iterator<Item = (&Clip, &AutomationClip)> {
-    project.clips.iter().filter(|c| plays(project, c)).filter_map(|clip| {
-        let ClipSource::Automation { index } = clip.source else { return None };
-        Some((clip, project.automation.get(index).filter(|auto| auto.target == Target::Tempo)?))
-    })
+    f64::from(loopcraft_audio::tempo_at(project, pos))
 }
 
 fn plays(project: &Project, clip: &Clip) -> bool {
@@ -1583,32 +1811,37 @@ fn plays(project: &Project, clip: &Clip) -> bool {
 /// The tempo map of the song: the tempo wherever a tempo clip starts, ends or has a point, and
 /// along a curve that bends every [`TEMPO_GRID`] ticks, thinned to the changes of more than
 /// [`TEMPO_TOLERANCE`]. A pattern has the one stored tempo.
-fn tempo_map(project: &Project, song: bool) -> Vec<midi::Tempo> {
-    let mut ticks = vec![0u32];
-    for (clip, auto) in tempo_clips(project).filter(|_| song) {
-        let (start, end) = (clip.start, clip.end().min(MAX_TICK));
-        ticks.extend([start, end]);
-        ticks.extend(auto.points.iter().filter_map(|pt| start.saturating_add(pt.tick).checked_sub(clip.offset)).filter(|tick| (start..end).contains(tick)));
-        let bends = auto.lfo.on || auto.points.windows(2).any(|w| matches!(w, [a, b] if a.mode != CurveMode::Hold && a.value != b.value));
-        if bends {
-            let step = TEMPO_GRID.max(end.saturating_sub(start) / MAX_TEMPO_READINGS);
-            ticks.extend((start..end).step_by(step as usize));
+fn tempo_map(project: &Project, song: bool) -> Result<Vec<midi::Tempo>> {
+    let initial = if song { loopcraft_audio::tempo_after(project, 0.0) } else { project.tempo };
+    let mut map = vec![midi::Tempo { tick: 0, bpm: f64::from(initial) }];
+    if song {
+        let mut last_tick = 0;
+        for run in loopcraft_audio::tempo_runs(project, 0.0, f64::from(MAX_TICK) + 1.0) {
+            let grid = run.placement.and_then(|(clip, auto)| {
+                let bends = auto.lfo.on || auto.points.windows(2).any(|w| matches!(w, [a, b] if !a.mode.held() && !a.mode.stepped() && a.value != b.value));
+                bends.then_some((TEMPO_GRID.max(clip.len / MAX_TEMPO_READINGS), usize::MAX))
+            });
+            for (at, _) in run.intervals(grid) {
+                let tick = (at.ceil() as u32).min(MAX_TICK);
+                if tick == last_tick {
+                    continue;
+                }
+                last_tick = tick;
+                let bpm = f64::from(loopcraft_audio::tempo_after(project, f64::from(tick)));
+                if map.last().is_none_or(|last| (last.bpm - bpm).abs() > TEMPO_TOLERANCE) {
+                    if map.len() >= midi::MAX_META {
+                        return Err(Error::BadParam(format!("MIDI export exceeds the limit of {} tempo changes", midi::MAX_META)));
+                    }
+                    map.push(midi::Tempo { tick, bpm });
+                }
+            }
         }
     }
-    ticks.sort_unstable();
-    ticks.dedup();
-    let mut map: Vec<midi::Tempo> = Vec::new();
-    for tick in ticks {
-        let bpm = if song { tempo_at(project, f64::from(tick)) } else { f64::from(project.tempo) };
-        if map.last().is_none_or(|last| (last.bpm - bpm).abs() > TEMPO_TOLERANCE) {
-            map.push(midi::Tempo { tick, bpm });
-        }
-    }
-    map
+    Ok(map)
 }
 
 /// The file of the song (or of pattern `pattern`, or of its channel `only`): see the module documentation for what is in it.
-fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, single: bool, expand: bool, r: &mut Report) -> midi::Smf {
+fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, single: bool, expand: bool, r: &mut Report) -> Result<midi::Smf> {
     // (pattern, first tick taken, one past the last tick taken, shift into song time, clip)
     let mut spans: Vec<(usize, u32, u32, i64, Option<&Clip>)> = if song {
         let clips = project.clips.iter().filter(|c| plays(project, c));
@@ -1624,7 +1857,7 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
     // As playback does, a clip that starts inside a note plays what is left of it, unless the
     // piece of the same placement right before it played the note (from its start or carried on).
     let resumes = expand && project.play_cut_notes;
-    if resumes {
+    if expand {
         // In song order, so each piece finds what the one before it played.
         spans.sort_by_key(|&(_, from, _, shift, _)| i64::from(from) + shift);
     }
@@ -1638,6 +1871,24 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
     let midi_channels: Vec<u8> =
         project.channels.iter().enumerate().map(|(i, ch)| if score && is_drums(ch.plugin.kind) { 0 } else { midi_channel(project, i) }).collect();
     let mut notes: Vec<Vec<midi::Note>> = vec![Vec::new(); project.channels.len()];
+    let tempos = tempo_map(project, song)?;
+    // Spend the delay in milliseconds across the tempo changes the file will actually play.
+    // Only changes between the swung note and its delayed onset need to be visited.
+    let delayed = |mut tick: f64, mut ms: f64| {
+        let next = tempos.partition_point(|t| f64::from(t.tick) <= tick);
+        let per_ms = |bpm: f64| bpm * f64::from(PPQ) / 60_000.0;
+        let mut rate = per_ms(tempos.get(next.saturating_sub(1)).map_or(f64::from(project.tempo), |t| t.bpm));
+        for change in tempos.iter().skip(next) {
+            let until = (f64::from(change.tick) - tick) / rate;
+            if ms <= until {
+                break;
+            }
+            ms -= until;
+            tick = f64::from(change.tick);
+            rate = per_ms(change.bpm);
+        }
+        tick + ms * rate
+    };
     // Swing delays every second sixteenth by up to a third of a step, as playback does.
     let swing = f64::from(project.swing.clamp(0.0, 1.0)) * f64::from(STEP) / 3.0;
     let (mut events, mut chord) = (Vec::with_capacity(channel::MAX_EVENTS), Vec::new());
@@ -1652,19 +1903,23 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
             let sounds = |n: &&Note| !n.muted && !n.slide;
             let grouped = live.settings.arp() != 0;
             for (i, n) in written.iter().enumerate() {
-                let at = if expand {
+                let at = if expand && song && live.settings.offset() > 0.0 {
+                    let swung = channel::start(live, n.start, swing, 0.0);
+                    delayed(shift as f64 + swung, f64::from(live.settings.offset())) - shift as f64
+                } else if expand {
                     // The channel's time shift is in milliseconds: so many ticks at the tempo there.
-                    let tempo = if song { tempo_at(project, (shift + i64::from(n.start)) as f64) } else { f64::from(project.tempo) };
-                    channel::start(live, n.start, swing, tempo * f64::from(PPQ) / 60_000.0)
+                    let tempo = if song { loopcraft_audio::tempo_after(project, (shift + i64::from(n.start)) as f64) } else { project.tempo };
+                    channel::start(live, n.start, swing, f64::from(tempo) * f64::from(PPQ) / 60_000.0)
                 } else {
                     f64::from(n.start)
                 };
-                // The ticks of a note cut by its clip's start that have already gone by.
-                let into = f64::from(from) - at;
-                if at >= f64::from(to) || (into > 0.0 && (!resume || !sounds(&n))) {
+                let tick = channel::placement_tick(live, n.start, at);
+                let cut = tick < f64::from(from);
+                if tick >= f64::from(to) || (cut && (!sounds(&n) || !resume && at < f64::from(from))) {
                     continue;
                 }
-                let (at, into) = (at.max(f64::from(from)), into.max(0.0));
+                // A delayed note can be cut before it sounds, with its entire gate still to play.
+                let (at, into) = (at.max(f64::from(from)), (f64::from(from) - at).max(0.0));
                 if !sounds(&n) {
                     r.lost(if n.muted { "muted notes" } else { "slide notes" }, 1);
                     continue;
@@ -1688,7 +1943,7 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                     // (A MIDI file has no note filter: the tones are their keys.)
                     let tone = |m: &Note| Tone::of(m.key);
                     channel::written(&project.channels, ch, (written, n), into, &mut chord, tone, |at_rack, instrument, chord, len| {
-                        let Some(c) = clip.filter(|_| resumes) else {
+                        let Some(c) = clip.filter(|_| resumes || live.settings.offset() > 0.0) else {
                             channel::own(instrument, at_rack, &played, chord, len, &mut events);
                             return;
                         };
@@ -1708,11 +1963,13 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
                         };
                         let pieces = playing.entry(key).or_default();
                         // Each aligned copy's piece carries one note on: a match is used up.
-                        let carried = (into > 0.0)
-                            .then(|| pieces.iter().position(|&(start, end, off)| end == c.start && off > f64::from(c.start) && !stacked(start)))
-                            .flatten();
+                        let carried =
+                            cut.then(|| pieces.iter().position(|&(start, end, off)| end == c.start && off > f64::from(c.start) && !stacked(start))).flatten();
                         let off = match carried {
                             Some(k) => pieces.swap_remove(k).2,
+                            // Neither the written start nor the onset lies in this
+                            // piece. Only a hit from a preceding piece can cross it.
+                            None if cut && at >= f64::from(to) => return,
                             None => {
                                 let before = events.len();
                                 channel::own(instrument, at_rack, &played, chord, len, &mut events);
@@ -1776,15 +2033,7 @@ fn file_of(project: &Project, pattern: usize, song: bool, only: Option<usize>, s
         bars.sections().take(if song { usize::MAX } else { 1 }).map(|s| midi::TimeSignature { tick: s.tick, beats: s.beats as u8, unit: s.unit });
     let markers =
         project.markers.iter().filter(|m| song && m.kind != MarkerKind::Signature).map(|m| midi::Marker { tick: m.tick, name: m.name.clone() }).collect();
-    midi::Smf {
-        format: u16::from(!single),
-        ppq: PPQ as u16,
-        tempos: tempo_map(project, song),
-        time_signatures: time_signatures.collect(),
-        markers,
-        tracks,
-        ..midi::Smf::default()
-    }
+    Ok(midi::Smf { format: u16::from(!single), ppq: PPQ as u16, tempos, time_signatures: time_signatures.collect(), markers, tracks, ..midi::Smf::default() })
 }
 
 /// A note-off ends the oldest note of its key on its MIDI channel. For a written score,
@@ -1856,7 +2105,7 @@ pub(crate) fn export_midi(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut r = Report::default();
     let expand = flag(p, "expand").unwrap_or(false);
-    let mut smf = file_of(project, s.pattern, song, only, single, expand, &mut r);
+    let mut smf = file_of(project, s.pattern, song, only, single, expand, &mut r)?;
     let mut used = BTreeSet::new();
     if smf.tracks.iter().filter_map(|t| t.notes.first()).any(|n| n.channel != midi::DRUMS && !used.insert(n.channel)) {
         r.warn("some exported instruments share a melodic MIDI channel".into());

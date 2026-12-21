@@ -67,7 +67,14 @@ fn everything() -> (Project, Arc<SampleBank>) {
         Target::ChannelVolume { channel: 4242 },
     ];
     for (i, target) in targets.into_iter().enumerate() {
-        let point = |tick, value| AutoPoint { tick, value, tension: [-1.0, 0.0, 1.0][i % 3], mode: CurveMode::ALL[i % 6], steps: [0, 1, 255][i % 3] };
+        let point = |tick, value| AutoPoint {
+            tick,
+            value,
+            tension: [-1.0, 0.0, 1.0][i % 3],
+            mode: CurveMode::ALL[i % 6],
+            steps: [0, 1, 255][i % 3],
+            ..AutoPoint::default()
+        };
         let lfo = Lfo { on: i % 4 != 0, shape: LfoShape::ALL[i % 5], sync: i % 2 == 0, beats: 0.03125, hz: 40.0, depth: 1.0, phase: 0.5, multiply: i % 3 == 0 };
         // (The points of one are out of order, and those of another share a tick.)
         let points = if i == 3 { vec![point(96, 1.0), point(0, 0.0)] } else { vec![point(0, 0.0), point(10, 1.0), point(10, 0.0), point(300, 1.0)] };

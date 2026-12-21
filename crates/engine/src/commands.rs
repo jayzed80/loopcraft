@@ -107,9 +107,30 @@ pub const CORE: &[Command] = &[
         s.with_renderer(|r| r.seek(r.pos_ticks()));
         Ok(Value::Null)
     }),
-    cmd("options.metronome", "Metronome", "Options/Metronome", "Ctrl+M", "on? (toggles when omitted)", |s, p| {
-        s.metronome = flag(p, "on").unwrap_or(!s.metronome);
-        Ok(json!({"on": s.metronome}))
+    cmd(
+        "options.metronome",
+        "Metronome",
+        "Options/Metronome",
+        "Ctrl+M",
+        "on? (toggles when neither it nor sound is given), sound? (beep|wood|cowbell|tick: what it and the count-in click with)",
+        |s, p| {
+            let sound = p.get("sound");
+            let mut result = json!({});
+            if let Some(sound) = sound {
+                let saved = prefs::set(s, &json!({"metronome_sound": sound}))?;
+                if let Some(warning) = saved.get("warning") {
+                    result["warning"] = warning.clone();
+                }
+            }
+            s.metronome = flag(p, "on").unwrap_or(if sound.is_some() { s.metronome } else { !s.metronome });
+            result["on"] = json!(s.metronome);
+            result["sound"] = json!(prefs::with(|p| p.metronome_sound));
+            Ok(result)
+        },
+    ),
+    cmd("transport.halfSpeed", "Half speed", "", "", "on? (toggles when omitted)", |s, p| {
+        s.half_speed = flag(p, "on").unwrap_or(!s.half_speed);
+        Ok(json!({"on": s.half_speed, "active": s.half_speed_active(), "suspended": s.half_speed_suspended()}))
     }),
     cmd("options.typingKeyboard", "Typing keyboard to piano", "Options/Typing keyboard to piano", "Ctrl+T", "on? (toggles when omitted)", |s, p| {
         s.typing_keyboard = flag(p, "on").unwrap_or(!s.typing_keyboard);
@@ -182,7 +203,7 @@ pub const CORE: &[Command] = &[
     cmd("pattern.insert", "Insert one", "Patterns/Insert one", "", "pattern?", pattern_insert),
     cmd("pattern.moveUp", "Move up", "Patterns/Move up", "", "pattern?", |s, p| pattern_move(s, p, true)),
     cmd("pattern.moveDown", "Move down", "Patterns/Move down", "", "pattern?", |s, p| pattern_move(s, p, false)),
-    cmd("pattern.transpose", "Transpose", "", "", "pattern?, semitones", pattern_transpose),
+    cmd("pattern.transpose", "Transpose", "", "", "pattern?, patterns?, semitones", pattern_transpose),
     cmd("pattern.randomColor", "Random color", "Patterns/Random color", "", "pattern?", pattern_random_color),
     cmd("pattern.splitByChannel", "Split by channel", "Patterns/Split by channel", "", "pattern?", pattern_split),
     cmd("pattern.clone", "Clone", "Patterns/Clone", "Ctrl+B", "pattern?", pattern_clone),
@@ -271,7 +292,7 @@ pub const CORE: &[Command] = &[
         "Add or move an automation point",
         "",
         "",
-        "automation, tick, value (0–1), index? (moves that point, kept between its neighbours; adds one when omitted), slide? (the points after a moved one move with it, keeping their spacing; the automation editor's setting when omitted)",
+        "automation, tick, value (0–1), index? (moves that point, kept between its neighbours; adds one when omitted), slide? (the points after a moved one move with it, keeping their spacing; the automation editor's setting when omitted), or cancel:true with the same drag key to take back the last gesture",
         automation_point,
     ),
     cmd("automation.removePoint", "Delete automation point", "", "", "automation, index", automation_remove_point),
@@ -478,6 +499,15 @@ pub(crate) fn path_of(p: &Value) -> Result<&str> {
 
 fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
+    // A package opens as File ▸ Open zipped loop package does: untitled, so not a recent project.
+    // A project saved under a `.zip` name is JSON: only a file that starts as a zip is a package.
+    let mut magic = [0; 2];
+    let zipped = std::path::Path::new(path).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("zip"))
+        && std::fs::File::open(path).and_then(|mut file| std::io::Read::read_exact(&mut file, &mut magic)).is_ok()
+        && magic == *b"PK";
+    if zipped {
+        return crate::package::open_zip(s, p, crate::package::MAX_PACKAGE_BYTES);
+    }
     let bytes = crate::read_file(path).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     let project: Project = serde_json::from_slice(&bytes).map_err(|e| Error::Io(format!("{path} is not a LoopCraft project: {e}")))?;
     let warnings = s.replace_project(project, Some(path.to_string()));
@@ -918,10 +948,16 @@ fn playlist_add_clip(s: &mut Session, p: &Value) -> Result<Value> {
     let start = tick(p, "start").ok_or_else(|| Error::BadParam("'start' (ticks) is required".into()))?;
     // A clip with no length of its own is a bar of the signature where it lands.
     let bar = s.project.bars().at(start).len;
+    let requested = tick(p, "len");
+    let mut audio = AudioProps::default();
     let (source, natural) = if p.get("automation").is_some() {
         let i = index(p, "automation", 0)?;
         let auto = s.project.automation.get(i).ok_or_else(|| missing("automation clip", i))?;
-        (ClipSource::Automation { index: i }, auto.end().max(bar))
+        let end = auto.end();
+        let len = auto.playback_end().max(bar);
+        audio.automation_trimmed = Some(requested.is_some_and(|n| n.clamp(1, MAX_TICK) != end.max(bar)));
+        audio.automation_tail = (requested.is_none() && len > end.max(bar)).then_some((end, end));
+        (ClipSource::Automation { index: i }, len)
     } else if p.get("audio").is_some() {
         let i = index(p, "audio", 0)?;
         let ch = s.project.channels.get(i).filter(|c| c.plugin.kind == PluginKind::Sampler).ok_or_else(|| Error::NotFound(format!("sampler channel {i}")))?;
@@ -936,22 +972,19 @@ fn playlist_add_clip(s: &mut Session, p: &Value) -> Result<Value> {
         (ClipSource::Pattern { index: i }, s.project.pattern_len(i))
     };
     fits_track(&s.project, track, &source)?;
-    let len = tick(p, "len").unwrap_or(natural).clamp(1, MAX_TICK);
-    let automation_trimmed = matches!(source, ClipSource::Automation { .. }).then_some(len != natural);
+    let len = requested.unwrap_or(natural).clamp(1, MAX_TICK);
     let clips = &mut s.edit().clips;
-    clips.push(Clip { track, start, len, offset: 0, source, muted: false, group: 0, audio: AudioProps { automation_trimmed, ..Default::default() } });
+    clips.push(Clip { track, start, len, offset: 0, source, muted: false, group: 0, audio });
     Ok(json!({"clip": clips.len() - 1}))
 }
 
-/// The undo snapshot shared by updates to this drag, or the current project on its first update.
-fn drag_start<'a>(s: &'a Session, command: &str, p: &Value) -> &'a std::sync::Arc<Project> {
-    if let Some(key) = text(p, "drag")
-        && s.last_drag.as_deref().and_then(|d| d.split_once(':')) == Some((command, key))
-        && let Some((start, ..)) = s.undo.last()
-    {
-        return start;
+/// The undo snapshot shared by earlier updates to this drag.
+pub(crate) fn drag_start<'a>(s: &'a Session, command: &str, p: &Value) -> Option<&'a std::sync::Arc<Project>> {
+    let key = text(p, "drag")?;
+    if s.last_drag.as_deref()?.split_once(':')? != (command, key) {
+        return None;
     }
-    &s.project
+    s.undo.last().map(|(start, ..)| start)
 }
 
 fn playlist_set_clip(s: &mut Session, p: &Value) -> Result<Value> {
@@ -985,8 +1018,8 @@ fn playlist_set_clip(s: &mut Session, p: &Value) -> Result<Value> {
         fits_track(&s.project, track, &clip.source)?;
     }
     // Compare a resize with the bounds it started from, including when it returns to that edge.
-    let original = drag_start(s, "playlist.setClip", p).clips.get(i).map(|c| (c.len, c.offset, c.audio.automation_trimmed));
-    let (original_len, original_offset, trimmed) = original.unwrap_or((clip.len, clip.offset, clip.audio.automation_trimmed));
+    let original = drag_start(s, "playlist.setClip", p).unwrap_or(&s.project).clips.get(i).map(|c| (c.len, c.offset, c.audio));
+    let (original_len, original_offset, audio) = original.unwrap_or((clip.len, clip.offset, clip.audio));
     clip.track = track;
     if let Some(v) = tick(p, "start") {
         clip.start = v;
@@ -997,7 +1030,9 @@ fn playlist_set_clip(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(v) = tick(p, "len") {
         clip.len = v.max(1);
         if matches!(clip.source, ClipSource::Automation { .. }) {
-            clip.audio.automation_trimmed = if (clip.len, clip.offset) == (original_len, original_offset) { trimmed } else { Some(true) };
+            let restored = (clip.len, clip.offset) == (original_len, original_offset);
+            clip.audio.automation_trimmed = if restored { audio.automation_trimmed } else { Some(true) };
+            clip.audio.automation_tail = if restored { audio.automation_tail } else { None };
         }
     }
     if let Some(m) = flag(p, "muted") {
@@ -1215,7 +1250,9 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
 /// `song.loopproj` → `song_2.loopproj` → `song_3.loopproj`.
 fn file_save_new_version(s: &mut Session, _: &Value) -> Result<Value> {
     let path = s.path.clone().ok_or_else(|| Error::BadParam("save the project once before saving a new version".into()))?;
-    let (stem, ext) = path.rsplit_once('.').unwrap_or((&path, crate::PROJECT_EXTENSION));
+    let path = std::path::Path::new(&path);
+    let stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| Error::BadParam("the project path needs a file name".into()))?;
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or(PROJECT_EXTENSION);
     let (base, version) = match stem.rsplit_once('_') {
         Some((base, n)) if n.parse::<u32>().is_ok() => (base, n.parse::<u32>().unwrap_or(1)),
         _ => (stem, 1),
@@ -1223,11 +1260,11 @@ fn file_save_new_version(s: &mut Session, _: &Value) -> Result<Value> {
     // A new version takes the next free number and never writes over another version.
     let json = project_bytes(s)?;
     for n in (version..u32::MAX).map(|n| n + 1) {
-        let path = format!("{base}_{n}.{ext}");
-        match craft_atomic::write_new(std::path::Path::new(&path), &json) {
-            Ok(()) => return Ok(finish_save(s, path, json!({"backup": null}))),
+        let next = path.with_file_name(format!("{base}_{n}.{ext}"));
+        match craft_atomic::write_new(&next, &json) {
+            Ok(()) => return Ok(finish_save(s, next.to_string_lossy().into_owned(), json!({"backup": null}))),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(Error::Io(format!("{path}: {e}"))),
+            Err(e) => return Err(Error::Io(format!("{}: {e}", next.display()))),
         }
     }
     Err(Error::BadParam("no version number is free".into()))
@@ -1235,7 +1272,12 @@ fn file_save_new_version(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn file_revert(s: &mut Session, _: &Value) -> Result<Value> {
     let path = s.path.clone().ok_or_else(|| Error::BadParam("the project was never saved".into()))?;
-    file_open(s, &json!({"path": path}))
+    let click = s.saved_metronome();
+    let out = file_open(s, &json!({"path": path}))?;
+    if let Some(click) = click {
+        s.rebind_metronome(click);
+    }
+    Ok(out)
 }
 
 // ---- more pattern commands ----
@@ -1292,15 +1334,25 @@ fn pattern_move(s: &mut Session, p: &Value, up: bool) -> Result<Value> {
         }
     };
     remap_clips(project, swap);
+    s.view.arrange.pattern_picks = None;
     crate::midiio::follow_patterns(s, |old| Some(swap(old)));
     s.pattern = j;
     Ok(json!({"pattern": j}))
 }
 
+/// Transposes the addressed pattern, or each of `patterns` once, in one undo step.
 fn pattern_transpose(s: &mut Session, p: &Value) -> Result<Value> {
     let semitones = need(p, "semitones")?.clamp(-127.0, 127.0) as i32;
-    for n in pattern_mut(s, p)?.notes.values_mut().flatten() {
-        n.key = (i32::from(n.key) + semitones).clamp(0, 127) as u8;
+    let picked = match index_set(p, "patterns", "pattern", s.project.patterns.len())? {
+        Some(list) if list.is_empty() => return Err(Error::BadParam("'patterns' names no pattern".into())),
+        Some(list) => list,
+        None => vec![index(p, "pattern", s.pattern)?],
+    };
+    let patterns = &mut s.edit().patterns;
+    for i in picked {
+        for n in patterns.get_mut(i).ok_or_else(|| missing("pattern", i))?.notes.values_mut().flatten() {
+            n.key = (i32::from(n.key) + semitones).clamp(0, 127) as u8;
+        }
     }
     Ok(Value::Null)
 }
@@ -1351,18 +1403,23 @@ fn playlist_reset_empty(s: &mut Session, _: &Value) -> Result<Value> {
 
 // ---- editing several notes ----
 
-/// `indexes` as sorted, distinct note indexes below `len`; every note when omitted.
-pub(crate) fn note_indexes(p: &Value, len: usize) -> Result<Vec<usize>> {
-    let Some(list) = p.get("indexes").filter(|v| !v.is_null()) else { return Ok((0..len).collect()) };
+/// `key` as sorted, distinct indexes of `what` below `len`; `None` when omitted.
+fn index_set(p: &Value, key: &str, what: &str, len: usize) -> Result<Option<Vec<usize>>> {
+    let Some(list) = p.get(key).filter(|v| !v.is_null()) else { return Ok(None) };
     let mut out = list
         .as_array()
-        .ok_or_else(|| Error::BadParam("'indexes' must be a list of note indexes".into()))?
+        .ok_or_else(|| Error::BadParam(format!("'{key}' must be a list of {what} indexes")))?
         .iter()
-        .map(|v| whole(v).filter(|i| *i < len).ok_or_else(|| Error::NotFound(format!("note {v}"))))
+        .map(|v| whole(v).filter(|i| *i < len).ok_or_else(|| Error::NotFound(format!("{what} {v}"))))
         .collect::<Result<Vec<_>>>()?;
     out.sort_unstable();
     out.dedup();
-    Ok(out)
+    Ok(Some(out))
+}
+
+/// `indexes` as sorted, distinct note indexes below `len`; every note when omitted.
+pub(crate) fn note_indexes(p: &Value, len: usize) -> Result<Vec<usize>> {
+    Ok(index_set(p, "indexes", "note", len)?.unwrap_or_else(|| (0..len).collect()))
 }
 
 fn note_edit(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1476,7 +1533,7 @@ pub(crate) fn points_of(p: &Value) -> Result<Vec<AutoPoint>> {
 }
 
 fn automation_mut<'a>(s: &'a mut Session, p: &Value) -> Result<&'a mut AutomationClip> {
-    let i = need(p, "automation")? as usize;
+    let i = need_index(p, "automation")?;
     s.edit().automation.get_mut(i).ok_or_else(|| missing("automation clip", i))
 }
 
@@ -1592,16 +1649,33 @@ pub(crate) fn automation_add(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn automation_points(s: &mut Session, p: &Value) -> Result<Value> {
     let points = points_of(p)?;
+    // Replacing the whole curve can set a constant over the existing song span.
     automation_mut(s, p)?.points = points;
     Ok(Value::Null)
 }
 
-pub(crate) fn automation_point(s: &mut Session, p: &Value) -> Result<Value> {
+/// Insert after any other points on this tick. The tempo lane always inserts
+/// inside an existing placement, whereas Draw can also extend the curve.
+pub(crate) fn insert_point(points: &mut Vec<AutoPoint>, tick: u32, value: f32) -> usize {
+    let tick = tick.min(MAX_TICK);
+    let at = points.partition_point(|n| n.tick <= tick);
+    points.insert(at, AutoPoint::at(tick, value.clamp(0.0, 1.0)));
+    at
+}
+
+fn automation_point(s: &mut Session, p: &Value) -> Result<Value> {
+    // A double-click takes back the entire first click, including any placement
+    // lengths it changed. The matching drag key folds both clicks into no step.
+    if flag(p, "cancel") == Some(true) {
+        if let Some(start) = drag_start(s, "automation.point", p) {
+            s.project = start.clone();
+        }
+        return Ok(Value::Null);
+    }
     let (tick, value) = (need(p, "tick")?.clamp(0.0, f64::from(MAX_TICK)) as u32, (need(p, "value")? as f32).clamp(0.0, 1.0));
     let slide = flag(p, "slide").unwrap_or(s.view.automation.slide);
-    let automation = need(p, "automation")? as usize;
+    let automation = need_index(p, "automation")?;
     let moving = p.get("index").filter(|v| !v.is_null());
-    let start = drag_start(s, "automation.point", p).clone();
     let project = s.edit();
     let auto = project.automation.get_mut(automation).ok_or_else(|| missing("automation clip", automation))?;
     let old_end = auto.end();
@@ -1625,31 +1699,13 @@ pub(crate) fn automation_point(s: &mut Session, p: &Value) -> Result<Value> {
             }
             i
         }
-        None => {
-            let at = points.iter().position(|n| n.tick > tick).unwrap_or(points.len());
-            points.insert(at, AutoPoint::at(tick, value));
-            at
-        }
+        None => insert_point(points, tick, value),
     };
-    let end = auto.end();
-    if slide && moving.is_some() && end != old_end {
-        let source = ClipSource::Automation { index: automation };
-        let at_start = start.automation.get(automation).is_some_and(|curve| curve.end() == end);
-        let playlists = std::iter::once((&start.markers, &start.clips)).chain(start.arrangements.iter().map(|a| (&a.markers, &a.clips)));
-        for ((markers, original), clips) in playlists.zip(project.clip_lists()) {
-            let bars = start.bars_for(markers);
-            for (was, clip) in original.iter().zip(clips) {
-                if clip.source == source && clip.offset == 0 && clip.audio.automation_trimmed == Some(false) {
-                    clip.len = if at_start { was.len } else { end.max(bars.at(clip.start).len) };
-                }
-            }
-        }
-    }
     Ok(json!({"index": i}))
 }
 
 fn automation_remove_point(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = need(p, "index")? as usize;
+    let i = need_index(p, "index")?;
     let points = &mut automation_mut(s, p)?.points;
     if i >= points.len() {
         return Err(missing("point", i));
@@ -1659,7 +1715,7 @@ fn automation_remove_point(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn automation_remove(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = need(p, "automation")? as usize;
+    let i = need_index(p, "automation")?;
     let project = s.edit();
     if i >= project.automation.len() {
         return Err(missing("automation clip", i));

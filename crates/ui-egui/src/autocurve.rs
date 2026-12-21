@@ -84,7 +84,16 @@ pub struct Picked {
     /// The point (automation clip, index) the open point menu is for.
     pub menu: Option<(usize, usize)>,
     /// The point the last click added: a double-click opens the editor and takes it back.
-    pub added: Option<(usize, usize)>,
+    pub added: Option<AddedPoint>,
+}
+
+/// The first click can resize the clip under the pointer. Keep its original
+/// bounds until the second click, and only cancel this particular edit.
+pub struct AddedPoint {
+    pub clip: usize,
+    pub rect: egui::Rect,
+    pub revision: u64,
+    pub drag: String,
 }
 
 /// Where a curve lies on screen.
@@ -124,7 +133,7 @@ impl Frame {
     /// for a stretch too short to show one, or one that holds (it has nothing to bend).
     fn handle(&self, a: &AutoPoint, b: &AutoPoint) -> Option<Pos2> {
         let (from, to) = (self.pos(a), self.pos(b));
-        (to.x - from.x >= HANDLE_SPAN && a.mode != CurveMode::Hold).then(|| pos2((from.x + to.x) / 2.0, self.y(a.value + (b.value - a.value) * a.shape(0.5))))
+        (to.x - from.x >= HANDLE_SPAN && !a.mode.held()).then(|| pos2((from.x + to.x) / 2.0, self.y(a.value + (b.value - a.value) * a.shape(0.5))))
     }
 }
 
@@ -178,8 +187,12 @@ pub fn paint(p: &egui::Painter, frame: &Frame, auto: &AutomationClip, span: Rang
     stretch(from, f64::from(first.tick), &|_| first.value);
     for pair in auto.points.windows(2) {
         let (Some(a), Some(b)) = (pair.first(), pair.get(1)) else { continue };
-        let length = f64::from(b.tick.saturating_sub(a.tick)).max(1.0);
-        stretch(f64::from(a.tick), f64::from(b.tick), &|tick| a.value + (b.value - a.value) * a.shape(((tick - f64::from(a.tick)) / length) as f32));
+        if a.mode == CurveMode::ReversedHold && a.tick < b.tick {
+            stretch(f64::from(a.tick), f64::from(a.tick), &|_| a.value);
+            stretch(f64::from(a.tick), f64::from(b.tick), &|_| b.value);
+        } else {
+            stretch(f64::from(a.tick), f64::from(b.tick), &|tick| a.level_at(b, tick));
+        }
     }
     stretch(f64::from(last.tick), to, &|_| last.value);
     p.add(Shape::line(drawn, Stroke::new(1.5, if lfo { ink.gamma_multiply(0.4) } else { ink })));
@@ -267,5 +280,25 @@ pub fn point_menu(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, automation: u
     ui.separator();
     if widgets::menu_item(app, ui, menu, "delete", "Delete", true) {
         app.exec("automation.removePoint", at);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reversed_hold_draws_a_vertical_jump_at_the_point() {
+        let a = AutoPoint { mode: CurveMode::ReversedHold, ..AutoPoint::at(12, 0.9) };
+        let b = AutoPoint::at(24, 0.1);
+        let auto = AutomationClip { points: vec![a, b], ..AutomationClip::default() };
+        let frame = Frame { origin: 5.0, ppt: 2.0, floor: 100.0, ceiling: 0.0 };
+        let mut output = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
+            paint(ui.painter(), &frame, &auto, Rangef::new(0.0, 100.0), 120.0, &[], Color32::WHITE);
+        });
+        output.textures_delta.clear();
+        let from = frame.pos(&a);
+        let to = pos2(from.x, frame.y(b.value));
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Path(line) if line.points.windows(2).any(|pair| pair == [from, to]))));
     }
 }

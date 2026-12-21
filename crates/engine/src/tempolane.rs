@@ -5,7 +5,7 @@ use loopcraft_project::{ClipSource, Project, Target, Tick};
 use serde_json::{Value, json};
 
 use crate::arrange::playhead;
-use crate::commands::{Command, automation_add, automation_point, cmd, num, tick, toggle};
+use crate::commands::{Command, automation_add, cmd, insert_point, num, tick, toggle};
 use crate::{Error, Result, Session};
 
 pub use crate::midiio::tempo_at;
@@ -56,14 +56,24 @@ fn ensure(s: &mut Session, reach: Tick) -> Result<()> {
 fn tempo_change(s: &mut Session, p: &Value) -> Result<Value> {
     let at = tick(p, "tick").unwrap_or_else(|| playhead(s));
     ensure(s, at)?;
-    let lies = tempo_clips(&s.project).filter(|(start, end, ..)| (*start..*end).contains(&at)).last();
+    // Edit what is heard. If every clip here is silent, keep the last one editable.
+    let lies = if let Some((clip, _)) = loopcraft_audio::tempo_clip_at(&s.project, f64::from(at))
+        && let ClipSource::Automation { index } = clip.source
+    {
+        Some((clip.start, clip.end(), clip.offset, index))
+    } else {
+        tempo_clips(&s.project).filter(|(start, end, ..)| (*start..*end).contains(&at)).last()
+    };
     let Some((start, _, offset, automation)) = lies else {
         return Err(Error::BadParam(format!("no tempo clip lies at tick {at}: lengthen the tempo clip in the playlist, or add the change under it")));
     };
     let bpm = num(p, "bpm").unwrap_or_else(|| tempo_at(&s.project, f64::from(at)));
     let scale = s.project.automation_scale(&Target::Tempo).ok_or_else(|| Error::NotFound("the tempo".into()))?;
-    let point = automation_point(s, &json!({"automation": automation, "tick": at - start + offset, "value": scale.level(bpm as f32)}))?;
-    Ok(json!({"automation": automation, "index": point["index"], "tick": at, "bpm": tempo_at(&s.project, f64::from(at))}))
+    // This tick already plays. Keep the placement covering it, even when the
+    // new point lands inside the extra step after a final jump.
+    let curve = s.edit().automation.get_mut(automation).ok_or_else(|| Error::NotFound("the tempo clip".into()))?;
+    let index = insert_point(&mut curve.points, (at - start).saturating_add(offset), scale.level(bpm as f32));
+    Ok(json!({"automation": automation, "index": index, "tick": at, "bpm": tempo_at(&s.project, f64::from(at))}))
 }
 
 fn edit_tempo(s: &mut Session, _: &Value) -> Result<Value> {

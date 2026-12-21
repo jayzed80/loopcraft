@@ -87,6 +87,33 @@ pub(crate) struct Step {
     after: Option<Arc<AudioBuffer>>,
 }
 
+/// What applying the edits does to the sampler's regions. Moving the
+/// audio invalidates an earlier loop, but a later crossfade sets a new one.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Regions {
+    pub moved: bool,
+    pub looped: Option<(usize, usize)>,
+}
+
+impl Regions {
+    fn after(mut self, step: &Step) -> Self {
+        if step.moved {
+            self.moved = true;
+            self.looped = None;
+        } else if let Op::Edit(Edit::CrossfadeLoop(want), from, to) = step.op {
+            self.looped = Some((from + edit::loop_fade(from, to, want), to));
+        }
+        self
+    }
+}
+
+/// Once the oldest edit falls out of undo, Revert still needs the original
+/// markers and Apply still needs the changes to the sampler's regions.
+struct Folded {
+    markers: Vec<usize>,
+    regions: Regions,
+}
+
 /// The edits made to one open sample.
 pub(crate) struct Work {
     /// The channel (by id), the pad and the file the edits are of.
@@ -95,6 +122,7 @@ pub(crate) struct Work {
     pub file: String,
     /// The audio the chain starts from: the file's, or what the oldest steps folded into.
     base: Arc<AudioBuffer>,
+    folded: Option<Folded>,
     pub steps: Vec<Step>,
     /// The steps undone, the next to redo last.
     pub redo: Vec<Step>,
@@ -115,7 +143,22 @@ fn next_version() -> u64 {
 
 impl Work {
     pub fn new(channel: u32, pad: usize, file: String, base: Arc<AudioBuffer>, budget: usize) -> Self {
-        Work { channel, pad, file, base, steps: Vec::new(), redo: Vec::new(), version: next_version(), budget }
+        Work { channel, pad, file, base, folded: None, steps: Vec::new(), redo: Vec::new(), version: next_version(), budget }
+    }
+
+    /// Revert returns to the opened sample, even when undo can no longer reach it.
+    pub fn revert_markers(self) -> Option<Vec<usize>> {
+        self.folded.map(|first| first.markers).or_else(|| self.steps.into_iter().next().map(|step| step.marks.0))
+    }
+
+    /// Undo can empty the steps without getting back to the opened file.
+    pub fn has_edits(&self) -> bool {
+        self.folded.is_some() || !self.steps.is_empty()
+    }
+
+    pub fn regions(&self) -> Regions {
+        let base = self.folded.as_ref().map_or_else(Regions::default, |f| f.regions);
+        self.steps.iter().fold(base, Regions::after)
     }
 
     /// The audio as the edits have left it.
@@ -148,6 +191,11 @@ impl Work {
         self.redo.clear();
         while self.steps.len() > MAX_STEPS {
             let first = self.steps.remove(0);
+            if let Some(folded) = &mut self.folded {
+                folded.regions = folded.regions.after(&first);
+            } else {
+                self.folded = Some(Folded { regions: Regions::default().after(&first), markers: first.marks.0 });
+            }
             self.base = first.after.unwrap_or_else(|| Arc::new(first.op.run(&self.base)));
         }
         self.settle();
@@ -374,6 +422,22 @@ mod tests {
         // Five steps up (+1, -1, +1, -1, +1): one decibel louder than the file.
         let gain = w.current().channels[0][10] / ramp(100).channels[0][10];
         assert!((gain - loopcraft_dsp::db_to_gain(1.0)).abs() < 1e-4, "{gain}");
+    }
+
+    #[test]
+    fn a_folded_loop_survives_until_a_later_edit_moves_the_audio() {
+        let mut w = Work::new(1, 0, "x.wav".into(), ramp(100), BUDGET);
+        w.push("loop".into(), Op::Edit(Edit::CrossfadeLoop(10), 20, 80), Default::default()).unwrap();
+        for _ in 0..MAX_STEPS {
+            w.push("reverse".into(), Op::Edit(Edit::Reverse, 0, 100), Default::default()).unwrap();
+        }
+        while w.undo().is_some() {}
+        assert!(w.has_edits() && !w.regions().moved);
+        assert_eq!(w.regions().looped, Some((30, 80)));
+        w.push("cut".into(), Op::Edit(Edit::Delete, 0, 10), Default::default()).unwrap();
+        assert!(w.regions().moved && w.regions().looped.is_none());
+        w.undo().unwrap();
+        assert_eq!(w.regions().looped, Some((30, 80)));
     }
 
     #[test]

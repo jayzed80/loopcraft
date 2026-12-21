@@ -733,6 +733,38 @@ mod tests {
     }
 
     #[test]
+    fn importing_from_the_dialog_keeps_the_pitch_wheel_as_a_pitch_curve() {
+        use loopcraft_midi::{Change, Note, Smf, Track, What};
+        let dir = sandbox("midibend");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("bend.mid").to_str().unwrap().to_string();
+        let bend = |tick, value| Change { tick, channel: 0, what: What::Bend, value };
+        let smf = Smf {
+            ppq: 96,
+            tracks: vec![Track {
+                name: "Lead".into(),
+                notes: vec![Note { start: 0, len: 384, key: 60, vel: 100, channel: 0 }],
+                changes: vec![bend(96, 8191), bend(192, 0)],
+                ..Track::default()
+            }],
+            ..Smf::default()
+        };
+        std::fs::write(&path, loopcraft_midi::write(&smf)).unwrap();
+        let mut rig = Rig::with(Session::default(), 0.05);
+        rig.h.state_mut().open_file(&path, "midi");
+        rig.frames(3);
+        rig.click("midiImport.go");
+        rig.frames(1);
+        let p = &rig.app().session.project;
+        let lead = p.channels.iter().find(|c| c.name == "Lead").map(|c| c.id).unwrap();
+        let curve = p.automation.iter().find(|a| a.target == loopcraft_project::Target::ChannelPitch { channel: lead }).unwrap();
+        let scale = p.automation_scale(&curve.target).unwrap();
+        let points: Vec<(u32, f32)> = curve.points.iter().map(|pt| (pt.tick, scale.units(pt.value))).collect();
+        assert_eq!(points, [(0, 0.0), (96, 2.0), (192, 0.0)]);
+        assert!(!rig.app().notice.contains("pitch bend"), "{}", rig.app().notice);
+    }
+
+    #[test]
     fn the_report_says_what_was_left_out_and_the_warnings() {
         assert_eq!(report(&json!({"notes": 4, "dropped": {}, "warnings": []})), None);
         assert_eq!(

@@ -13,6 +13,9 @@
 //! onto a target's own range (automation clips go the same way). Controller moves, and links
 //! learned from one, are not undo steps: a hardware knob has no "before" to go back to, and a
 //! sweep would bury the history. Undoing an earlier step takes the moves made since with it.
+//! While automation is recorded, a move is written into its parameter's curve as a fader's is
+//! ([`crate::autoedit`]), and the pass is one undo step. Undoing the pass also removes any
+//! controller link learned during it.
 //!
 //! What another device's clock says arrives as `controller.clock`: its start, continue, stop and
 //! song position move the transport, and the tempo the frontend works out from its clocks
@@ -26,7 +29,9 @@ use loopcraft_project::{ChannelSettings, ControllerLink, PITCH_BEND, Project, ST
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, automation_add, cmd, describe, flag, index, missing, need, no_history, num, param_index, parse_target, text, toggle};
+use crate::commands::{
+    Command, automation_add, cmd, describe, flag, index, missing, need, need_index, no_history, num, param_index, parse_target, text, toggle,
+};
 use crate::{Error, Result, Session};
 
 const ON: &str = "on? (toggles when omitted)";
@@ -229,6 +234,23 @@ pub(crate) fn target_of(s: &Session, id: &str, p: &Value) -> Option<Target> {
     })
 }
 
+/// The parameter the command `id` with `p` moved, as recorded automation takes it: what
+/// [`target_of`] names, or what a linked controller moved with remote control on.
+pub(crate) fn moved(s: &Session, id: &str, p: &Value) -> Option<Target> {
+    if id != "controller.input" {
+        return target_of(s, id, p);
+    }
+    if !s.controllers.switches.midi_remote {
+        return None;
+    }
+    linked(&s.project, source(p).ok()?)
+}
+
+/// What the controller `source` (MIDI channel, controller number) is linked to.
+fn linked(project: &Project, source: (u8, u8)) -> Option<Target> {
+    project.controllers.iter().find(|l| (l.channel, l.cc) == source).map(|l| l.target.clone())
+}
+
 /// Follows the command that just ran: a parameter it set is the last tweaked one, and with
 /// multilink on it waits for a controller.
 pub(crate) fn tweaked(s: &mut Session, id: &str, p: &Value) {
@@ -341,8 +363,9 @@ fn target(s: &Session, p: &Value) -> Result<(Target, String)> {
 
 /// The controller a command names: (MIDI channel, controller number).
 fn source(p: &Value) -> Result<(u8, u8)> {
-    let (cc, channel) = (need(p, "cc")?, num(p, "channel").unwrap_or(0.0));
-    if !(0.0..=f64::from(PITCH_BEND)).contains(&cc) || !(0.0..=15.0).contains(&channel) {
+    let cc = need_index(p, "cc")?;
+    let channel = if p["channel"].is_null() { 0 } else { need_index(p, "channel")? };
+    if cc > usize::from(PITCH_BEND) || channel > 15 {
         return Err(Error::BadParam(format!("'cc' is 0–{PITCH_BEND} and 'channel' 0–15")));
     }
     Ok((channel as u8, cc as u8))
@@ -381,7 +404,7 @@ fn link(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn unlink(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = need(p, "link")? as usize;
+    let i = need_index(p, "link")?;
     let links = &mut s.edit().controllers;
     if i >= links.len() {
         return Err(missing("controller link", i));
@@ -398,11 +421,11 @@ fn input(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(link) = s.controllers.learn(&s.project, (channel, cc)) {
         connect(s, link)?;
     }
-    let Some(target) = s.project.controllers.iter().find(|l| (l.channel, l.cc) == (channel, cc)).map(|l| l.target.clone()) else {
+    let Some(target) = linked(&s.project, (channel, cc)) else {
         return Ok(json!({"linked": false}));
     };
     s.edit().apply_automation(&target, value);
-    // Not an undo step (see the module notes), but still a change worth saving.
+    // Not an undo step (see the module notes) unless automation records it, but still a change worth saving.
     s.dirty = true;
     Ok(json!({"linked": true, "target": target}))
 }
@@ -525,6 +548,10 @@ mod tests {
         assert_eq!(s.project.controllers.len(), 2);
         for (id, bad) in [
             ("controller.unlink", json!({"link": 9})),
+            // A negative or fractional place names no link, not the first or a nearby one.
+            ("controller.unlink", json!({"link": -1})),
+            ("controller.unlink", json!({"link": 0.7})),
+            ("controller.unlink", json!({"link": 1.9})),
             ("controller.link", json!({"target": {"type": "channel-volume", "channel": 99}, "cc": 1})),
             ("controller.link", json!({"target": {"type": "tempo"}, "cc": 129})),
             ("controller.input", json!({"cc": 1, "channel": 16, "value": 0})),
@@ -533,6 +560,38 @@ mod tests {
             assert!(s.execute(id, &bad).is_err(), "{id} {bad}");
         }
         assert_eq!(s.project.controllers.len(), 2);
+    }
+
+    #[test]
+    fn fractional_controller_numbers_cannot_relink_or_move_a_parameter() {
+        let mut s = Session::default();
+        run(&mut s, "options.midiRemote", json!({"on": true}));
+        run(&mut s, "controller.link", json!({"target": {"type": "tempo"}, "cc": 7.0, "channel": 2.0}));
+        let links = s.project.controllers.clone();
+        let tempo = s.project.tempo;
+        for (cc, channel) in [(7.5, 2.0), (7.0, 2.5), (127.9, 2.0)] {
+            let link = json!({"target": {"type": "channel-volume", "channel": 1}, "cc": cc, "channel": channel});
+            assert!(s.execute("controller.link", &link).is_err());
+            assert!(s.execute("controller.input", &json!({"cc": cc, "channel": channel, "value": 1})).is_err());
+        }
+        assert_eq!(s.project.controllers, links);
+        assert_eq!(s.project.tempo, tempo);
+        run(&mut s, "controller.input", json!({"cc": 7, "channel": 2, "value": 1}));
+        assert_ne!(s.project.tempo, tempo);
+    }
+
+    #[test]
+    fn a_negative_or_fractional_place_unlinks_nothing() {
+        let mut s = Session::default();
+        run(&mut s, "controller.link", json!({"target": {"type": "tempo"}, "cc": 1}));
+        run(&mut s, "controller.link", json!({"target": {"type": "channel-volume", "channel": 1}, "cc": 2}));
+        let (links, steps) = (s.project.controllers.clone(), s.history().0.len());
+        for link in [json!(-1), json!(-0.5), json!(0.7), json!(1.9), json!(2), json!("0"), Value::Null] {
+            assert!(s.execute("controller.unlink", &json!({"link": link})).is_err(), "{link}");
+        }
+        assert_eq!((&s.project.controllers, s.history().0.len()), (&links, steps));
+        run(&mut s, "controller.unlink", json!({"link": 1.0}));
+        assert_eq!(s.project.controllers, links[..1]);
     }
 
     #[test]

@@ -37,7 +37,10 @@ Checked for this manual, in the headless harness:
 - `ui.widgets` gives a control's `value` where a screen reader is told one: the transport's
   position, a fader's or a knob's setting, a meter's peak, a read-out of the performance monitor.
 - `preset.save`, `preset.rename` and `preset.delete` keep your own presets; `preset.list` marks
-  them `"user": true` and `preset.apply` takes either kind. `channel.saveState` and
+  them `"user": true` and `preset.apply` takes either kind. Several plugins share preset names
+  (Bell, Loud, …): give `preset.apply` the plugin's `kind` too (a plugin id such as `"fm"`) and
+  it refuses, with an error and no change, a channel or effect slot that holds another plugin,
+  rather than loading that plugin's preset of the same name. `channel.saveState` and
   `channel.loadState` write and read `.loopchan` files as `mixer.saveState` and `mixer.loadState`
   do `.loopmix` ones. `file.recent` lists the recent projects, or opens one by `index`.
 - A command never asks a question: `preset.save` replaces a preset of the same name, and

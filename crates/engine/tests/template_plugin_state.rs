@@ -1,53 +1,72 @@
-//! A template keeps what an installed plugin's own editor changed, as a saved project does. Its
-//! own test binary: the plugin loader is set once for the process.
+//! Save as template keeps what an installed plugin's own editor changed since it loaded, as Save
+//! does. Its own process: the plugin loader is set once for the process, and the data folder the
+//! templates are kept in is one in the temp dir.
+
 use loopcraft_audio::hosted::{self, Loader, Note, Transport};
-use loopcraft_engine::Session;
-use loopcraft_project::{Hosted, Plugin, Project, hosted::decode};
+use loopcraft_engine::{Session, autosave};
+use loopcraft_project::{Hosted, Plugin, Project};
 use serde_json::json;
 
-/// A plugin whose editor has been turned since it was loaded: it saves `tweaked`.
+/// A plugin whose state, once changed in its editor, is `tweaked`.
 struct Tweaked;
+
 impl hosted::Plugin for Tweaked {
     fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
     fn save(&mut self) -> Option<Vec<u8>> {
         Some(b"tweaked".to_vec())
     }
 }
+
 struct Loads;
+
 impl Loader for Loads {
     fn load(&self, _: &Hosted, _: &[u8], _: f32, _: usize) -> Result<Box<dyn hosted::Plugin>, String> {
         Ok(Box::new(Tweaked))
     }
 }
 
-#[test]
-fn save_as_template_keeps_the_state_an_installed_plugin_has_now() {
-    loopcraft_engine::scope::isolate();
-    hosted::set_loader(Box::new(Loads));
-    let dir = std::env::temp_dir().join(format!("loopcraft-template-state-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let mut project = Project::default();
-    project.channels[0].plugin = Plugin::of_hosted(Hosted { id: "tweaked".into(), name: "Tweaked".into(), uid: 9401, ..Hosted::default() }, true);
-    let file = dir.join("hosted.loopproj");
-    std::fs::write(&file, serde_json::to_vec(&project).unwrap()).unwrap();
-    let mut s = Session::default();
-    s.execute("file.open", &json!({"path": file.to_str().unwrap()})).unwrap();
-    for _ in 0..500 {
-        if s.with_renderer(|r| r.hosts().get(9401).is_some()) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    assert!(s.with_renderer(|r| r.hosts().get(9401).is_some()), "the plugin loads");
+fn kept(project: &Project) -> Option<Vec<u8>> {
+    project.hosted().next().map(Hosted::state_bytes)
+}
 
-    let state = |s: &Session| s.project.channels[0].plugin.hosted.as_ref().and_then(|h| decode(&h.state));
+#[test]
+fn the_template_keeps_an_installed_plugins_state_as_save_does() {
+    let root = std::env::temp_dir().join(format!("loopcraft-template-plugin-state-{}", std::process::id()));
+    autosave::set_data_dir(root.clone());
+    hosted::set_loader(Box::new(Loads));
+
+    let mut project = Project::default();
+    project.channels[0].plugin = Plugin::of_hosted(Hosted { id: "synth".into(), name: "Synth".into(), uid: 7, ..Hosted::default() }, true);
+    let mut s = Session::new(project);
+    s.execute("channel.select", &json!({"channel": 0})).unwrap();
+    let loaded = (0..500).any(|_| {
+        let loaded = s.with_renderer(|r| r.hosts().get(7).is_some());
+        if !loaded {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        loaded
+    });
+    assert!(loaded, "the plugin loads");
+    assert_eq!(kept(&s.project), Some(Vec::new()), "nothing kept yet: its defaults");
+
+    // Something to undo and something to redo, unsaved.
+    for bpm in [99, 100] {
+        s.execute("transport.tempo", &json!({"bpm": bpm})).unwrap();
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (history, project) = (s.history(), s.project.clone());
+    assert!(!history.0.is_empty() && !history.1.is_empty() && s.dirty);
+
     s.execute("file.saveAsTemplate", &json!({"name": "With a plugin"})).unwrap();
+    assert_eq!(s.history(), history, "saving a template is no edit: no undo step, the redo kept");
+    assert!(s.dirty && std::sync::Arc::ptr_eq(&s.project, &project), "the open project as it was, still unsaved");
     let mut fresh = Session::default();
     fresh.execute("file.newFromTemplate", &json!({"template": "With a plugin", "own": true})).unwrap();
-    assert_eq!(state(&fresh).as_deref(), Some(&b"tweaked"[..]), "the template keeps what is heard, as Save does");
-    let saved = dir.join("saved.loopproj");
+    let saved = root.join("saved.loopcraft");
     s.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
-    fresh.execute("file.open", &json!({"path": saved.to_str().unwrap()})).unwrap();
-    assert_eq!(state(&fresh).as_deref(), Some(&b"tweaked"[..]), "Save keeps it");
-    std::fs::remove_dir_all(dir).unwrap();
+    let on_disk: Project = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(kept(&on_disk), Some(b"tweaked".to_vec()), "Save keeps what is heard");
+    assert_eq!(kept(&fresh.project), kept(&on_disk), "the template keeps what is heard, as Save does");
 }

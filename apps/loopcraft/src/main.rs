@@ -44,7 +44,7 @@ fn custom_chrome() -> bool {
 fn pick_file(dialog: FileDialog) -> Option<String> {
     let audio = loopcraft_audiofile::EXTENSIONS;
     let picked = match dialog {
-        FileDialog::Open => rfd::FileDialog::new().add_filter("LoopCraft project", &[PROJECT_EXTENSION]).pick_file(),
+        FileDialog::Open => rfd::FileDialog::new().add_filter("LoopCraft project or package", &[PROJECT_EXTENSION, "zip"]).pick_file(),
         FileDialog::Save => {
             rfd::FileDialog::new().add_filter("LoopCraft project", &[PROJECT_EXTENSION]).set_file_name(format!("untitled.{PROJECT_EXTENSION}")).save_file()
         }

@@ -25,6 +25,7 @@ macro_rules! addressed {
 }
 
 pub const COMMANDS: &[Command] = &[
+    cmd("piano.scale", "Piano roll scale", "", "", "scale? (scale name or off), root? (0–11), draw?, midi?, typing? (snap to scale)", set_scale),
     cmd("piano.snap", "Piano roll snap", "", "", crate::arrange::SNAP_PARAMS, |s, p| crate::arrange::set_snap(&mut s.view.piano.snap, p)),
     cmd(
         "note.quantize",
@@ -245,8 +246,9 @@ pub fn in_scale(key: u8, root: u8, tones: &[u8]) -> bool {
 }
 
 const MAX_TICK: i64 = loopcraft_project::MAX_TICK as i64;
-/// The coarsest grid or offset a tool takes: 64 quarter notes.
-const MAX_GRID: f64 = 96.0 * 64.0;
+/// The coarsest grid or offset a tool takes: the longest bar a time signature makes (32/1: 32
+/// whole notes), so a bar snap is a grid in every signature.
+pub const MAX_GRID: f64 = (loopcraft_project::PPQ * 4 * 32) as f64;
 /// The most notes one command may create.
 pub(crate) const MAX_NEW: usize = 16_384;
 
@@ -1095,6 +1097,102 @@ fn props(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
+fn set_scale(s: &mut Session, p: &Value) -> Result<Value> {
+    let piano = &mut s.view.piano;
+    let root = index(p, "root", usize::from(piano.root))?;
+    if root >= 12 {
+        return Err(bad("'root' must be between 0 and 11".into()));
+    }
+    let scale = match p.get("scale") {
+        None => piano.scale.as_str(),
+        Some(v) => match v.as_str() {
+            Some("off") => "",
+            Some(name) if SCALES.iter().any(|s| s.0 == name) => name,
+            _ => return Err(bad("unknown piano roll scale".into())),
+        },
+    };
+    let switches = (
+        on_or_off(p, "draw")?.unwrap_or(piano.snap_to_scale),
+        on_or_off(p, "midi")?.unwrap_or(piano.snap_midi),
+        on_or_off(p, "typing")?.unwrap_or(piano.snap_typing),
+    );
+    (piano.root, piano.scale) = (root as u8, scale.to_owned());
+    (piano.snap_to_scale, piano.snap_midi, piano.snap_typing) = switches;
+    Ok(json!(piano))
+}
+
+/// A physical keyboard, or a note control on screen. MIDI channels are zero-based. Only the
+/// keyboards snap to the scale.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InputSource {
+    Typing,
+    Midi(std::sync::Arc<str>, u8),
+    /// The touch controller's keys.
+    Touch,
+    /// A drum kit's pads.
+    Pad,
+}
+
+impl InputSource {
+    pub(crate) fn from_params(p: &Value) -> Result<Option<Self>> {
+        match p.get("source").map(Value::as_str) {
+            None => Ok(None),
+            Some(Some("typing")) => Ok(Some(Self::Typing)),
+            Some(Some("midi")) => {
+                let channel = index(p, "midiChannel", 0)?;
+                if channel > 15 {
+                    return Err(bad("midiChannel must be between 0 and 15".into()));
+                }
+                let port = match p.get("port") {
+                    None => "",
+                    Some(v) => v.as_str().ok_or_else(|| bad("port must be a string".into()))?,
+                };
+                Ok(Some(Self::Midi(port.into(), channel as u8)))
+            }
+            _ => Err(bad("source must be midi or typing".into())),
+        }
+    }
+}
+
+/// A physical key keeps its sounding pitch until release, even when the highlighted scale changes.
+#[derive(Default)]
+pub struct InputKeys(Vec<(InputSource, u8, u8)>);
+
+impl InputKeys {
+    pub(crate) fn sounding_count(&self) -> usize {
+        self.0.iter().map(|k| k.2).collect::<BTreeSet<_>>().len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn sounding(&self, source: &InputSource, key: u8) -> Option<u8> {
+        self.0.iter().find(|(s, k, _)| s == source && *k == key).map(|k| k.2)
+    }
+
+    /// Only the first press and the last release of a shared pitch need to reach the instrument.
+    pub fn event(&mut self, piano: &State, source: InputSource, key: u8, on: bool) -> Option<u8> {
+        let down = self.0.iter().position(|(s, k, _)| *s == source && *k == key);
+        if !on {
+            let note = self.0.swap_remove(down?).2;
+            return (!self.0.iter().any(|k| k.2 == note)).then_some(note);
+        }
+        if down.is_some() {
+            return None;
+        }
+        let snap = match source {
+            InputSource::Typing => piano.snap_typing,
+            InputSource::Midi(..) => piano.snap_midi,
+            InputSource::Touch | InputSource::Pad => false,
+        };
+        let note = piano.highlighted().filter(|_| snap).map_or(key, |(_, tones)| nearest_in_scale(key, piano.root, tones));
+        let sounding = self.0.iter().any(|k| k.2 == note);
+        self.0.push((source, key, note));
+        (!sounding).then_some(note)
+    }
+}
+
 /// The shortest and the tallest a key row of the piano roll gets, in points.
 pub const KEY_HEIGHTS: std::ops::RangeInclusive<f32> = 8.0..=28.0;
 
@@ -1108,12 +1206,18 @@ pub struct State {
     pub stamp: String,
     /// Notes drawn and moved land on the highlighted scale.
     pub snap_to_scale: bool,
+    /// Notes played on a MIDI keyboard sound and record on the highlighted scale.
+    pub snap_midi: bool,
+    /// Notes played on the typing keyboard sound and record on the highlighted scale.
+    pub snap_typing: bool,
     /// Ghost notes cannot be grabbed. Unlocked, a click on one edits its channel.
     pub ghost_lock: bool,
     /// Notes are filled by how hard they are played.
     pub velocity_shade: bool,
     /// Height of a key row, in [`KEY_HEIGHTS`].
     pub key_height: f32,
+    /// Inclusive bounds fitted to the keyboard and grid, or None for free scrolling.
+    pub keyboard_range: Option<(u8, u8)>,
     /// The time selection (start, end) in ticks: what the tools and Select all keep to.
     pub range: Option<(Tick, Tick)>,
     /// The tool dialog: closed, or open on these settings.
@@ -1139,9 +1243,12 @@ impl Default for State {
         State {
             stamp: String::new(),
             snap_to_scale: false,
+            snap_midi: false,
+            snap_typing: false,
             ghost_lock: true,
             velocity_shade: true,
             key_height: 13.0,
+            keyboard_range: None,
             range: None,
             dialog: None,
             tool: crate::views::Tool::default(),
@@ -1168,6 +1275,79 @@ impl State {
 pub struct Dialog {
     pub tool: String,
     pub params: serde_json::Map<String, Value>,
+    /// The notes the dialog was opened on, for Properties: its Apply acts on them, whatever is
+    /// selected or shown by then, and the dialog closes once anything edits the project
+    /// ([`Target`]). `None` for the tools, which act on what the piano roll's tools act on when
+    /// applied.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on: Option<Target>,
+}
+
+/// Some of one channel's notes in one pattern, by place, as they were when picked.
+///
+/// Notes have no identity but their place and value, and a command can remove notes and add
+/// others just like them: a rack fill run twice leaves the project as it was, which the history
+/// counts as no change at all. So these are the notes picked only while nothing has edited the
+/// project since: no command has taken it to edit (whatever it left), no step of history has been
+/// taken and no other project opened, and the row (their channel's notes in their pattern) is as
+/// it was. Selecting notes, a channel or a pattern, and the view, edit no project.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Target {
+    /// The channel, by id: the same channel however the rack is reordered.
+    pub channel: u32,
+    pub pattern: usize,
+    /// The notes' indexes in the row.
+    pub indexes: Vec<usize>,
+    /// The row as it was when they were picked, which the interface checks each frame.
+    pub row: Vec<Note>,
+    /// Set once the row may hold other notes, however alike: by any command that took the project
+    /// to edit ([`follow`]), a step of history and another project ([`forget`]).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gone: bool,
+}
+
+impl Target {
+    /// The channel's place in the rack while the row is as it was; `None` once it may hold
+    /// other notes ([`Target::gone`]) or is other than it was (or its channel or pattern is gone).
+    pub fn live(&self, project: &loopcraft_project::Project) -> Option<usize> {
+        if self.gone || !self.kept(project) {
+            return None;
+        }
+        project.channels.iter().position(|c| c.id == self.channel)
+    }
+
+    /// Whether its channel is there and the row is as it was, each index in it.
+    fn kept(&self, project: &loopcraft_project::Project) -> bool {
+        let row = project.patterns.get(self.pattern).and_then(|p| p.notes.get(&self.channel)).map_or(&[][..], Vec::as_slice);
+        project.channels.iter().any(|c| c.id == self.channel) && row == self.row.as_slice() && self.indexes.iter().all(|i| *i < row.len())
+    }
+
+    /// The notes' indexes, as a note command takes them.
+    pub fn indexes(&self) -> Vec<usize> {
+        self.indexes.clone()
+    }
+}
+
+/// The open Properties dialog's notes, if it has any.
+fn target(s: &mut Session) -> Option<&mut Target> {
+    s.view.piano.dialog.as_mut().and_then(|dialog| dialog.on.as_mut())
+}
+
+/// After each command that took the project to edit, whether or not it left it as it was: an
+/// open Properties dialog's notes ([`Target`]) may be other notes now, however alike.
+pub(crate) fn follow(s: &mut Session) {
+    if let Some(on) = target(s) {
+        on.gone = true;
+    }
+}
+
+/// After a step of history or another project: an open Properties dialog's places may hold other
+/// notes now.
+pub(crate) fn forget(s: &mut Session) {
+    if let Some(on) = target(s) {
+        on.gone = true;
+    }
 }
 
 #[cfg(test)]
@@ -1186,6 +1366,140 @@ mod tests {
             for id in ["note.add", "note.set"].iter().filter(|_| !matches!(*name, "velocity" | "fine")) {
                 assert!(params(id).contains(&format!("{name}?")), "{id} does not name {name}");
             }
+        }
+    }
+
+    #[test]
+    fn a_target_is_live_while_its_row_is_as_it_was_and_follows_its_channel_in_the_rack() {
+        let s = session(&[(0, 96, 60), (192, 96, 64)]);
+        let id = s.project.channels[0].id;
+        let on = Target { channel: id, pattern: 0, indexes: vec![1], row: s.project.patterns[0].notes[&id].clone(), gone: false };
+        assert_eq!((on.live(&s.project), on.indexes()), (Some(0), vec![1]));
+        // Its channel moved down the rack: where the channel is now.
+        let moved = || {
+            let mut s = session(&[(0, 96, 60), (192, 96, 64)]);
+            run(&mut s, "channel.moveDown", json!({"channel": 0}));
+            s
+        };
+        assert_eq!(on.live(&moved().project), Some(1));
+        // Its note changed, another note changed, a note added or deleted, or its channel gone.
+        for (id, p) in [
+            ("note.props", json!({"channel": 1, "indexes": [1], "velocity": 0.5})),
+            ("note.props", json!({"channel": 1, "indexes": [0], "velocity": 0.5})),
+            ("note.add", json!({"channel": 1, "start": 384, "key": 67})),
+            ("note.remove", json!({"channel": 1, "index": 0})),
+            ("channel.remove", json!({"channel": 1})),
+        ] {
+            let mut changed = moved();
+            run(&mut changed, id, p.clone());
+            assert_eq!(on.live(&changed.project), None, "after {id} {p}");
+        }
+        assert_eq!(Target { pattern: 9, ..on }.live(&s.project), None, "a pattern that is not there");
+    }
+
+    /// A one-bar pattern whose selected channel has its first four rack steps on (or, `filled`,
+    /// is filled each 4 steps), with an open Properties dialog on the first note.
+    fn rack_with_properties(filled: bool) -> Session {
+        let mut s = Session::default();
+        if filled {
+            run(&mut s, "channel.fillSteps", json!({"every": 4}));
+        } else {
+            for step in 0..4 {
+                run(&mut s, "channel.step", json!({"step": step, "on": true}));
+            }
+        }
+        let id = s.project.channels[s.channel].id;
+        let on = Target { channel: id, pattern: 0, indexes: vec![0], row: s.project.patterns[0].notes[&id].clone(), gone: false };
+        s.view.piano.dialog = Some(Dialog { tool: "props".into(), params: serde_json::Map::new(), on: Some(on) });
+        s
+    }
+
+    /// The open Properties dialog's notes.
+    fn properties(s: &Session) -> Option<Target> {
+        s.view.piano.dialog.as_ref().and_then(|d| d.on.clone())
+    }
+
+    #[test]
+    fn properties_notes_are_gone_once_anything_edits_the_project() {
+        let opened = |filled: bool, steps: &[(&str, Value)]| {
+            let mut s = rack_with_properties(filled);
+            for (id, p) in steps {
+                run(&mut s, id, p.clone());
+            }
+            let on = properties(&s).unwrap_or_default();
+            (on.gone, on.live(&s.project))
+        };
+        // The row filled each 4 steps again: the fill removes its notes and adds them again just as
+        // they were, which leaves the project as it was and makes no step of history.
+        let mut s = rack_with_properties(true);
+        let (before, steps) = (s.project.clone(), s.history().0.len());
+        run(&mut s, "channel.fillSteps", json!({"every": 4}));
+        assert!(*before == *s.project && s.history().0.len() == steps, "the fill again changes nothing anyone can see");
+        assert_eq!(opened(true, &[("channel.fillSteps", json!({"every": 4}))]), (true, None), "yet the notes may be others");
+        // Each of these may leave notes alike in its places, or edits the project elsewhere:
+        // - Fill each 4 steps over the four steps (the first new note just like its note);
+        // - its note deleted after a note alike was added before it (the copy slides into place);
+        // - a note deleted and put back, in two commands;
+        // - its pattern deleted after a clone of it took the place after it, or a pattern put before it;
+        // - a step back in history, or forward;
+        // - another note of the row, another channel's notes, or the mixer edited.
+        for steps in [
+            vec![("channel.fillSteps", json!({"every": 4}))],
+            vec![("note.add", json!({"start": 0, "key": 60})), ("note.remove", json!({"index": 0}))],
+            vec![("note.remove", json!({"index": 3})), ("channel.step", json!({"step": 3, "on": true}))],
+            vec![("pattern.clone", json!({"pattern": 0})), ("pattern.remove", json!({"pattern": 0}))],
+            vec![("pattern.insert", json!({"pattern": 0}))],
+            vec![("edit.undo", json!({}))],
+            vec![("edit.undo", json!({})), ("edit.redo", json!({}))],
+            vec![("note.props", json!({"indexes": [2], "velocity": 0.5}))],
+            vec![("note.add", json!({"channel": 1, "start": 0, "key": 60}))],
+            vec![("mixer.set", json!({"insert": 1, "volume": 0.5}))],
+        ] {
+            assert_eq!(opened(false, &steps), (true, None), "after {steps:?}");
+        }
+        // Another channel or pattern selected: no project edited, its notes stay live.
+        assert_eq!(opened(false, &[("channel.select", json!({"channel": 1}))]), (false, Some(0)));
+        assert_eq!(opened(false, &[("pattern.select", json!({"pattern": 0}))]), (false, Some(0)));
+    }
+
+    #[test]
+    fn no_command_that_edits_the_project_leaves_properties_open_on_its_notes() {
+        // Every command that takes no file, device or plugin, run with each of a few common
+        // parameter sets on a fresh rack row with Properties open: wherever it edited the project
+        // or stepped the history, the dialog's notes are gone.
+        let offline = |id: &str| {
+            !["file.", "help.", "browser.", "script.", "audio.", "plugin.", "preset.", "options.", "sampler.", "slicer.", "job."]
+                .iter()
+                .any(|prefix| id.starts_with(prefix))
+        };
+        let params = [
+            json!({}),
+            json!({"every": 4}),
+            json!({"index": 0}),
+            json!({"indexes": [1]}),
+            json!({"step": 1}),
+            json!({"pattern": 0}),
+            json!({"to": 1}),
+            json!({"delta": 1}),
+            json!({"start": 0, "key": 60}),
+        ];
+        let mut edited = BTreeSet::new();
+        for c in crate::COMMANDS.iter().filter(|c| offline(c.id)) {
+            for (filled, p) in [false, true].into_iter().flat_map(|filled| params.iter().map(move |p| (filled, p))) {
+                let mut s = rack_with_properties(filled);
+                let (before, revision) = (s.project.clone(), s.revision);
+                let Ok(out) = s.execute(c.id, p) else { continue };
+                let Some(on) = properties(&s) else { continue };
+                let stepped = matches!(c.id, "edit.undo" | "edit.redo") && out["changed"] == true;
+                if !std::sync::Arc::ptr_eq(&before, &s.project) || s.revision != revision || stepped {
+                    edited.insert(c.id);
+                    assert!(on.gone && on.live(&s.project).is_none(), "{} {p} edited the project but left Properties on its notes", c.id);
+                }
+            }
+        }
+        for id in ["channel.fillSteps", "channel.step", "note.add", "note.remove", "note.props", "note.glue", "pianoRoll.moveRight", "record.pass", "edit.undo"]
+        {
+            assert!(edited.contains(id), "{id} did not edit the project: {edited:?}");
         }
     }
 

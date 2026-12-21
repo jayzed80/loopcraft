@@ -23,6 +23,10 @@ pub enum CurveMode {
     Stairs,
     /// [`AutoPoint::stairs`] pulses between the two levels; the tension sets how long each stays low.
     Pulse,
+    /// Time reflections of the stepped shapes, including which side owns each discontinuity.
+    ReversedHold,
+    ReversedStairs,
+    ReversedPulse,
 }
 
 impl CurveMode {
@@ -36,12 +40,36 @@ impl CurveMode {
             CurveMode::HalfSine => "Half sine",
             CurveMode::Stairs => "Stairs",
             CurveMode::Pulse => "Pulse",
+            CurveMode::ReversedHold => "Reversed hold",
+            CurveMode::ReversedStairs => "Reversed stairs",
+            CurveMode::ReversedPulse => "Reversed pulse",
         }
+    }
+
+    /// The mode of the reflected stretch. Its tension also changes sign.
+    pub fn mirrored(self) -> Self {
+        match self {
+            Self::Hold => Self::ReversedHold,
+            Self::ReversedHold => Self::Hold,
+            Self::Stairs => Self::ReversedStairs,
+            Self::ReversedStairs => Self::Stairs,
+            Self::Pulse => Self::ReversedPulse,
+            Self::ReversedPulse => Self::Pulse,
+            mode => mode,
+        }
+    }
+
+    fn reversed(self) -> bool {
+        matches!(self, Self::ReversedHold | Self::ReversedStairs | Self::ReversedPulse)
+    }
+
+    pub fn held(self) -> bool {
+        matches!(self, Self::Hold | Self::ReversedHold)
     }
 
     /// Whether the mode counts steps ([`AutoPoint::steps`]).
     pub fn stepped(self) -> bool {
-        matches!(self, CurveMode::Stairs | CurveMode::Pulse)
+        matches!(self, CurveMode::Stairs | CurveMode::Pulse | CurveMode::ReversedStairs | CurveMode::ReversedPulse)
     }
 }
 
@@ -60,14 +88,41 @@ pub struct AutoPoint {
     pub tick: Tick,
     /// 0..1
     pub value: f32,
+    /// At a jump with coincident points, this point owns the exact tick. Defaults to the last one.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub exact: bool,
     /// -1..1: how far the stretch after the point is bent. Above 0 it leaves late, below 0 early.
     #[serde(default, skip_serializing_if = "is_default")]
     pub tension: f32,
-    #[serde(default, skip_serializing_if = "is_default")]
+    #[serde(flatten, with = "point_mode")]
     pub mode: CurveMode,
     /// How many steps a stairs or pulse stretch has; 0 is [`DEFAULT_STEPS`].
     #[serde(default, skip_serializing_if = "is_default")]
     pub steps: u8,
+}
+
+// Older project readers understand the base mode and ignore the direction flag.
+mod point_mode {
+    use super::*;
+    use serde::{Deserializer, Serializer};
+
+    #[derive(Serialize, Deserialize)]
+    struct Shape {
+        #[serde(default, skip_serializing_if = "is_default")]
+        mode: CurveMode,
+        #[serde(default, skip_serializing_if = "is_default")]
+        reversed: bool,
+    }
+
+    pub fn serialize<S: Serializer>(mode: &CurveMode, serializer: S) -> Result<S::Ok, S::Error> {
+        let reversed = mode.reversed();
+        Shape { mode: if reversed { mode.mirrored() } else { *mode }, reversed }.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<CurveMode, D::Error> {
+        let shape = Shape::deserialize(deserializer)?;
+        Ok(if shape.reversed { shape.mode.mirrored() } else { shape.mode })
+    }
 }
 
 impl AutoPoint {
@@ -108,7 +163,92 @@ impl AutoPoint {
     /// of the time between them has passed. It starts at 0 in every mode, and but for the pulse
     /// never falls.
     pub fn shape(&self, x: f32) -> f32 {
-        let tension = self.bend();
+        self.interpolate(0.0, 1.0, f64::from(x), 1.0 - f64::from(x), 1.0, false)
+    }
+
+    /// Sample this stretch at a playback or drawing position between its points.
+    pub fn level_at(&self, next: &Self, tick: f64) -> f32 {
+        self.level(next, tick, false)
+    }
+
+    /// The level governing the interval right after `elapsed` ticks into this stretch, measured
+    /// as [`AutoPoint::next_step`] measures its steps.
+    pub fn level_after(&self, next: &Self, elapsed: f64) -> f32 {
+        let span = f64::from(next.tick) - f64::from(self.tick);
+        self.interpolate(self.value, next.value, elapsed, span - elapsed, span.max(1.0), true)
+    }
+
+    fn level(&self, next: &Self, tick: f64, following: bool) -> f32 {
+        let start = f64::from(self.tick);
+        let end = f64::from(next.tick);
+        self.interpolate(self.value, next.value, tick - start, end - tick, (end - start).max(1.0), following)
+    }
+
+    fn pulse(&self) -> bool {
+        matches!(self.mode, CurveMode::Pulse | CurveMode::ReversedPulse)
+    }
+
+    fn intervals(&self) -> u8 {
+        self.stairs() * if self.pulse() { 2 } else { 1 }
+    }
+
+    /// Distance from the start of the stretch to its i-th interior transition, in playback order.
+    fn step_offset(&self, i: u8, span: f64) -> f64 {
+        let reversed = self.mode.reversed();
+        let i = if reversed { self.intervals() - i } else { i };
+        let tension = if reversed { -self.bend() } else { self.bend() };
+        let steps = f64::from(self.stairs());
+        let x = if self.pulse() {
+            let duty = if i % 2 == 1 { f64::from(0.5 + 0.45 * tension) } else { 0.0 };
+            (f64::from(i / 2) + duty) / steps
+        } else {
+            let level = f64::from(i) / steps;
+            let power = 1.0 / f64::from(1.0 + 4.0 * tension.abs());
+            if tension < 0.0 { 1.0 - (1.0 - level).powf(power) } else { level.powf(power) }
+        };
+        if reversed { span - span * x } else { span * x }
+    }
+
+    fn step_index(&self, span: f64, elapsed: f64) -> u8 {
+        let (mut lo, mut hi) = (0, self.intervals());
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            let edge = self.step_offset(mid, span);
+            if elapsed >= edge {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    /// The next interior step after a position in this stretch, measured from its start.
+    pub fn next_step(&self, span: f64, elapsed: f64) -> Option<f64> {
+        if !self.mode.stepped() {
+            return None;
+        }
+        let next = self.step_index(span, elapsed) + 1;
+        (next < self.intervals()).then(|| self.step_offset(next, span))
+    }
+
+    fn interpolate(&self, from: f32, to: f32, elapsed: f64, remaining: f64, span: f64, following: bool) -> f32 {
+        // Measure from the original start before rounding to f32, even when playing backwards.
+        let reversed = self.mode.reversed();
+        if reversed && elapsed == 0.0 && !following {
+            return from;
+        }
+        // Interval tempo and its schedules use the same boundaries. Exact point samples keep
+        // the original shape and its ownership of the discontinuity when reflected.
+        if following && self.mode.stepped() {
+            let step = self.step_index(span, elapsed);
+            let step = if reversed { self.intervals() - 1 - step } else { step };
+            let level = if self.pulse() { f32::from(step % 2) } else { f32::from(step) / f32::from(self.stairs()) };
+            let (a, b) = if reversed { (to, from) } else { (from, to) };
+            return a + (b - a) * level;
+        }
+        let x = ((if reversed { remaining } else { elapsed }) / span) as f32;
+        let tension = if reversed { -self.bend() } else { self.bend() };
         // The tension bends time. Without, time is left as it is: a straight line stays one to the bit.
         let bent = if tension > 0.0 {
             x.powf(1.0 + 4.0 * tension)
@@ -118,14 +258,16 @@ impl AutoPoint {
             x
         };
         let steps = f32::from(self.stairs());
-        match self.mode {
+        let progress = match self.mode {
             CurveMode::Single => bent,
-            CurveMode::Hold => 0.0,
+            CurveMode::Hold | CurveMode::ReversedHold => 0.0,
             CurveMode::Smooth => (bent * bent * (3.0 - 2.0 * bent)).min(1.0),
             CurveMode::HalfSine => 0.5 - 0.5 * (std::f32::consts::PI * bent).cos(),
-            CurveMode::Stairs => (bent * steps).floor() / steps,
-            CurveMode::Pulse => f32::from(u8::from((x * steps).fract() >= 0.5 + 0.45 * tension)),
-        }
+            CurveMode::Stairs | CurveMode::ReversedStairs => (bent * steps).floor() / steps,
+            CurveMode::Pulse | CurveMode::ReversedPulse => f32::from(u8::from((x * steps).fract() >= 0.5 + 0.45 * tension)),
+        };
+        let (start, end) = if reversed { (to, from) } else { (from, to) };
+        start + (end - start) * progress
     }
 }
 
@@ -272,19 +414,27 @@ impl AutomationClip {
     /// are found by halving (they are sorted by tick), so a dense curve costs little more to read
     /// than a sparse one.
     pub fn curve_at(&self, tick: f64) -> Option<f32> {
-        let (a, b) = match self.points.partition_point(|p| f64::from(p.tick) <= tick) {
-            0 => return self.points.first().map(|p| p.value),
-            after if after == self.points.len() => return self.points.last().map(|p| p.value),
-            after => (self.points.get(after - 1)?, self.points.get(after)?),
-        };
-        let span = f64::from(b.tick - a.tick).max(1.0);
-        Some(a.value + (b.value - a.value) * a.shape(((tick - f64::from(a.tick)) / span) as f32))
+        self.curve_level(tick, false)
+    }
+
+    fn curve_level(&self, tick: f64, following: bool) -> Option<f32> {
+        let after = self.points.partition_point(|p| f64::from(p.tick) <= tick);
+        let Some((a, before)) = self.points.get(..after)?.split_last() else { return self.points.first().map(|p| p.value) };
+        if !following && tick == f64::from(a.tick) {
+            return Some(before.iter().rev().take_while(|p| p.tick == a.tick).find(|p| p.exact).unwrap_or(a).value);
+        }
+        Some(self.points.get(after).map_or(a.value, |b| a.level(b, tick, following)))
     }
 
     /// What the clip sets its target to at `tick`: the drawn curve with the LFO on it. `tempo` is
     /// the stored one, which times an LFO that runs by the clock.
     pub fn value_at(&self, tick: f64, tempo: f32) -> Option<f32> {
         self.curve_at(tick).map(|level| self.lfo.apply(level, tick, tempo))
+    }
+
+    /// The value governing the interval immediately after `tick`, including at a jump.
+    pub fn value_after(&self, tick: f64, tempo: f32) -> Option<f32> {
+        self.curve_level(tick, true).map(|level| self.lfo.apply(level, tick, tempo))
     }
 
     /// Whether the clip is straight lines between its points and nothing more.
@@ -294,6 +444,25 @@ impl AutomationClip {
 
     pub fn end(&self) -> Tick {
         self.points.last().map_or(0, |p| p.tick)
+    }
+
+    /// A placement excludes its end tick. Give a level reached only at the last point
+    /// a step to play. At a shared tick the curve arrives at the first point and leaves
+    /// at the last, even when the stretch leading up to them is a straight line.
+    pub fn playback_end(&self) -> Tick {
+        let Some(last) = self.points.last() else { return 0 };
+        let first = self.points.partition_point(|p| p.tick < last.tick);
+        let (earlier, on_end) = self.points.split_at(first);
+        let first_level = on_end.first().map_or(last.value, |p| p.value);
+        let arrival = match earlier.last() {
+            Some(p) if p.mode == CurveMode::Hold => p.value,
+            Some(p) if p.mode == CurveMode::Stairs => {
+                let steps = f32::from(p.stairs());
+                p.value + (first_level - p.value) * ((steps - 1.0) / steps)
+            }
+            _ => first_level,
+        };
+        if arrival == last.value { last.tick } else { last.tick.saturating_add(crate::STEP).min(crate::MAX_TICK) }
     }
 }
 
@@ -337,6 +506,40 @@ mod tests {
     }
 
     #[test]
+    fn flipped_points_save_with_modes_understood_by_older_readers() {
+        // The point reader in format 3 accepts only these six mode names and ignores
+        // unknown point fields. Exercise that schema on the points from a saved project.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "kebab-case")]
+        enum PreviousMode {
+            Single,
+            Hold,
+            Smooth,
+            HalfSine,
+            Stairs,
+            Pulse,
+        }
+        #[derive(Deserialize)]
+        struct PreviousPoint {
+            mode: PreviousMode,
+        }
+        let points = [CurveMode::ReversedHold, CurveMode::ReversedStairs, CurveMode::ReversedPulse]
+            .into_iter()
+            .enumerate()
+            .map(|(i, mode)| AutoPoint { mode, ..AutoPoint::at(i as Tick, 0.5) })
+            .collect();
+        let mut project = crate::Project::default();
+        project.automation.push(AutomationClip { points, ..Default::default() });
+        let saved = serde_json::to_value(&project).unwrap();
+        let old: Vec<PreviousPoint> = serde_json::from_value(saved["automation"][0]["points"].clone()).unwrap();
+        assert!(matches!(
+            old.as_slice(),
+            [PreviousPoint { mode: PreviousMode::Hold }, PreviousPoint { mode: PreviousMode::Stairs }, PreviousPoint { mode: PreviousMode::Pulse }]
+        ));
+        assert_eq!(serde_json::from_value::<crate::Project>(saved).unwrap(), project);
+    }
+
+    #[test]
     fn a_point_without_a_shape_is_the_straight_line_it_was_bit_for_bit() {
         let (a, b, c) = (AutoPoint::at(0, 0.2), AutoPoint::at(384, 0.7), AutoPoint::at(500, 0.1));
         let auto = clip(&[a, b, c]);
@@ -363,7 +566,7 @@ mod tests {
         for mode in CurveMode::ALL {
             for tension in [-1.0, -0.4, 0.0, 0.3, 1.0, f32::NAN, 9.0] {
                 for steps in [0, 1, 3, 200] {
-                    let a = AutoPoint { tick: 96, value: 0.25, tension, mode, steps };
+                    let a = AutoPoint { tick: 96, value: 0.25, tension, mode, steps, ..AutoPoint::default() };
                     let auto = clip(&[AutoPoint::at(0, 0.9), a, AutoPoint::at(480, 0.75)]);
                     let what = format!("{mode:?} {tension} {steps}");
                     assert_eq!((auto.curve_at(96.0), auto.curve_at(480.0), auto.curve_at(9e9)), (Some(0.25), Some(0.75), Some(0.75)), "{what}");

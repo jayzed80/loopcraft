@@ -60,11 +60,24 @@ pub struct State {
     shown: (usize, f32),
     /// The highest level each meter has shown since its readout was last clicked (linear gain).
     held: Vec<f32>,
+    /// The session's [`Session::mixer_edits`] the peaks held were taken at.
+    edits: u64,
     /// What is typed into the effect list of an empty slot.
     search: String,
 }
 
 impl State {
+    /// Forgets the peaks held when the mixer tracks may have been renumbered since they were taken,
+    /// by whatever path (a menu, an undo, a script, the control channel): they were other tracks'.
+    /// Says whether it did.
+    pub(crate) fn follow(&mut self, edits: u64) -> bool {
+        let renumbered = std::mem::replace(&mut self.edits, edits) != edits;
+        if renumbered {
+            self.held.clear();
+        }
+        renumbered
+    }
+
     /// Takes this frame's meter levels into the peaks held.
     pub(crate) fn hold(&mut self, meters: &[[f32; 2]]) {
         self.held.resize(meters.len(), 0.0);
@@ -123,7 +136,15 @@ pub(crate) fn menu<const N: usize>(
     resp.context_menu(|ui| {
         let menu = format!("{id}.menu");
         for (label, command, params) in items() {
-            if widgets::menu_item(app, ui, &menu, &widgets::menu_id(label), label, true) {
+            let item = widgets::menu_id(label);
+            let label = if command == "transport.halfSpeed" && app.session.half_speed_suspended().is_some() {
+                "Half speed (suspended while audio recording is armed)"
+            } else {
+                label
+            };
+            // A switch is ticked while it is on.
+            let row = widgets::MenuRow::new(label).mark(app.session.checked(command).map_or(widgets::Mark::None, widgets::Mark::Tick));
+            if widgets::menu_entry(app, ui, &menu, &item, label, row, true) {
                 picked = Some((command, params));
             }
         }
@@ -184,6 +205,7 @@ fn grid() -> egui::Id {
 }
 
 pub fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
+    app.follow_mixer();
     let rect = ui.available_rect_before_wrap();
     ui.allocate_rect(rect, Sense::hover());
     app.mixer_under_drag(ui.layer_id());
@@ -979,6 +1001,58 @@ mod tests {
             click(&mut h, &format!("mixer.{target}.send"), Modifiers::NONE);
             assert!(h.state().session.project.mixer[1].sends.iter().any(|s| s.to == target && s.level > 0.0));
         }
+    }
+
+    #[test]
+    fn peaks_held_go_when_the_tracks_are_renumbered_by_any_path() {
+        let mut h = harness();
+        h.state_mut().session.with_renderer(|r| r.render(&mut [0.0; 64]));
+        h.run_steps(1);
+        // Track 2 went over full scale: its readout stays red until it is clicked.
+        let clip = |h: &mut Harness| {
+            let mut levels = vec![[0.0, 0.0]; h.state().session.project.mixer.len()];
+            levels[2] = [1.5, 1.5];
+            h.state_mut().mixer.hold(&levels);
+            h.run_steps(3);
+            assert_eq!(h.state().mixer.held[2], 1.5);
+        };
+        let cleared = |h: &Harness| h.state().mixer.held.iter().all(|peak| *peak == 0.0);
+        clip(&mut h);
+        // An edit that leaves every track in its place keeps it.
+        run(&mut h, "mixer.set", json!({"insert": 1, "volume": 0.5}));
+        assert_eq!(h.state().mixer.held[2], 1.5);
+        // Whatever renumbers the tracks takes it, or it would show on a track that never went over:
+        // a command from outside the mixer (the control channel, a script), an undo, a redo.
+        run(&mut h, "mixer.removeInsert", json!({"insert": 1}));
+        assert!(cleared(&h), "a track deleted");
+        clip(&mut h);
+        h.key_press_modifiers(Modifiers::COMMAND, egui::Key::Z);
+        h.run_steps(3);
+        assert_eq!(h.state().session.project.mixer.len(), 21, "the delete is undone");
+        assert!(cleared(&h), "the delete undone");
+        clip(&mut h);
+        run(&mut h, "mixer.moveInsert", json!({"insert": 3, "to": 1}));
+        assert!(cleared(&h), "a track moved");
+    }
+
+    #[test]
+    fn a_track_moved_from_the_control_channel_shows_no_old_peak_on_the_first_frame_drawn() {
+        let mut session = Session::default();
+        session.view.browser = false;
+        crate::rig::tiled(&mut session);
+        let mut rig = crate::rig::Rig::sized(session, 1.0 / 60.0, vec2(1400.0, 860.0), 1.0, |app| app);
+        rig.h.state_mut().session.with_renderer(|r| r.render(&mut [0.0; 64]));
+        rig.frames(1);
+        let mut levels = vec![[0.0, 0.0]; rig.h.state().session.project.mixer.len()];
+        levels[2] = [1.5, 1.5];
+        rig.h.state_mut().mixer.hold(&levels);
+        rig.frames(1);
+        assert_eq!(rig.h.state().mixer.held[2], 1.5);
+        // The request is carried out after the frame took its meter levels, before the strips are drawn.
+        let replies = rig.post("engine.execute", json!({"command": "mixer.moveInsert", "params": {"insert": 2, "to": 4}}));
+        rig.frames(1);
+        assert_eq!(replies.try_recv().unwrap()["ok"], true);
+        assert!(rig.h.state().mixer.held.iter().all(|peak| *peak == 0.0), "{:?}", rig.h.state().mixer.held);
     }
 
     #[test]
