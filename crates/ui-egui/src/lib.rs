@@ -3358,7 +3358,7 @@ impl LoopcraftApp {
         }
         self.record_pass();
         self.keyboards(&ctx);
-        self.midi_output();
+        self.midi_output(ctx.input(|i| i.time));
         self.record_audio();
         let full = ui.max_rect();
         let (bar, mut ws) = full.split_top_bottom_at_y(full.top() + t::TOOLBAR_H);

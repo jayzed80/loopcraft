@@ -140,25 +140,32 @@ fn what_is_noted_between_two_audio_callbacks_waits_for_the_next() {
     let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), SR as f32);
     r.set_midi_out(true, true);
     r.play();
-    r.render(&mut vec![0.0; 512]);
+    // A large buffer: several frames of the frontend come between two audio callbacks.
+    let block = vec![0.0; 2 * 4096];
+    let call = 4096.0 / SR as f64;
+    r.render(&mut block.clone());
     r.drain_midi(|_| {});
-    // Stopped between callbacks: the frontend's look finds nothing to send at once.
+    // Stopped between callbacks: none of the frontend's looks before the next callback sends it.
     r.stop();
     let mut now = Vec::new();
-    r.drain_midi_unheard(|o| now.push(o.message().to_vec()));
+    for frame in 1..5 {
+        r.drain_midi_unheard(f64::from(frame) / 60.0, |o| now.push(o.message().to_vec()));
+    }
     assert!(now.is_empty(), "{now:?}");
-    r.render(&mut vec![0.0; 512]);
+    r.render(&mut block.clone());
     let mut timed = Vec::new();
     r.drain_midi(|o| timed.push(o.message().to_vec()));
     assert!(timed.contains(&vec![0x80 | (ch % 16) as u8, 60, 0]) && timed.contains(&vec![0xFC]), "{timed:?}");
-    // With no callback since (the device gone), the next look sends what is noted.
+    // With no callback since (the device gone), a look a while later sends what is noted.
     r.set_midi_out(true, false);
-    r.drain_midi_unheard(|_| {});
+    r.drain_midi_unheard(call, |_| {});
     r.seek(0.0);
     r.play();
-    r.render(&mut vec![0.0; 512]);
+    r.render(&mut block.clone());
     let mut late = Vec::new();
-    r.drain_midi_unheard(|o| late.push(o.message().to_vec()));
+    r.drain_midi_unheard(call + 0.05, |o| late.push(o.message().to_vec()));
+    assert!(late.is_empty(), "{late:?}");
+    r.drain_midi_unheard(call + 1.0, |o| late.push(o.message().to_vec()));
     assert!(late.contains(&vec![0x90 | (ch % 16) as u8, 60, 127]), "{late:?}");
 }
 

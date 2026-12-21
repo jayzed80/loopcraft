@@ -1188,12 +1188,18 @@ impl Renderer {
     }
 
     /// Hands over what the MIDI output is to send when no host drains it after each render (no
-    /// audio callback: a headless run, the audio device gone), to be sent at once; nothing while
-    /// one has drained since the last look, so what a command noted between two callbacks waits
-    /// for the next one, in its place after what the output still holds.
-    pub fn drain_midi_unheard(&mut self, mut send: impl FnMut(&midiout::Outgoing)) {
-        if self.midi_out.drains != self.midi_out.seen {
-            self.midi_out.seen = self.midi_out.drains;
+    /// audio callback: a headless run, the audio device gone), to be sent at once. `now` is the
+    /// caller's clock, in seconds. Nothing goes while a callback has drained within the last two
+    /// of its calls' length (a tenth of a second at least), so what a command noted between two
+    /// callbacks waits for the next one, in its place after what the output still holds.
+    pub fn drain_midi_unheard(&mut self, now: f64, mut send: impl FnMut(&midiout::Outgoing)) {
+        let out = &mut self.midi_out;
+        if out.drains != out.seen {
+            (out.seen, out.seen_at) = (out.drains, now);
+            return;
+        }
+        let call = out.call as f64 / f64::from(self.sample_rate.max(1.0));
+        if now - out.seen_at < (2.0 * call).max(0.1) {
             return;
         }
         self.midi_out.out.iter().for_each(&mut send);
@@ -2293,7 +2299,7 @@ impl Renderer {
             let left = stretch_end.map_or(usize::MAX, |e| (((e - self.pos) / tps).ceil() as usize).max(1));
             let n = (frames - frame).min(left);
             let t1 = self.pos + n as f64 * tps;
-            self.midi_out.moved(frame, n, self.pos, tps);
+            self.midi_out.moved(frame, n, self.pos, tps, stretch_end.unwrap_or(f64::INFINITY));
             // The stretch's last frame can run past its end: what lies there belongs to after the wrap.
             let until = stretch_end.map_or(t1, |e| t1.min(e));
             if self.metronome {
@@ -2425,6 +2431,7 @@ impl Renderer {
         // Where the playhead wraps or jumps inside `out`, one block ends and another starts: the
         // one after reads its tempo where the playhead lands, plays at it, and hands a hosted
         // plugin a block of its own that starts there.
+        self.midi_out.call = out.len() / 2;
         let mut rest = out;
         let mut done = 0;
         loop {

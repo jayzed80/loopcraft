@@ -13,7 +13,7 @@
 //! port is chosen is not sent to the new one, and the old one is sent a note off for each note it
 //! still sounds before it is closed. A full queue drops note ons and the clock, never a note's end.
 
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
@@ -41,9 +41,6 @@ static QUEUED: AtomicUsize = AtomicUsize::new(0);
 /// How many ports have been opened: the one open now is the last.
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
-/// Room kept, in the lane and in what waits, for note offs and stop: as many as notes can sound.
-const RESERVE: usize = 256;
-
 /// Whether `message` lets go of something a device already heard: a note off (or a note on at
 /// velocity 0), or stop.
 fn releases(message: &[u8]) -> bool {
@@ -55,20 +52,58 @@ fn releases(message: &[u8]) -> bool {
     }
 }
 
-/// Whether `message` is taken where `held` are held of `cap`: releases to the last place, the rest
-/// only while the reserve is left free.
-fn admit(held: usize, cap: usize, message: &[u8]) -> bool {
-    held < if releases(message) { cap } else { cap.saturating_sub(RESERVE) }
+/// The note offs the lane still owes: one for each note on let in whose note off has not come,
+/// by MIDI channel and key. A note on (or the clock) is only let in with room left for all of
+/// them and a stop, so a note off or a stop always finds room; a note off whose note on was
+/// never let in is not let in either.
+struct Ledger {
+    owed: [AtomicU16; 16 * 128],
+    owing: AtomicUsize,
 }
 
+impl Ledger {
+    const fn new() -> Ledger {
+        Ledger { owed: [const { AtomicU16::new(0) }; 16 * 128], owing: AtomicUsize::new(0) }
+    }
+
+    /// Whether `message` is let in where `queued` are queued of `cap`. (One thread lets in.)
+    fn admit(&self, queued: usize, cap: usize, message: &[u8]) -> bool {
+        let owing = self.owing.load(Ordering::Acquire);
+        let owed = |status: u8, key: u8| self.owed.get(usize::from(status & 0x0F) * 128 + usize::from(key & 0x7F));
+        match *message {
+            [status, key, vel] if status & 0xF0 == 0x90 && vel > 0 => {
+                // Room for it, its note off, every note off owed and a stop.
+                let Some(owed) = owed(status, key).filter(|o| o.load(Ordering::Acquire) < u16::MAX) else { return false };
+                if queued.saturating_add(owing).saturating_add(3) > cap {
+                    return false;
+                }
+                owed.fetch_add(1, Ordering::AcqRel);
+                self.owing.fetch_add(1, Ordering::AcqRel);
+                true
+            }
+            [status, key, _] if matches!(status & 0xF0, 0x80 | 0x90) => {
+                let Some(owed) = owed(status, key).filter(|o| o.load(Ordering::Acquire) > 0) else { return false };
+                owed.fetch_sub(1, Ordering::AcqRel);
+                self.owing.fetch_sub(1, Ordering::AcqRel);
+                queued < cap
+            }
+            [0xFC] => queued < cap,
+            _ => queued.saturating_add(owing).saturating_add(2) <= cap,
+        }
+    }
+}
+
+/// What the lane owes ([`Ledger`]).
+static LEDGER: Ledger = Ledger::new();
+
 /// From the audio callback: `message` (three bytes at most) goes out at `due`. Never waits: with
-/// no output made, or the lane full, it is dropped.
+/// no output made, or the lane full, it is dropped (never a note's end, or stop).
 pub fn timed(due: Instant, message: &[u8]) {
     let mut bytes = [0; 3];
     let len = message.len().min(3);
     bytes[..len].copy_from_slice(&message[..len]);
     let Some(lane) = LANE.get() else { return };
-    if !admit(QUEUED.fetch_add(1, Ordering::AcqRel), MAX_OUTGOING, message)
+    if !LEDGER.admit(QUEUED.fetch_add(1, Ordering::AcqRel), MAX_OUTGOING, message)
         || lane.try_send(Timed { due, bytes, len, port: OPENED.load(Ordering::Acquire) }).is_err()
     {
         taken();
@@ -88,9 +123,10 @@ const MAX_WAITING: usize = 4 * MAX_OUTGOING;
 struct Waiting(Vec<Timed>);
 
 impl Waiting {
-    /// Keeps `t` if there is room for it ([`admit`]).
+    /// Keeps `t` if there is room for it; a note's end or stop always. (Those come no faster than
+    /// the lane lets them in: [`Ledger`].)
     fn take(&mut self, t: Timed) {
-        if admit(self.0.len(), MAX_WAITING, t.message()) {
+        if releases(t.message()) || self.0.len() < MAX_WAITING {
             self.0.push(t);
         }
     }
@@ -143,11 +179,12 @@ impl Sink for MidiOutputConnection {
     }
 }
 
-/// The open port: which one it is ([`OPENED`]), and the notes it sounds (a bit a key, by channel).
+/// The open port: which one it is ([`OPENED`]), and the notes it sounds (how many note ons of
+/// each key are not let go yet, by channel: a device may play each on a voice of its own).
 struct Open {
     sink: Box<dyn Sink>,
     number: u64,
-    sounding: [u128; 16],
+    sounding: [[u8; 128]; 16],
 }
 
 /// The open port, shared with the sync thread and the lane; dropping the connection closes it.
@@ -194,11 +231,9 @@ fn send_to(port: &Port, number: Option<u64>, message: &[u8]) {
     let Some(open) = open.as_mut().filter(|open| number.is_none_or(|n| n == open.number)) else { return };
     if let [status, key, vel] = *message
         && matches!(status & 0xF0, 0x80 | 0x90)
+        && let Some(count) = open.sounding.get_mut(usize::from(status & 0x0F)).and_then(|keys| keys.get_mut(usize::from(key & 0x7F)))
     {
-        let (channel, bit) = (usize::from(status & 0x0F), 1u128 << (key & 0x7F));
-        if let Some(keys) = open.sounding.get_mut(channel) {
-            *keys = if status & 0xF0 == 0x90 && vel > 0 { *keys | bit } else { *keys & !bit };
-        }
+        *count = if status & 0xF0 == 0x90 && vel > 0 { count.saturating_add(1) } else { count.saturating_sub(1) };
     }
     open.sink.send(message);
 }
@@ -209,13 +244,15 @@ fn switch(port: &Port, sink: Option<Box<dyn Sink>>) {
     let mut open = port.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(mut old) = open.take() {
         for (channel, keys) in (0u8..).zip(old.sounding) {
-            for key in (0u8..128).filter(|key| keys & (1u128 << key) != 0) {
-                old.sink.send(&[0x80 | channel, key, 0]);
+            for (key, count) in (0u8..).zip(keys) {
+                for _ in 0..count {
+                    old.sink.send(&[0x80 | channel, key, 0]);
+                }
             }
         }
     }
     let number = OPENED.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    *open = sink.map(|sink| Open { sink, number, sounding: [0; 16] });
+    *open = sink.map(|sink| Open { sink, number, sounding: [[0; 128]; 16] });
 }
 
 /// The sync thread: asleep until a cue says there is something to time, then awake every
@@ -291,20 +328,37 @@ mod tests {
     }
 
     #[test]
-    fn a_full_queue_still_takes_the_end_of_a_note() {
+    fn a_full_queue_still_takes_the_end_of_every_note_and_stop() {
+        // The lane fills with note ons (and the clock) that nothing drains: as many as it lets in.
+        let (ledger, cap) = (Ledger::new(), MAX_OUTGOING);
+        let mut queued = 0;
+        for i in 0..2 * cap {
+            let message = if i % 2 == 0 { vec![0x90 | (i % 16) as u8, (i / 16 % 128) as u8, 100] } else { vec![0xF8] };
+            queued += usize::from(ledger.admit(queued, cap, &message));
+        }
+        let ons = ledger.owing.load(Ordering::Acquire);
+        assert!(ons > 256 && queued < cap, "{ons} {queued}");
+        // Each of them still gets its note off, and then stop; a note off with no note on let in does not.
+        assert!(!ledger.admit(queued, cap, &[0x8F, 127, 0]));
+        for i in (0..2 * cap).step_by(2).take(ons) {
+            assert!(ledger.admit(queued, cap, &[0x80 | (i % 16) as u8, (i / 16 % 128) as u8, 0]), "note off {i}");
+            queued += 1;
+        }
+        assert!(ledger.admit(queued, cap, &[0xFC]));
+        assert!(queued < cap);
+        // What waits for its time keeps every end too.
         let now = Instant::now();
         let mut waiting = Waiting::default();
-        for _ in 0..MAX_WAITING {
+        for _ in 0..MAX_WAITING + 300 {
             waiting.take(timed(now, &[0x90, 60, 100], 0));
         }
-        let ons = waiting.0.len();
-        waiting.take(timed(now, &[0x90, 61, 100], 0));
-        waiting.take(timed(now, &[0x80, 60, 0], 0));
+        for _ in 0..300 {
+            waiting.take(timed(now, &[0x80, 60, 0], 0));
+        }
         waiting.take(timed(now, &[0xFC], 0));
-        assert_eq!(waiting.0.len(), ons + 2);
         let mut sent = Vec::new();
         waiting.send(now, |t| sent.push(t.message().to_vec()));
-        assert_eq!(sent[ons..], [vec![0x80, 60, 0], vec![0xFC]]);
+        assert_eq!(sent.iter().filter(|m| m[0] != 0x90).count(), 301);
     }
 
     #[test]
@@ -320,5 +374,13 @@ mod tests {
         send_to(&port, Some(first), &[0x91, 62, 100]);
         assert_eq!(*a.lock().unwrap(), [vec![0x91, 60, 100], vec![0x81, 60, 0]]);
         assert!(b.lock().unwrap().is_empty());
+        // A key struck twice and let go once: the old port is let go of the other one as it closes.
+        let second = OPENED.load(Ordering::Acquire);
+        send_to(&port, Some(second), &[0x92, 64, 100]);
+        send_to(&port, Some(second), &[0x92, 64, 100]);
+        send_to(&port, Some(second), &[0x82, 64, 0]);
+        switch(&port, None);
+        let offs = b.lock().unwrap().iter().filter(|m| **m == [0x82, 64, 0]).count();
+        assert_eq!(offs, 2);
     }
 }

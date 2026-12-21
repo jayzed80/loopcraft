@@ -47,8 +47,8 @@ impl LoopcraftApp {
     /// output with the time that frame is heard (the app's `midi_out::timed`). Here the
     /// renderer is told what is switched on, and what no audio callback took (no audio device, a
     /// headless run) goes out now. The output host is told where the transport is ([`Cue`]) for
-    /// the time code, which it times on a clock of its own.
-    pub(crate) fn midi_output(&mut self) {
+    /// the time code, which it times on a clock of its own. `now` is the frame's time, in seconds.
+    pub(crate) fn midi_output(&mut self, now: f64) {
         let Switches { midi_output, midi_sync, midi_timecode, timecode_fps, .. } = self.session.controllers.switches;
         let (rolling, tick) = (self.rolling(), self.transport.tick);
         let session = &self.session;
@@ -63,7 +63,7 @@ impl LoopcraftApp {
         let mut late = Vec::new();
         self.session.with_renderer(|r| {
             r.set_midi_out(midi_output, midi_sync);
-            r.drain_midi_unheard(|o| late.push(o.message().to_vec()));
+            r.drain_midi_unheard(now, |o| late.push(o.message().to_vec()));
         });
         for message in late {
             self.settings.midi_send(&message);
@@ -458,7 +458,8 @@ mod tests {
         });
         sent.1.borrow_mut().1 += frames as f64 / 48_000.0;
         app.transport = Transport { playing, tick };
-        app.midi_output();
+        let now = sent.1.borrow().1;
+        app.midi_output(now);
     }
 
     #[test]
