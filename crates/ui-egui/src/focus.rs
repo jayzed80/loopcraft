@@ -167,6 +167,8 @@ struct Entry {
     kind: Menu,
     letter: Option<char>,
     enabled: bool,
+    /// Whether the submenu it opens is open ([`Focus::opens`]).
+    open: bool,
 }
 
 /// The keys that move a cursor: a canvas with commands of its own takes them, whatever is held, as well.
@@ -404,6 +406,20 @@ impl Focus {
         self.tabbed = std::mem::replace(&mut self.tab, tab.is_some());
         std::mem::swap(&mut self.entries, &mut self.entries_last);
         self.entries.clear();
+        // Assistive technology opens a submenu by expanding its entry; egui opens it on a click, so
+        // that is what such a request becomes. Collapsing closes it in `widgets::sub_menu`: a click
+        // on a focused entry would enter the submenu rather than close it.
+        let subs = &self.entries_last;
+        ctx.input_mut(|i| {
+            for event in &mut i.events {
+                let Event::AccessKitActionRequest(request) = event else { continue };
+                if request.action == Action::Expand
+                    && subs.iter().any(|entry| entry.kind == Menu::Sub && entry.enabled && !entry.open && entry.id.accesskit_id() == request.target_node)
+                {
+                    request.action = Action::Click;
+                }
+            }
+        });
         let canvas = self.canvas_next.take().filter(|(id, _)| Some(*id) == at);
         self.canvas = canvas.map(|(id, _)| id);
         self.canvas_takes = self.canvas_takes_next.take();
@@ -643,7 +659,15 @@ impl Focus {
     /// [`Self::entry`] for an entry read at `at` rather than where it is drawn (see [`Entry::at`]).
     pub fn entry_at(&mut self, resp: &Response, label: &str, kind: Menu, at: egui::Pos2) {
         let letter = label.chars().find(|c| c.is_alphanumeric()).map(|c| c.to_ascii_uppercase());
-        self.entries.push(Entry { id: resp.id, layer: resp.layer_id, at, kind, letter, enabled: resp.enabled() });
+        self.entries.push(Entry { id: resp.id, layer: resp.layer_id, at, kind, letter, enabled: resp.enabled(), open: false });
+    }
+
+    /// The submenu the entry `id` opens is `open`: assistive technology that expands the entry
+    /// next frame opens it.
+    pub fn opens(&mut self, id: Id, open: bool) {
+        if let Some(entry) = self.entries.iter_mut().rev().find(|entry| entry.id == id) {
+            entry.open = open;
+        }
     }
 
     /// Opens the menu of the bar's title `title` with the keyboard on its first entry, closing
@@ -1510,6 +1534,18 @@ mod tests {
         assert!(at(&rig) == "menu.file" && rig.app().focus.ringed == rig.h.ctx.memory(|m| m.focused()));
         focus(&mut rig, Role::Button, "Stop");
         assert_eq!(rig.app().focus.ringed, Some(Id::unique("transport.stop")));
+    }
+
+    #[test]
+    fn no_command_takes_f10_or_tab_from_the_keyboard() {
+        let mut rig = rig();
+        for keys in ["F10", "Tab"] {
+            let bound = rig.h.state_mut().session.execute("options.shortcut", &json!({"command": "options.metronome", "shortcut": keys}));
+            assert!(bound.is_err(), "{keys}");
+        }
+        let metronome = rig.app().session.metronome;
+        press(&mut rig, Modifiers::NONE, Key::F10);
+        assert_eq!((at(&rig), rig.app().session.metronome), ("menu.file".to_string(), metronome));
     }
 
     #[test]

@@ -94,7 +94,7 @@ fn tools() -> Vec<Tool> {
         Tool {
             name: "run_script",
             method: "script.run",
-            description: "Run a LoopCraft script: a command a line (`channel.step {\"step\": 4}`), `#` comments, `$name = <json>` variables used as `${name}`, `$result` (the last answer; `${result/clip}` by JSON pointer), `repeat N { … }` counting `${i}` from 0, and `stop if $result/x == <json>`. It runs whole or not at all, as one undo step, and answers each line's result. `script.check` (through execute) checks one without running it.",
+            description: "Run a LoopCraft script: a command a line (`channel.step {\"step\": 4}`), `#` comments, `$name = <json>` variables used as `${name}`, `$result` (the last answer; `${result/clip}` by JSON pointer), `repeat N { … }` counting `${i}` from 0, and `stop if $result/x == <json>`. It runs whole or not at all and answers each line's result. Edits normally form one undo step. They keep their individual history entries with `# undo: each`, when the script opens a project or saves it under another name, or when `edit.undo`, `edit.redo` or `edit.step` moves through history. `script.check` (through execute) checks one without running it.",
             properties: r#""text": {"type": "string", "description": "The script"}, "path": {"type": "string", "description": "A .loopscript file instead"}, "name": {"type": "string", "description": "One of the user's scripts instead (script.list)"}"#,
             required: &[],
         },

@@ -61,7 +61,7 @@ pub const COMMANDS: &[Command] = &[
         "Place an audio file as a take",
         "",
         "",
-        "path, tick? (0), track? (the first one with no clips), muted?, group? (the clip's group), insert? (the mixer track its channel plays into; the one the track is linked to when omitted, its own when null)",
+        "path, tick? (0), track? (the first unlocked track that plays (neither it nor its track group muted; a soloed track plays even when its group is muted) with no clips, else the first unlocked one that plays, else the first unlocked one with no clips, else the first unlocked one), muted?, group? (the clip's group), insert? (the mixer track its channel plays into; the one the track is linked to when omitted, its own when null)",
         record_import,
     ),
     no_history(cmd("options.monitorInput", "Monitor input", "Options/Monitor input", "", "on? (toggles when omitted)", |s, p| {
@@ -485,7 +485,7 @@ impl Session {
     /// from its head ([`Take::compensation`], recorded in the result), cuts it into its passes
     /// (see the module), and for each writes a WAV file (24-bit, `Take <n>.wav`, or named after
     /// the armed track), then adds its channel and its playlist clip: on the armed track, else
-    /// the first one with no clips. All of it is one undo step. Undo leaves the files on disk.
+    /// the one `free_track` picks. All of it is one undo step. Undo leaves the files on disk.
     pub fn commit_take(&mut self, mut audio: AudioBuffer, start_tick: u32, take: &Take) -> Result<Value> {
         if audio.frames() == 0 || audio.sample_rate == 0 {
             return Err(Error::BadParam("the take is empty: nothing was recorded".into()));

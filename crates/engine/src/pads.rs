@@ -12,7 +12,7 @@ use loopcraft_dsp::{db_to_gain, gain_to_db};
 use loopcraft_project::{Channel, Plugin, PluginKind, ROOT_KEY, drum_pads as dp, sampler};
 use serde_json::{Map, Value, json};
 
-use crate::commands::{Command, channel_mut, cmd, flag, index, missing, num, path_of, rack_full, remove_channels, room_in_rack};
+use crate::commands::{Command, channel_ids, channel_mut, cmd, flag, index, missing, num, path_of, rack_full, remove_channels, room_in_rack};
 use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
@@ -207,6 +207,7 @@ fn to_channels(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam(format!("no pad of channel '{}' has a file", ch.name)));
     }
     room_in_rack(s, loaded.len())?;
+    let was = channel_ids(s);
     let project = s.edit();
     for (n, pad) in loaded.iter().enumerate() {
         // (The room for all of them was asked for above.)
@@ -226,6 +227,7 @@ fn to_channels(s: &mut Session, p: &Value) -> Result<Value> {
             below.rotate_right(1);
         }
     }
+    project.follow_channels(&was);
     Ok(json!({"channels": (i + 1..=i + loaded.len()).collect::<Vec<_>>(), "warnings": s.load_samples()}))
 }
 
@@ -277,6 +279,7 @@ fn from_channels(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // The kit is added before its channels go.
     room_in_rack(s, 1)?;
+    let was = channel_ids(s);
     let project = s.edit();
     let end = project.add_channel(made).ok_or_else(rack_full)?;
     let id = project.channels.get(end).map_or(0, |c| c.id);
@@ -298,6 +301,7 @@ fn from_channels(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(below) = project.channels.get_mut(at..) {
         below.rotate_right(1);
     }
+    project.follow_channels(&was);
     remove_channels(s, &sources.iter().map(|ch| ch.id).collect::<Vec<_>>());
     s.channel = s.project.channels.iter().position(|c| c.id == id).unwrap_or(0);
     Ok(json!({"channel": s.channel, "pads": sources.len()}))
@@ -510,6 +514,27 @@ mod tests {
         let many: Vec<usize> = (s.project.channels.len() - 17..s.project.channels.len()).collect();
         assert!(s.execute("pads.fromChannels", &json!({"channels": many})).is_err());
         assert_eq!(run(&mut s, "pads.fromChannels", json!({"channels": many[1..]}))["pads"], 16);
+    }
+
+    #[test]
+    fn an_envelope_controller_keeps_its_channel_as_a_kit_is_split_and_collected() {
+        use loopcraft_project::envelope_controller as ev;
+        let mut s = beat();
+        let kit = s.channel;
+        // A channel below the kit, watched by an Envelope Controller (which goes by rack rows).
+        run(&mut s, "channel.add", json!({"kind": "triple-osc"}));
+        let (row, watched) = (s.channel + 1, s.project.channels[s.channel].id);
+        run(&mut s, "mixer.addEffect", json!({"insert": 2, "kind": "envelope-controller"}));
+        run(&mut s, "mixer.effect", json!({"insert": 2, "slot": 0, "param": "channel", "value": row}));
+        let named = |s: &Session| {
+            let row = s.project.mixer[2].effects[0].plugin.get(ev::CHANNEL) as usize;
+            s.project.channels.get(row.wrapping_sub(1)).map(|ch| ch.id)
+        };
+        assert_eq!(named(&s), Some(watched));
+        run(&mut s, "pads.toChannels", json!({"channel": kit}));
+        assert_eq!(named(&s), Some(watched), "after the kit is split");
+        run(&mut s, "pads.fromChannels", json!({"channels": [kit + 1, kit + 2, kit + 3]}));
+        assert_eq!(named(&s), Some(watched), "after its channels are collected");
     }
 
     #[test]

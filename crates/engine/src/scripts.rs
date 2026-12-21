@@ -12,7 +12,8 @@
 //! Nothing else: no expressions, and no file or process is touched beyond what the commands
 //! themselves do. A script is read whole before anything runs (unknown commands, unclosed repeats
 //! are errors with their line), runs within bounds ([`MAX_LINES`], [`MAX_STEPS`], [`MAX_DEPTH`]),
-//! and is one undo step unless it says `# undo: each` (or takes the project to another file). A
+//! and is one undo step unless it says `# undo: each` (or takes the project to another file, or
+//! undoes or redoes: then the history is left as the commands left it). A
 //! command that fails stops it, and the project is left as it was before the script.
 //!
 //! `script.record` keeps every command that runs from then on (not those a script runs) until
@@ -95,6 +96,8 @@ pub struct Console {
     /// Scripts running now, one inside another, and the lines they may still run between them.
     depth: usize,
     left: usize,
+    /// How many times the history was stepped (undone or redone): a script that did is not one step.
+    pub(crate) stepped: usize,
 }
 
 impl Console {
@@ -487,7 +490,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (before, selected, undo, redo) = (s.project.clone(), (s.pattern, s.channel, s.insert), s.undo.clone(), s.redo.clone());
     let (armed, track_edits) = (s.view.arrange.armed, s.track_edits);
-    let (path, dirty) = (s.path.clone(), s.dirty);
+    let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
     if s.scripts.depth == 0 {
         s.scripts.left = MAX_STEPS;
     }
@@ -517,13 +520,13 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // One undo step for all the script did, unless it says otherwise, or it took the project to
     // another file (opened one, saved it under another name): what is undone stays with its file.
-    if !script.each && s.path == path {
+    // A script that undid or redid leaves the history as it would be by hand: an undo is no edit.
+    if !script.each && s.path == path && s.scripts.stepped == stepped {
         // A script that only took the armed track elsewhere among tracks like it changed it too.
         let changed = !Arc::ptr_eq(&before, &s.project) && (*before != *s.project || s.view.arrange.armed != armed);
         (s.undo, s.last_drag) = (undo, None);
         if changed {
-            // Its undo or redo disarms if it put tracks elsewhere, its own undo or redo of a step
-            // that did included.
+            // Its undo or redo disarms if it put tracks elsewhere.
             s.undo.push((before, LABEL, s.track_edits != track_edits));
             if s.undo.len() > UNDO_LIMIT {
                 s.undo.remove(0);

@@ -234,13 +234,16 @@ impl Playhead {
     /// Turns the read head around for a clip that is `age` output frames in and has `left` to go:
     /// it plays what the clip would have played of the region, from where that would have ended
     /// (the clip's end or the region's, whichever comes first) back to where it began, and no
-    /// further. A clip that begins outside the region stays as silent as it was.
-    fn flip(&mut self, age: f64, left: f64) {
-        let begun = self.pos - age * self.step;
+    /// further. A clip that begins outside the region stays as silent as it was. `ratio` is the
+    /// speed the voice plays the head at (a repitched clip's, half speed's), which sets how far
+    /// through the region an output frame goes.
+    fn flip(&mut self, age: f64, left: f64, ratio: f64) {
+        let step = self.step * ratio;
+        let begun = self.pos - age * step;
         if (self.span.0..self.span.1).contains(&begun) {
-            let end = (self.pos + left * self.step).clamp(self.span.0 - 1.0, self.span.1);
-            self.span = if self.step > 0.0 { (begun, end) } else { (end + 1.0, begun + 1.0) };
-            self.pos = end - self.step.signum() - age * self.step;
+            let end = (self.pos + left * step).clamp(self.span.0 - 1.0, self.span.1);
+            self.span = if step > 0.0 { (begun, end) } else { (end + 1.0, begun + 1.0) };
+            self.pos = end - step.signum() - age * step;
         }
         self.step = -self.step;
     }
@@ -957,7 +960,7 @@ impl Voice {
     /// clip played forwards.
     pub fn shape(&mut self, gain: f32, fades: (f64, f64), curves: (FadeCurve, FadeCurve), age: f64, left: f64, reversed: bool) {
         if reversed && let Source::Sample(head) = &mut self.src {
-            head.flip(age, left);
+            head.flip(age, left, f64::from(self.ratio));
         }
         self.clip = Some(ClipShape { gain, age, fade_in: fades.0, left, fade_out: fades.1, curves });
     }
@@ -1148,6 +1151,11 @@ impl Voice {
         self.bend = (from - f32::from(self.key) - self.tuned).clamp(-MAX_GLIDE_IN, MAX_GLIDE_IN);
         self.ratio = key_ratio(self.bend);
         self.glide(self.delay, to, frames);
+    }
+
+    /// Whether the voice plays an audio clip.
+    pub fn recorded(&self) -> bool {
+        self.recorded
     }
 
     /// Sets the pitch `semis` semitones from the note's own key.

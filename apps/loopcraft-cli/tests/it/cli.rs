@@ -48,6 +48,19 @@ fn help_and_the_version_go_to_stdout_with_exit_0() {
 }
 
 #[test]
+fn describe_keeps_explanations_out_of_the_json_line() {
+    use serde_json::{Value, json};
+
+    for (id, params) in [("playlist.tempoChange", json!({})), ("file.midiInfo", json!({"path": "<path>"})), ("file.importMidi", json!({"path": "<path>"}))] {
+        let got = invoke(["describe", id]);
+        assert_eq!(got.code, 0, "{}", got.err);
+        let description: Value = serde_json::from_str(&got.out).unwrap();
+        let example: Value = serde_json::from_str(description["jsonl"].as_str().unwrap()).unwrap();
+        assert_eq!(example, json!({"id": id, "params": params}));
+    }
+}
+
+#[test]
 fn every_subcommand_takes_the_version_and_there_is_no_version_subcommand() {
     let want = env!("CARGO_PKG_VERSION");
     for sub in SUBCOMMANDS {

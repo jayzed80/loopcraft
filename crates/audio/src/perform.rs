@@ -134,23 +134,32 @@ impl Renderer {
                 lane.queued = None;
             }
         }
+        // A slide from a pad must not bend a song voice after leaving performance mode.
+        self.handoffs.retain(|h| h.slide_lane == 0);
     }
 
     /// Ends what lane `track` plays at song tick `to`: the pass is written down while a take is
     /// recorded, and with `cut`, the block frame of `to`, what it started is let go there (a clip
     /// that played out by itself leaves its last notes to ring as long as they are).
     fn end_lane(&mut self, track: usize, to: f64, cut: Option<usize>) {
-        let Some(play) = self.perform.lanes.get_mut(track).and_then(|lane| lane.playing.take()) else { return };
+        let play = self.perform.lanes.get_mut(track).and_then(|lane| lane.playing.take());
         let passes = &mut self.perform.passes;
-        if self.perform.recording && passes.len() < passes.capacity() {
+        if let Some(play) = play
+            && self.perform.recording
+            && passes.len() < passes.capacity()
+        {
             passes.push(Pass { track, clip: play.clip, origin: play.origin, to });
         }
         let Some(frame) = cut else { return };
         let lane = track + 1;
-        // What it had still to start never does; what sounds is let go.
-        self.retain_voices(|v| v.lane != lane || v.delay < frame);
+        // A one-shot may have finished before the queued switch. Cancel its
+        // pending starts too, but let notes already ringing play out as before.
+        let active = play.is_some();
+        self.retain_voices(|v| v.lane != lane || v.delay < frame || (!active && v.started_before()));
         for v in self.voices.iter_mut().filter(|v| v.lane == lane) {
-            v.gate = v.gate.min(frame.saturating_sub(v.delay) as f64);
+            if active {
+                v.gate = v.gate.min(frame.saturating_sub(v.delay) as f64);
+            }
             v.lane = 0;
         }
         // And so for the hosted instruments that play its notes, and the Envelope Controllers that hear them.
@@ -159,20 +168,28 @@ impl Renderer {
             if p.lane != lane {
                 return true;
             }
-            (p.gate, p.lane) = (p.gate.min((cut - p.on).max(0.0)), 0);
+            if active {
+                p.gate = p.gate.min((cut - p.on).max(0.0));
+            }
+            p.lane = 0;
             p.started || p.on < cut
         });
         self.gates.retain_mut(|g| {
             if g.lane != lane {
                 return true;
             }
-            (g.off, g.lane) = (g.off.min(cut), 0);
+            if active {
+                g.off = g.off.min(cut);
+            }
+            g.lane = 0;
             g.on < cut
         });
         // What its notes became that waits for its frame ([`crate::Waiting`]: echoes, arpeggio
         // steps) and comes at or after the cut never starts either.
         let at = self.elapsed + frame as u64;
         self.waiting.retain(|w| w.lane != lane || w.frame < at);
+        // The voice a slide bends may be another lane's. Cancel by the slide's own lane.
+        self.handoffs.retain(|h| h.slide_lane != lane || h.at < at);
     }
 
     /// Brings the lanes to song tick `at`, block frame `frame`: a clip that plays once and has
@@ -185,7 +202,9 @@ impl Renderer {
             let Some(lane) = self.perform.lanes.get(track).copied() else { continue };
             if let Some(play) = lane.playing.filter(|play| !play.mode.loops()) {
                 let end = play.origin + project.clips.get(play.clip).map_or(0.0, |clip| f64::from(clip.len.max(1)));
-                if end <= at {
+                // A stop or switch right on the line still has to cut this pass's pending
+                // starts. Only an unopposed natural end lets them ring out.
+                if end <= at && lane.queued.is_none_or(|q| q.at > end) {
                     self.end_lane(track, end, None);
                 }
             }

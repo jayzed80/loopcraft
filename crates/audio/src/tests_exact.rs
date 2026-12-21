@@ -73,10 +73,13 @@ fn effect(kind: PluginKind) -> u64 {
 /// instruments' and the stress project's were re-taken when the Piano joined the instruments: it is
 /// one more in the list, and the stress project hands its channels their instruments by place in
 /// that list. With it left out of the list, the instruments' value before, 0x6887_8695_1993_cf36,
-/// still holds (the stress project's was 0x4c99_f9e5_a00a_c46f).
+/// still holds (the stress project's was 0x4c99_f9e5_a00a_c46f). The effects' and the stress
+/// project's were re-taken when the Delay's line grew from 8 s to 16 s for half speed: where it
+/// reads between two samples is rounded to a longer line, and only the Delay's own fingerprint
+/// moved (with the 8 s line, 0x482f_b354_a8f7_b577 and 0x8334_e89e_fdd4_b288 still hold).
 const INSTRUMENTS: u64 = 0x9104_3fab_b770_5392;
-const EFFECTS: u64 = 0x482f_b354_a8f7_b577;
-const STRESS: u64 = 0x8334_e89e_fdd4_b288;
+const EFFECTS: u64 = 0xab34_69b8_7517_8c9f;
+const STRESS: u64 = 0xb47b_49d4_343f_5dfa;
 
 #[test]
 fn every_instrument_and_effect_is_what_it_was_bit_for_bit() {

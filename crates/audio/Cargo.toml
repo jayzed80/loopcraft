@@ -12,3 +12,4 @@ workspace = true
 [dependencies]
 loopcraft-dsp = { workspace = true }
 loopcraft-project = { workspace = true }
+serde = { workspace = true }

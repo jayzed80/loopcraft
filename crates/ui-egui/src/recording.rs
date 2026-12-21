@@ -360,6 +360,25 @@ mod tests {
         (rig, input, dir)
     }
 
+    #[test]
+    fn tempo_menu_explains_when_half_speed_is_suspended() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::Queryable;
+
+        let (mut rig, _, _) = rig("half-speed-menu");
+        rig.run("options.recordAudio", json!({"on": true}));
+        rig.click("transport.record");
+        let tempo = rig.rect("transport.tempo").center();
+        rig.pick(tempo, "transport.tempo.menu", "halfSpeed");
+        rig.click_at(tempo, json!({"button": "secondary"}));
+        rig.h.get_by_role_and_label(Role::MenuItem, "Half speed (suspended while audio recording is armed)");
+        rig.key("Escape");
+        rig.click("transport.record");
+        rig.click_at(tempo, json!({"button": "secondary"}));
+        rig.h.get_by_role_and_label(Role::MenuItem, "Half speed");
+        assert!(rig.app().session.with_renderer(|r| r.half_speed()));
+    }
+
     /// Silence at `rate` with a click `at` frames in, on the channel `on` of `of`.
     fn click(rate: u32, frames: usize, at: usize, on: usize, of: usize) -> AudioBuffer {
         let mut channels = vec![vec![0.0; frames]; of];

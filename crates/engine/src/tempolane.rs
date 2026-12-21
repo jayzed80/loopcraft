@@ -5,7 +5,7 @@ use loopcraft_project::{ClipSource, Project, Target, Tick};
 use serde_json::{Value, json};
 
 use crate::arrange::playhead;
-use crate::commands::{Command, automation_add, automation_point, cmd, num, tick, toggle};
+use crate::commands::{Command, automation_add, cmd, insert_point, num, tick, toggle};
 use crate::{Error, Result, Session};
 
 pub use crate::midiio::tempo_at;
@@ -56,14 +56,24 @@ fn ensure(s: &mut Session, reach: Tick) -> Result<()> {
 fn tempo_change(s: &mut Session, p: &Value) -> Result<Value> {
     let at = tick(p, "tick").unwrap_or_else(|| playhead(s));
     ensure(s, at)?;
-    let lies = tempo_clips(&s.project).filter(|(start, end, ..)| (*start..*end).contains(&at)).last();
+    // Edit what is heard. If every clip here is silent, keep the last one editable.
+    let lies = if let Some((clip, _)) = loopcraft_audio::tempo_clip_at(&s.project, f64::from(at))
+        && let ClipSource::Automation { index } = clip.source
+    {
+        Some((clip.start, clip.end(), clip.offset, index))
+    } else {
+        tempo_clips(&s.project).filter(|(start, end, ..)| (*start..*end).contains(&at)).last()
+    };
     let Some((start, _, offset, automation)) = lies else {
         return Err(Error::BadParam(format!("no tempo clip lies at tick {at}: lengthen the tempo clip in the playlist, or add the change under it")));
     };
     let bpm = num(p, "bpm").unwrap_or_else(|| tempo_at(&s.project, f64::from(at)));
     let scale = s.project.automation_scale(&Target::Tempo).ok_or_else(|| Error::NotFound("the tempo".into()))?;
-    let point = automation_point(s, &json!({"automation": automation, "tick": at - start + offset, "value": scale.level(bpm as f32)}))?;
-    Ok(json!({"automation": automation, "index": point["index"], "tick": at, "bpm": tempo_at(&s.project, f64::from(at))}))
+    // This tick already plays. Keep the placement covering it, even when the
+    // new point lands inside the extra step after a final jump.
+    let curve = s.edit().automation.get_mut(automation).ok_or_else(|| Error::NotFound("the tempo clip".into()))?;
+    let index = insert_point(&mut curve.points, (at - start).saturating_add(offset), scale.level(bpm as f32));
+    Ok(json!({"automation": automation, "index": index, "tick": at, "bpm": tempo_at(&s.project, f64::from(at))}))
 }
 
 fn edit_tempo(s: &mut Session, _: &Value) -> Result<Value> {
@@ -110,5 +120,43 @@ mod tests {
         let mut s = Session::default();
         run(&mut s, "playlist.editTempo", json!({}));
         assert_eq!((s.view.automation.clip, s.project.automation.len(), s.project.clips[0].len), (Some(0), 1, 4 * 384));
+    }
+
+    #[test]
+    fn the_tempo_clip_that_is_made_goes_on_a_track_that_plays() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.track", json!({"track": 0, "locked": true}));
+        run(&mut s, "playlist.track", json!({"track": 1, "muted": true}));
+        let out = run(&mut s, "playlist.tempoChange", json!({"tick": 0, "bpm": 75}));
+        assert_eq!(out["bpm"].as_f64().map(f64::round), Some(75.0), "the change plays: {out}");
+        let track = s.project.clips.last().map(|clip| clip.track);
+        assert!(track.is_some_and(|t| s.project.track_audible(t) && !s.project.tracks[t].locked), "on {track:?}");
+    }
+
+    #[test]
+    fn with_no_track_playing_the_tempo_clip_still_goes_on_an_empty_one() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 0, "pattern": 0}));
+        for track in 0..s.project.tracks.len() {
+            run(&mut s, "playlist.track", json!({"track": track, "muted": true}));
+        }
+        run(&mut s, "playlist.tempoChange", json!({"tick": 0, "bpm": 75}));
+        let track = s.project.clips.last().map(|clip| clip.track);
+        assert!(track.is_some_and(|t| s.project.clips.iter().filter(|c| c.track == t).count() == 1), "alone on {track:?}");
+    }
+
+    #[test]
+    fn the_tempo_clip_skips_an_empty_track_whose_group_is_muted() {
+        let mut s = Session::default();
+        // Track 0 empty, its own mute off but its group muted; track 1 holds a clip and plays; every other track muted.
+        let group = run(&mut s, "playlist.groupTracks", json!({"from": 0, "to": 0}))["group"].clone();
+        run(&mut s, "playlist.trackGroup", json!({"group": group, "muted": true}));
+        run(&mut s, "playlist.addClip", json!({"track": 1, "start": 0, "pattern": 0}));
+        for track in 2..s.project.tracks.len() {
+            run(&mut s, "playlist.track", json!({"track": track, "muted": true}));
+        }
+        assert!(!s.project.tracks[0].muted && !s.project.track_audible(0), "track 0 is silenced by its group alone");
+        let out = run(&mut s, "playlist.tempoChange", json!({"tick": 0, "bpm": 75}));
+        assert_eq!((s.project.clips.last().map(|clip| clip.track), out["bpm"].as_f64().map(f64::round)), (Some(1), Some(75.0)), "{out}");
     }
 }

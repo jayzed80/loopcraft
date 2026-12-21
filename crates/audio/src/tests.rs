@@ -739,11 +739,22 @@ fn sine(hz: f32, amp: f32, frames: usize) -> Vec<f32> {
 /// `input` on both sides through one effect at 44.1 kHz and 120 BPM, in blocks, with nothing on
 /// the sidechain bus.
 fn through(plugin: Plugin, input: &[f32]) -> [Vec<f32>; 2] {
+    through_at(plugin, input, 120.0)
+}
+
+/// [`through`] with the song at `tempo`.
+fn through_at(plugin: Plugin, input: &[f32], tempo: f32) -> [Vec<f32>; 2] {
+    through_song(plugin, input, tempo, false)
+}
+
+/// [`through_at`], at half speed when `slowed` (`tempo` is then the halved one).
+fn through_song(plugin: Plugin, input: &[f32], tempo: f32, slowed: bool) -> [Vec<f32>; 2] {
     let slot = [EffectSlot { plugin, ..EffectSlot::default() }];
     let (mut l, mut r) = (input.to_vec(), input.to_vec());
     let mut chain = fx::FxChain::default();
+    let song = crate::more::Song { slowed, ..Default::default() };
     for (l, r) in l.chunks_mut(512).zip(r.chunks_mut(512)) {
-        chain.process(&slot, l, r, &Default::default(), &Default::default(), SR, 120.0);
+        chain.process_at(&slot, l, r, &Default::default(), &Default::default(), &Default::default(), &crate::hosted::Sent::NONE, &[], SR, tempo, song);
     }
     [l, r]
 }
@@ -853,6 +864,9 @@ fn auto_pan_moves_the_sound_between_the_sides_at_its_rate() {
         assert!(rms(&loud[window.clone()]) > 0.45 && rms(&quiet[window.clone()]) < 0.02, "quarter {quarter}");
     }
     assert_eq!(pan(&[(auto_pan::SYNC, 3.0)]), [l, r], "a sweep per beat at 120 BPM is the same two a second");
+    // Half speed at the slowest tempo (5 BPM): a beat is 12 s, as two beats are at 10 BPM.
+    let synced = |beats: f32, tempo: f32| through_at(plugin_with(PluginKind::AutoPan, &[(auto_pan::SYNC, beats)]), &input, tempo);
+    assert!(synced(3.0, 5.0) == synced(4.0, 10.0) && synced(3.0, 5.0) != synced(3.0, 10.0));
     let [l, r] = pan(&[(auto_pan::PHASE, 0.0), (auto_pan::SHAPE, 2.0)]);
     assert!(l == r && l[100] == 0.0 && l[33000] == 0.5, "with no phase offset the sides move together; a square is on or off");
 }
@@ -905,6 +919,40 @@ fn ping_pong_delay_alternates_sides() {
     }
     let [l, r] = echoes(0.0);
     assert!(l == r && peak(&l, 2) > 0.05, "and stays put when it is off");
+}
+
+#[test]
+fn a_delay_repeats_when_its_beats_say_at_half_speed() {
+    // A beat at 5 BPM (a 10 BPM song at half speed) is 12 s; four at 17.5 BPM (35 BPM halved) are 13.7 s.
+    // At its own tempo a song keeps the 8 s it always had: four beats at 20 BPM repeat at 8 s, not 12.
+    for (beats, tempo, slowed, secs) in [(1.0, 5.0, true, 12.0), (4.0, 17.5, true, 240.0 / 17.5), (4.0, 20.0, false, 8.0)] {
+        let mut input = vec![0.0; (14.0 * SR) as usize];
+        input[0] = 1.0;
+        let [out, _] = through_song(plugin_with(PluginKind::Delay, &[(0, beats), (1, 0.0), (2, 1.0), (3, 0.0)]), &input, tempo, slowed);
+        let repeat = (secs * SR) as usize;
+        let loudest = |x: &[f32]| x.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+        assert!(loudest(&out[100..repeat - 100]) < 1e-6 && loudest(&out[repeat - 20..repeat + 20]) > 0.03, "{beats} beats at {tempo} BPM");
+    }
+}
+
+#[test]
+fn half_speed_turned_on_or_off_while_playing_lets_sounding_notes_play_on() {
+    // A pattern note held for four beats, and a key held live, each on a tone of its own.
+    let mut p = Project { tempo: 120.0, ..Project::default() };
+    let tone = || Channel { plugin: plugin_with(PluginKind::Fm, &[(1, 0.0)]), ..Channel::default() };
+    let (pattern, live) = (p.add_channel(tone()).unwrap(), p.add_channel(tone()).unwrap());
+    p.patterns[0].notes = [(p.channels[pattern].id, vec![held(69)])].into();
+    let mut r = Renderer::new(Arc::new(p), bank(), 8000.0);
+    r.mode = PlayMode::Pattern(0);
+    r.note_on(live, 60, 1.0);
+    r.play();
+    let mut block = vec![0.0f32; 2 * 2000];
+    r.render(&mut block);
+    for half in [true, false] {
+        r.set_half_speed(half);
+        r.render(&mut block);
+        assert!(r.voice_count() == 2 && rms(&block[block.len() / 2..]) > 0.05, "half {half}: {} voices", r.voice_count());
+    }
 }
 
 #[test]
@@ -1435,13 +1483,97 @@ fn the_metronome_accents_the_bar_of_the_time_signature() {
         // Two bars and the downbeat of the third, through the pattern's loop point.
         let (project, tps) = (r.project.clone(), r.ticks_per_sample(120.0));
         r.advance(&project.channels, 2 * bar_frames + 8, tps);
-        let mut starts: Vec<(usize, bool)> = r.clicks.iter().map(|c| (c.0, c.2 > 1000.0)).collect();
-        // A click that lands on the loop point may be counted on both sides of it.
-        starts.dedup_by(|a, b| a.0.abs_diff(b.0) < 4);
+        let starts: Vec<(usize, bool)> = r.clicks.iter().map(|c| (c.0, c.2 > 1000.0)).collect();
         let accents: Vec<usize> = starts.iter().filter(|c| c.1).map(|c| c.0).collect();
         assert_eq!(accents.len(), 3, "{beats_per_bar}/{beat_unit}: {starts:?}");
         assert!(accents.iter().enumerate().all(|(bar, at)| at.abs_diff(bar * bar_frames) < 4), "{beats_per_bar}/{beat_unit}: a bar apart, {accents:?}");
         assert_eq!(starts.len(), 2 * beats_per_bar as usize + 1, "{beats_per_bar}/{beat_unit}: a click on every beat of the signature");
+    }
+}
+
+#[test]
+fn each_click_sound_keeps_the_beats_and_the_accent_in_a_timbre_of_its_own() {
+    const BEAT: usize = 4000;
+    // One bar of a silent 3/4 pattern at 120 BPM, mono: played with the metronome, or counted in.
+    let bar = |sound: ClickSound, lead_in: LeadIn| {
+        let p = Project { tempo: 120.0, beats_per_bar: 3, beat_unit: 4, ..Project::default() };
+        let mut r = Renderer::new(Arc::new(p), bank(), 8000.0);
+        (r.metronome, r.click_sound, r.lead_in) = (lead_in == LeadIn::None, sound, lead_in);
+        r.play();
+        let mut block = vec![0.0f32; 2 * 3 * BEAT];
+        r.render(&mut block);
+        block.chunks(2).map(|f| f[0]).collect::<Vec<f32>>()
+    };
+    let crossings = |w: &[f32]| w.windows(2).filter(|p| (p[0] < 0.0) != (p[1] < 0.0)).count();
+    // Where the sound of each beat starts (the one before it has long died away).
+    let onsets = |w: &[f32]| {
+        (0..3).map(|b| (b * BEAT).saturating_sub(8)).map(|from| from + w[from..].iter().position(|s| s.abs() > 1e-3).unwrap_or(BEAT)).collect::<Vec<_>>()
+    };
+    let clicks: Vec<Vec<f32>> = ClickSound::ALL.iter().map(|&sound| bar(sound, LeadIn::None)).collect();
+    let beats = onsets(&clicks[0]);
+    assert!(beats.iter().enumerate().all(|(b, at)| at.abs_diff(b * BEAT) < 4), "a click on each beat: {beats:?}");
+    for (sound, w) in ClickSound::ALL.iter().zip(&clicks) {
+        assert_eq!(onsets(w), beats, "{sound:?}: the beats of every sound are the same");
+        assert!(beats.iter().all(|on| w[on + 700..on + BEAT - 8].iter().all(|s| s.abs() < 1e-3)), "{sound:?}: each click has died away before the next");
+        assert!(w.iter().all(|s| s.abs() <= 0.5), "{sound:?}: well under full scale");
+        let pitch: Vec<usize> = beats.iter().map(|on| crossings(&w[*on..on + 300])).collect();
+        assert!(pitch[0] * 2 >= pitch[1] * 3 && pitch[1].abs_diff(pitch[2]) <= 2, "{sound:?}: the first beat is higher, {pitch:?}");
+        let count = bar(*sound, LeadIn::Count);
+        assert_eq!(onsets(&count), beats, "{sound:?}: the count-in clicks the same beats");
+        assert!(beats.iter().all(|on| count[*on..on + 700].iter().zip(&w[*on..on + 700]).all(|(c, w)| (c - w).abs() < 1e-5)), "{sound:?}: with the same sound");
+    }
+    // Every two sounds differ in timbre: their weak beats hardly correlate.
+    let click = |w: &Vec<f32>| w[beats[1]..beats[1] + 700].to_vec();
+    let norm = |w: &[f32]| w.iter().map(|s| s * s).sum::<f32>().sqrt();
+    for (i, a) in clicks.iter().map(click).enumerate() {
+        for b in clicks[i + 1..].iter().map(click) {
+            let likeness = a.iter().zip(&b).map(|(x, y)| x * y).sum::<f32>() / (norm(&a) * norm(&b));
+            assert!(likeness.abs() < 0.8, "{:?}: {likeness}", ClickSound::ALL[i]);
+        }
+    }
+}
+
+#[test]
+fn the_metronome_clicks_the_loop_point_once_across_blocks() {
+    let p = Project { tempo: 120.0, ..Project::default() };
+    let mut r = Renderer::new(Arc::new(p), bank(), 44100.0);
+    r.metronome = true;
+    r.play();
+    let (project, tps) = (r.project.clone(), r.ticks_per_sample(120.0));
+    let (mut starts, mut played) = (Vec::new(), 0);
+    // Eight seconds of 512-frame blocks: the one-bar pattern wraps three times, mid-block.
+    while played < 44100 * 8 {
+        r.clicks.clear();
+        r.advance(&project.channels, 512, tps);
+        starts.extend(r.clicks.iter().map(|c| (c.0 + played, c.2 > 1000.0)));
+        played += 512;
+    }
+    // Sixteen beats and the downbeat that starts the fifth pass, in the last block.
+    assert_eq!(starts.len(), 17, "one click a beat: {starts:?}");
+    assert!(starts.windows(2).all(|w| w[1].0.abs_diff(w[0].0 + 22050) < 2), "a beat apart: {starts:?}");
+    assert!(starts.iter().enumerate().all(|(i, c)| c.1 == (i % 4 == 0)), "the bar accented: {starts:?}");
+}
+
+#[test]
+fn the_metronome_clicks_once_at_markers_that_let_playback_continue() {
+    for kind in [MarkerKind::Record, MarkerKind::Jump] {
+        let marker = loopcraft_project::Marker { tick: PPQ, kind, to: 0, ..Default::default() };
+        let p = Arc::new(Project { tempo: 123.0, markers: vec![marker], jumps: loopcraft_project::perform::Quantize::Bar, ..Project::default() });
+        let mut r = Renderer::new(p.clone(), bank(), 44100.0);
+        r.mode = PlayMode::Song;
+        r.loop_range = Some((0.0, f64::from(4 * PPQ)));
+        r.metronome = true;
+        r.seek(f64::from(PPQ - 1));
+        r.play();
+        let tps = r.ticks_per_sample(p.tempo);
+        r.advance(&p.channels, 512, tps);
+        if kind == MarkerKind::Jump {
+            assert_eq!(r.jump, Some((f64::from(4 * PPQ), 0.0)));
+        } else {
+            assert!(r.take_record());
+        }
+        let starts: Vec<_> = r.clicks.iter().map(|click| click.0).collect();
+        assert_eq!(starts, [(1.0 / tps) as usize], "{kind:?}");
     }
 }
 
@@ -1481,4 +1613,55 @@ fn a_render_made_a_slice_at_a_time_is_the_render_made_at_once() {
     let mut sliced = Offline::whole(project, bank, 8000, PlayMode::Pattern(0), 0.3);
     while sliced.step(1) {}
     assert!(sliced.finish().0.channels == whole.channels);
+}
+
+#[test]
+fn the_metronome_clicks_once_on_the_loop_point() {
+    // Tempos and blocks whose last block before the loop point runs a little past it.
+    for (bpm, rate, block) in [(120.0, 44100.0, 512), (130.0, 44100.0, 512), (97.0, 48000.0, 256)] {
+        let p = Project { tempo: bpm, ..Project::default() };
+        let mut r = Renderer::new(Arc::new(p), bank(), rate);
+        r.metronome = true;
+        r.play();
+        let (project, tps) = (r.project.clone(), r.ticks_per_sample(bpm));
+        let (mut starts, mut played) = (Vec::new(), 0);
+        // Eight seconds: the one-bar pattern goes round three times or more.
+        while played < rate as usize * 8 {
+            r.clicks.clear();
+            r.advance(&project.channels, block, tps);
+            starts.extend(r.clicks.iter().map(|c| c.0 + played));
+            played += block;
+        }
+        let doubled: Vec<_> = starts.windows(2).filter(|w| w[1].abs_diff(w[0]) < 8).collect();
+        assert!(doubled.is_empty(), "{bpm} bpm, {block}-frame blocks: clicks on top of each other at {doubled:?}");
+        let beats = (played as f64 / f64::from(rate) * f64::from(bpm) / 60.0).ceil() as usize;
+        assert_eq!(starts.len(), beats, "{bpm} bpm: one click a beat");
+    }
+}
+
+#[test]
+fn the_metronome_clicks_once_on_a_recording_marker_on_a_downbeat() {
+    // A Start recording marker on the second bar's downbeat of a two-bar song loop.
+    let marker = loopcraft_project::Marker { tick: 4 * PPQ, kind: MarkerKind::Record, ..Default::default() };
+    let p = Arc::new(Project { tempo: 130.0, markers: vec![marker], ..Project::default() });
+    let mut r = Renderer::new(p.clone(), bank(), 44100.0);
+    r.mode = PlayMode::Song;
+    r.loop_range = Some((0.0, f64::from(8 * PPQ)));
+    r.metronome = true;
+    r.play();
+    let tps = r.ticks_per_sample(p.tempo);
+    let (mut starts, mut played, mut recorded) = (Vec::new(), 0, false);
+    while played < 44100 * 8 {
+        r.clicks.clear();
+        r.advance(&p.channels, 512, tps);
+        recorded |= r.take_record();
+        starts.extend(r.clicks.iter().map(|c| (c.0 + played, c.2 > 1000.0)));
+        played += 512;
+    }
+    assert!(recorded, "the marker starts recording");
+    let beats = (played as f64 / 44100.0 * 130.0 / 60.0).ceil() as usize;
+    assert_eq!(starts.len(), beats, "one click a beat: {starts:?}");
+    let beat = 44100.0 * 60.0 / 130.0;
+    assert!(starts.iter().enumerate().all(|(i, c)| c.0.abs_diff((i as f64 * beat) as usize) < 2), "on the beats: {starts:?}");
+    assert!(starts.iter().enumerate().all(|(i, c)| c.1 == (i % 4 == 0)), "the bar accented: {starts:?}");
 }
