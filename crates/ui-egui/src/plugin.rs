@@ -562,11 +562,14 @@ fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, t
             resp.request_focus();
             return;
         }
-        // The keys the list walks with are taken before the field sees them, unless a row has the
-        // keyboard: Enter then chooses that row. The key that opened the list is not one of them.
-        let on_row = ui.memory(|m| m.focused()).is_some_and(|f| st.rows.contains(&f));
+        // The keys the list walks with are taken before the field sees them, only while the field
+        // (or nothing) has the keyboard: a row given it chooses itself on Enter, and another
+        // control keeps its own keys. The key that opened the list is not one of them.
+        let focused = ui.memory(|m| m.focused());
+        let on_row = focused.is_some_and(|f| st.rows.contains(&f));
         let keys = [Key::ArrowDown, Key::ArrowUp, Key::Home, Key::End, Key::PageDown, Key::PageUp, Key::Enter];
-        let key = if on_row { None } else { ui.input_mut(|i| keys.into_iter().find(|key| i.consume_key(Modifiers::NONE, *key))) };
+        let searching = focused.is_none_or(|f| f == field);
+        let key = if searching { ui.input_mut(|i| keys.into_iter().find(|key| i.consume_key(Modifiers::NONE, *key))) } else { None };
         let key = key.filter(|_| !opening);
         let edit = egui::TextEdit::singleline(&mut st.query).id(field).hint_text("Search presets…").font(font(13.0)).desired_width(250.0);
         let edit = ui.add(edit);
@@ -608,7 +611,8 @@ fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, t
         if walked {
             // Only the rows in view are built, so the row the keys reach is scrolled to by its place.
             let stride = widgets::MENU_ROW_H + ui.spacing().item_spacing.y;
-            let view = if st.view > 0.0 { st.view } else { ROWS_H };
+            // Just opened, the rows have what room the window leaves them, which may be less than their most.
+            let view = if st.view > 0.0 { st.view } else { ui.available_height().clamp(widgets::MENU_ROW_H, ROWS_H) };
             let (row_top, row_bottom) = (st.at as f32 * stride, st.at as f32 * stride + widgets::MENU_ROW_H);
             let top = if row_top < st.top {
                 row_top
@@ -1297,6 +1301,16 @@ mod tests {
         assert_eq!(focused(&rig), Some((Role::MenuItemRadio, "000:005  Piano".to_string())), "Tab did not reach the first row");
         press(&mut rig, Key::Enter);
         assert_eq!(current(&rig), 0.0);
+        // Tabbed past the rows to another control, Enter is that control's: the search's row is not chosen.
+        press(&mut rig, Key::Enter);
+        press(&mut rig, Key::ArrowDown);
+        assert!(selected(&rig, "008:005  Piano"));
+        for _ in 0..3 {
+            press(&mut rig, Key::Tab);
+        }
+        assert!(!in_search(&rig) && !matches!(focused(&rig), Some((Role::MenuItemRadio, _))), "Tab did not leave the rows");
+        press(&mut rig, Key::Enter);
+        assert_eq!(current(&rig), 0.0, "Enter outside the list chose its highlighted row");
         rig.run("edit.undo", json!({}));
         assert_eq!(current(&rig), 1.0);
         rig.run("edit.undo", json!({}));
@@ -1704,5 +1718,33 @@ mod tests {
         rig.key("Enter");
         rig.frames(2);
         assert_eq!(get(&rig), 59.0);
+    }
+
+    #[test]
+    fn the_preset_list_opens_on_the_playing_preset_in_a_small_window() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use loopcraft_dsp::{Preset, SoundFont};
+        let mut session = loopcraft_engine::Session::default();
+        let presets = (0..60).map(|n| Preset { name: format!("Sound {n}"), bank: 0, program: n, regions: Vec::new() }).collect();
+        session.add_soundfont("long.sf2", SoundFont { name: "Long".into(), presets, ..SoundFont::default() });
+        session.execute("channel.add", &json!({"kind": "sound-font", "sample": "long.sf2"})).unwrap();
+        let (channel, id) = (session.channel, session.project.channels[session.channel].id);
+        session.execute("channel.param", &json!({"channel": channel, "param": "preset", "value": 59})).unwrap();
+        // 1024 × 600 pixels at two pixels a point: the list has far less room than its usual height.
+        let mut rig = crate::rig::Rig::sized(session, 1.0 / 60.0, egui::vec2(512.0, 300.0), 2.0, |app| app);
+        rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
+        rig.frames(3);
+        let list = format!("plugin.Channel({channel}).instrument");
+        rig.click(&list);
+        rig.frames(3);
+        let last = format!("{list}.59");
+        assert!(rig.has(&last), "the playing preset was not laid out");
+        let screen = rig.h.ctx.content_rect();
+        assert!(screen.contains_rect(rig.rect(&last)), "the playing preset is below the window: {:?} in {screen:?}", rig.rect(&last));
+        let row = rig.h.get_by_role_and_label(Role::MenuItemRadio, "000:059  Sound 59").accesskit_node();
+        assert_eq!(row.data().is_selected(), Some(true));
+        let pointed = rig.h.query_all_by(|n| n.role() == Role::TextInput).filter_map(|n| n.accesskit_node().data().active_descendant());
+        assert_eq!(pointed.collect::<Vec<_>>(), vec![row.locate().0], "the search field does not point at the playing preset");
     }
 }
