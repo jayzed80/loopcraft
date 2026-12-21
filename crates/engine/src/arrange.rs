@@ -1092,7 +1092,10 @@ fn jumps_following(start: &[Marker], now: &[Marker], i: usize) -> Option<Vec<usi
         return Some(Vec::new());
     }
     let follows = |m: &Marker| m.kind == MarkerKind::Jump && m.to == origin.tick;
-    Some(matched.into_iter().filter(|(_, m)| follows(m)).map(|(j, _)| j).chain(follows(origin).then_some(i)).collect())
+    // A jump to itself goes on following itself only while it still aims at itself: a `to` typed
+    // during the drag is kept.
+    let itself = follows(origin) && now.get(i).is_some_and(|m| m.to == m.tick);
+    Some(matched.into_iter().filter(|(_, m)| follows(m)).map(|(j, _)| j).chain(itself.then_some(i)).collect())
 }
 
 fn marker_remove(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2647,6 +2650,21 @@ mod tests {
         // A target typed with the move is the one it keeps.
         run(&mut s, "marker.set", json!({"marker": 0, "tick": 1536, "to": 96}));
         assert_eq!(s.project.markers.iter().map(|m| (m.tick, m.to)).collect::<Vec<_>>(), [(1536, 96)]);
+    }
+
+    #[test]
+    fn a_target_typed_during_a_drag_is_kept_by_the_rest_of_it() {
+        let mut s = Session::default();
+        let jumps = |s: &Session| s.project.markers.iter().map(|m| (m.tick, m.to)).collect::<Vec<_>>();
+        run(&mut s, "marker.add", json!({"tick": 384, "name": "loop", "kind": "jump", "to": 384}));
+        let at = run(&mut s, "marker.set", json!({"marker": 0, "tick": 768, "to": 96, "drag": "marker"}))["marker"].clone();
+        run(&mut s, "marker.set", json!({"marker": at, "tick": 960, "drag": "marker"}));
+        assert_eq!(jumps(&s), [(960, 96)]);
+        // With no target typed, a jump to itself follows itself through the whole drag.
+        run(&mut s, "marker.set", json!({"marker": 0, "tick": 1152, "to": 1152}));
+        let at = run(&mut s, "marker.set", json!({"marker": 0, "tick": 1344, "drag": "marker"}))["marker"].clone();
+        run(&mut s, "marker.set", json!({"marker": at, "tick": 1536, "drag": "marker"}));
+        assert_eq!(jumps(&s), [(1536, 1536)]);
     }
 
     #[test]
