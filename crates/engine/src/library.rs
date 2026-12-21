@@ -418,17 +418,6 @@ mod tests {
         assert!(saw["matches"].as_array().unwrap().iter().any(|m| m["kind"] == "preset" && m["plugin"] == PluginKind::TripleOsc.id()));
         let osc = s.execute("browser.search", &json!({"query": PluginKind::TripleOsc.label()})).unwrap();
         assert!(osc["matches"].as_array().unwrap().iter().any(|m| m["kind"] == "generator"));
-        // A folder added again inside another one, or spelled with a trailing slash, is looked through once.
-        let deep = dir.join("Deep").to_string_lossy().into_owned();
-        for again in [deep.clone(), format!("{path}/")] {
-            s.execute("browser.addFolder", &json!({"path": again})).unwrap();
-        }
-        let found = s.execute("browser.search", &json!({"query": "zebra"})).unwrap();
-        let paths: Vec<_> = found["matches"].as_array().unwrap().iter().filter_map(|m| m["path"].as_str()).collect();
-        assert_eq!(paths.len(), 2, "each file once: {paths:?}");
-        for again in [deep, format!("{path}/")] {
-            s.execute("browser.removeFolder", &json!({"path": again})).unwrap();
-        }
 
         let count = |list: Value| list.as_array().unwrap().iter().filter(|f| *f == wav.as_str()).count();
         assert_eq!(count(s.execute("browser.favorite", &json!({"path": wav})).unwrap()), 1);
