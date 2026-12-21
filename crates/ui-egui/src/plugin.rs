@@ -535,8 +535,8 @@ struct PresetSearch {
 /// under a search field that has the keyboard. Typing narrows the list as `soundfont.presets`
 /// does; Up, Down, Home, End, Page Up and Page Down walk it; Enter or a click chooses (one undo
 /// step); Esc closes it and gives the selector the keyboard back. A row given the keyboard (Tab)
-/// is what Enter chooses; Home, End, Page Up and Page Down from such a row walk the list from it
-/// and give the search field the keyboard back. Registers `<id>`, `<id>.search` and
+/// is the highlighted row: every key walks the whole list from it, scrolls the row reached into
+/// sight and gives it the keyboard, and Enter chooses it. Registers `<id>`, `<id>.search` and
 /// `<id>.<index>` for every match, so a click by id scrolls a row out of sight into it.
 fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, target: Place, plugin: &Plugin, sf: &loopcraft_dsp::SoundFont) {
     let Some(d) = plugin.kind.params().get(soundfont::PRESET) else { return };
@@ -565,33 +565,30 @@ fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, t
             resp.request_focus();
             return;
         }
-        // The keys the list walks with are taken before the field sees them, only while the field
-        // (or nothing) has the keyboard: a row given it chooses itself on Enter and the popup moves
-        // it with the arrows, but Home, End and the page keys walk the list from that row. Another
-        // control keeps its own keys. The key that opened the list is not one of them.
+        // The list owns its highlighted row, the keyboard on its rows and what is scrolled into
+        // sight: a row given the keyboard (Tab, a screen reader) is the highlighted row, and the
+        // keys the list walks with are taken here while the field, a row (or nothing) has the
+        // keyboard, so the popup never moves it only through the rows laid out. Another control
+        // keeps its own keys. The key that opened the list is not one of them.
         let focused = ui.memory(|m| m.focused());
         let on_row = focused.and_then(|f| st.rows.iter().find(|(row, _)| *row == f)).map(|(_, k)| *k);
+        let row_gained = on_row.is_some_and(|k| k != st.at);
+        if let Some(k) = on_row {
+            st.at = k;
+        }
         let keys = [Key::ArrowDown, Key::ArrowUp, Key::Home, Key::End, Key::PageDown, Key::PageUp, Key::Enter];
-        let searching = focused.is_none_or(|f| f == field);
-        let taken: &[Key] = if searching {
-            &keys[..]
-        } else if on_row.is_some() {
-            &keys[2..6]
-        } else {
-            &[]
-        };
+        let taken: &[Key] = if focused.is_none_or(|f| f == field) || on_row.is_some() { &keys[..] } else { &[] };
         let key = ui.input_mut(|i| taken.iter().copied().find(|key| i.consume_key(Modifiers::NONE, *key)));
         let key = key.filter(|_| !opening);
-        // Walked from a row, the list goes on from it, and the search field takes the keyboard
-        // back so that Enter chooses the row reached.
-        let from_row = on_row.filter(|_| key.is_some());
-        if let Some(k) = from_row {
-            st.at = k;
+        // Walked from a row, the keyboard goes along to the row reached.
+        let from_row = on_row.is_some() && key.is_some();
+        if from_row {
+            ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
         }
         let edit = egui::TextEdit::singleline(&mut st.query).id(field).hint_text("Search presets…").font(font(13.0)).desired_width(250.0);
         let edit = ui.add(edit);
         app.register_in(ui, &format!("{id}.search"), edit.rect);
-        if opening || from_row.is_some() {
+        if opening {
             edit.request_focus();
         }
         if count > limit {
@@ -615,8 +612,9 @@ fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, t
             _ => st.at,
         }
         .min(last);
-        // The row the keys or a new search put the list on is brought into sight.
-        let walked = matches!(key, Some(k) if k != Key::Enter) || opening || edit.changed();
+        // The row the keys, a new search or the keyboard landing on a row put the list on is
+        // brought into sight.
+        let walked = matches!(key, Some(k) if k != Key::Enter) || opening || edit.changed() || row_gained;
         if key == Some(Key::Enter) {
             picked = found.get(st.at).map(|(n, _)| *n);
         }
@@ -664,6 +662,9 @@ fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, t
                 if k == st.at {
                     ui.painter().rect_stroke(row.rect, 3.0, Stroke::new(1.0, t::ACCENT()), egui::StrokeKind::Inside);
                     active = Some(row.id);
+                    if from_row {
+                        row.request_focus();
+                    }
                 }
                 if row.clicked() {
                     picked = Some(n);
@@ -673,11 +674,19 @@ fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, t
         });
         (st.top, st.view, st.rows) = (rows.state.clamped_offset().y, rows.inner_rect.height(), laid);
         // Scrolled away (by the wheel, say), the highlight goes along to the nearest row wholly in
-        // sight, so Enter never chooses a row that is out of sight.
+        // sight, so Enter never chooses a row that is out of sight; a row with the keyboard hands it on.
         if !walked && st.view > 0.0 {
             let shown = ((st.top - 0.5) / stride).ceil().max(0.0) as usize;
             let lowest = ((st.top + st.view - widgets::MENU_ROW_H + 0.5) / stride).floor().max(0.0) as usize;
             st.at = st.at.max(shown).min(lowest.max(shown)).min(last);
+            active = st.rows.iter().find(|(_, k)| *k == st.at).map(|(row, _)| *row);
+            if let Some(row) = active.filter(|_| on_row.is_some_and(|k| k != st.at)) {
+                ui.memory_mut(|m| m.request_focus(row));
+            }
+        }
+        // Walked from a row the keys left unlaid (no room at all), the search field takes the keyboard.
+        if from_row && active.is_none() && key != Some(Key::Enter) {
+            edit.request_focus();
         }
         // The search field keeps the keyboard; a screen reader follows the row the keys are on.
         if let Some(row) = active {
@@ -1819,5 +1828,96 @@ mod tests {
         assert!(rig.app().out_of_sight(&row(59)), "the last row is not registered out of sight");
         rig.click(&row(59));
         assert_eq!(get(&rig), 59.0);
+    }
+
+    #[test]
+    fn every_key_keeps_the_preset_lists_highlight_keyboard_and_view_on_one_row() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use loopcraft_dsp::{Preset, SoundFont};
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Start {
+            Search,
+            Row,
+            Scrolled,
+            RowScrolled,
+        }
+        for (size, scale) in [(egui::vec2(1400.0, 900.0), 1.0), (egui::vec2(512.0, 300.0), 2.0)] {
+            let mut session = loopcraft_engine::Session::default();
+            let presets = (0..60).map(|n| Preset { name: format!("Sound {n}"), bank: 0, program: n, regions: Vec::new() }).collect();
+            session.add_soundfont("long.sf2", SoundFont { name: "Long".into(), presets, ..SoundFont::default() });
+            session.execute("channel.add", &json!({"kind": "sound-font", "sample": "long.sf2"})).unwrap();
+            let (channel, id) = (session.channel, session.project.channels[session.channel].id);
+            let mut rig = crate::rig::Rig::sized(session, 1.0 / 60.0, size, scale, |app| app);
+            rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
+            rig.frames(3);
+            let list = format!("plugin.Channel({channel}).instrument");
+            let row = |n: usize| format!("{list}.{n}");
+            let get = |rig: &crate::rig::Rig| rig.app().session.project.channels[channel].plugin.get(soundfont::PRESET);
+            let seen = |rig: &crate::rig::Rig, n: usize| {
+                rig.has(&row(n)) && !rig.app().out_of_sight(&row(n)) && rig.h.ctx.content_rect().contains_rect(rig.rect(&row(n)))
+            };
+            let number = |label: Option<String>| label.and_then(|l| l.rsplit(' ').next()?.parse::<usize>().ok());
+            // The row marked selected for a screen reader, which the accent outline paints.
+            let highlighted = |rig: &crate::rig::Rig| {
+                let rows = rig.h.query_all_by(|n| n.role() == Role::MenuItemRadio).map(|n| n.accesskit_node());
+                let rows: Vec<_> = rows.filter(|n| n.data().is_selected() == Some(true)).filter_map(|n| number(n.label())).collect();
+                assert!(rows.len() <= 1, "more than one row is highlighted: {rows:?}");
+                rows.first().copied()
+            };
+            let field = egui::Id::unique((list.as_str(), "search"));
+            let in_search = |rig: &crate::rig::Rig| rig.h.ctx.memory(|m| m.has_focus(field));
+            let on_row = |rig: &crate::rig::Rig| {
+                let node = rig.h.query_by(|n| n.is_focused() && n.role() == Role::MenuItemRadio)?;
+                number(node.accesskit_node().label())
+            };
+            for start in [Start::Search, Start::Row, Start::Scrolled, Start::RowScrolled] {
+                for key in ["ArrowDown", "ArrowUp", "PageDown", "PageUp", "End", "Home", "Enter"] {
+                    let case = format!("{start:?} then {key} at {scale}×");
+                    rig.run("channel.param", json!({"channel": channel, "param": "preset", "value": 30}));
+                    rig.click(&list);
+                    if matches!(start, Start::Row | Start::RowScrolled) {
+                        rig.key("Tab");
+                        let at = highlighted(&rig);
+                        assert!(
+                            !in_search(&rig) && at.is_some() && on_row(&rig) == at,
+                            "{case}: Tab gave the keyboard to {:?}, not the highlight {at:?}",
+                            on_row(&rig)
+                        );
+                    }
+                    if matches!(start, Start::Scrolled | Start::RowScrolled) {
+                        let dy = if start == Start::Scrolled { -10000.0 } else { 10000.0 };
+                        let shown = (0..60).find(|n| seen(&rig, *n)).unwrap_or(30);
+                        rig.send("ui.scroll", json!({"id": row(shown), "dy": dy}));
+                        rig.frames(8);
+                    }
+                    let from = highlighted(&rig).unwrap_or_else(|| panic!("{case}: nothing is highlighted"));
+                    assert!(seen(&rig, from), "{case}: the highlight {from} starts out of sight");
+                    let to = match key {
+                        "ArrowDown" => (from + 1).min(59),
+                        "ArrowUp" => from.saturating_sub(1),
+                        "PageDown" => (from + 12).min(59),
+                        "PageUp" => from.saturating_sub(12),
+                        "End" => 59,
+                        "Home" => 0,
+                        _ => from,
+                    };
+                    if key != "Enter" {
+                        rig.key(key);
+                        assert_eq!(highlighted(&rig), Some(to), "{case}: from {from}");
+                        assert!(seen(&rig, to), "{case}: {to} is highlighted out of sight");
+                        // The keyboard stays where it was, in the field or on the highlighted row.
+                        let keyboard = if on_row(&rig).is_some() && !in_search(&rig) { on_row(&rig) } else { None };
+                        assert!(in_search(&rig) || keyboard == Some(to), "{case}: the keyboard is on {keyboard:?}, not {to}");
+                        if start == Start::Row {
+                            assert_eq!(keyboard, Some(to), "{case}: the keyboard did not go along with the highlight");
+                        }
+                    }
+                    rig.key("Enter");
+                    assert_eq!(get(&rig), to as f32, "{case}: Enter chose another row than the one highlighted in sight");
+                    assert!(!rig.has(&row(to)), "{case}: the list stayed open");
+                }
+            }
+        }
     }
 }
