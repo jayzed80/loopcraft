@@ -136,12 +136,13 @@ another SoundFont.
 The **Preset** knob selects the same instruments in file order. **Envelope** chooses between the
 file's envelope and your own. [Parameters](_generated/instruments.md#soundfont-player).
 
-The bar shows the preset playing as its place, its bank and program (`000:012`) and its name. The
-**Presets** button on the bar lists every preset of the file the same way, under a search field:
-type part of a name (`piano`), or a bank and program (`128:` for the drum kits of a General MIDI
-font), and the list keeps only the presets that match every word. <kbd>Up</kbd>, <kbd>Down</kbd>,
-<kbd>Page Up</kbd>, <kbd>Page Down</kbd>, <kbd>Home</kbd> and <kbd>End</kbd> walk the list,
-<kbd>Enter</kbd> or a click plays the preset (one undo step), and <kbd>Esc</kbd> closes it.
+The **SoundFont preset** selector on the display shows the preset playing and lists every preset of
+the file by bank and program (`000:012`) and name, under a search field that has the keyboard as
+the list opens: type part of a name (`piano`), or a bank and program (`128:` for the drum kits of a
+General MIDI font), and the list keeps only the presets that match every word. <kbd>Up</kbd>,
+<kbd>Down</kbd>, <kbd>Page Up</kbd>, <kbd>Page Down</kbd>, <kbd>Home</kbd> and <kbd>End</kbd> walk
+the list, <kbd>Enter</kbd> or a click plays the preset (one undo step; a row reached with
+<kbd>Tab</kbd> is the one <kbd>Enter</kbd> plays), and <kbd>Esc</kbd> closes it.
 
 Scripts, the command line and agents reach the same list: `soundfont.presets` lists a channel's
 presets (`query` narrows them as the search field does) and `soundfont.preset` chooses one by

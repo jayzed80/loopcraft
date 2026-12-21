@@ -395,11 +395,6 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
             let looped = plugin.get(sampler::LOOP) > 0.0;
             wave_handles(app, ui, &format!("{tag}.wave"), inner, target, plugin, &SAMPLER_HANDLES[..if looped { 4 } else { 2 }]);
         }
-        // A SoundFont's presets drop down as a list to search and walk with the keys.
-        if let (PluginKind::SoundFont, Place::Channel(i), Some(())) = (plugin.kind, target, shown) {
-            let button = Rect::from_min_size(wave.right_top() + vec2(-66.0, 4.0), vec2(62.0, 18.0));
-            preset_list(app, ui, &format!("{tag}.fontPresets"), button, i, plugin);
-        }
         // A sampler's sample opens in the audio editor.
         let edit = Rect::from_min_size(wave.right_top() + vec2(-46.0, 4.0), vec2(42.0, 18.0));
         if let (PluginKind::Sampler, Place::Channel(i), Some(())) = (plugin.kind, target, shown)
@@ -522,8 +517,8 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
     }
 }
 
-/// The SoundFont preset list while it is open: what is typed in its search field and the row (of
-/// those the search leaves) the arrow keys are on.
+/// The SoundFont preset list while it is open: what is typed in its search field, the row (of
+/// those the search leaves) the arrow keys are on and the rows laid out last frame.
 #[derive(Clone, Default)]
 struct PresetSearch {
     query: String,
@@ -531,41 +526,58 @@ struct PresetSearch {
     /// How far the rows were scrolled last frame and how tall their view was.
     top: f32,
     view: f32,
+    rows: Vec<egui::Id>,
 }
 
-/// The SoundFont Player's preset list: a button that drops down the presets the player reaches,
-/// each as `bank:program name`, under a search field that has the keyboard. Typing narrows the
-/// list as `soundfont.presets` does; Up, Down, Home, End, Page Up and Page Down walk it; Enter or
-/// a click chooses (`soundfont.preset`, one undo step); Esc closes it. Registers `<id>`,
-/// `<id>.search` and `<id>.<index>` for each preset row in sight.
-fn preset_list(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, channel: usize, plugin: &Plugin) {
-    let Some(sf) = app.session.soundfont(&plugin.sample).cloned() else { return };
-    let resp = widgets::hit(app, ui, id, rect, Sense::click(), "Presets: search them by name or bank:program and choose one with the arrow keys and Enter");
-    widgets::access(app, ui, resp.id, |node| node.set_label("Presets"));
-    let p = ui.painter();
-    let near = widgets::button_face(p, rect, &resp, t::BUTTON(), false);
-    p.text(rect.center() - vec2(6.0, 0.0), Align2::CENTER_CENTER, "Presets", font(12.0), t::TEXT());
-    widgets::caret(p, rect.right_center() - vec2(9.0, 0.0), widgets::mix(t::TEXT_DIM(), t::ACCENT(), near));
+/// A SoundFont's own instruments, in the same order as the preset knob: a selector that shows
+/// the preset playing and drops down the presets the player reaches, each as `bank:program name`,
+/// under a search field that has the keyboard. Typing narrows the list as `soundfont.presets`
+/// does; Up, Down, Home, End, Page Up and Page Down walk it; Enter or a click chooses (one undo
+/// step); Esc closes it and gives the selector the keyboard back. A row given the keyboard (Tab)
+/// is what Enter chooses. Registers `<id>`, `<id>.search` and `<id>.<index>` for each row in sight.
+fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, target: Place, plugin: &Plugin, sf: &loopcraft_dsp::SoundFont) {
+    let Some(d) = plugin.kind.params().get(soundfont::PRESET) else { return };
+    let count = sf.presets.len();
+    let knob = plugin.get(soundfont::PRESET);
     // The preset the player plays: the knob held to the font's last preset, as playback holds it.
-    let current = (plugin.get(soundfont::PRESET).round() as usize).min(sf.presets.len().saturating_sub(1));
+    let current = (knob.round() as usize).min(count.saturating_sub(1));
+    let Some(preset) = sf.preset(current) else { return };
+    let value = format!("{} / {count}  {} ({}:{})", current + 1, preset.name, preset.bank, preset.program);
+    let resp = widgets::hit(app, ui, id, rect, Sense::click(), "SoundFont preset: search the instruments by name or bank:program and choose one");
+    widgets::button_face(ui.painter(), rect, &resp, t::BUTTON(), false);
+    widgets::label(ui.painter(), rect.shrink2(vec2(18.0, 0.0)), &format!("SoundFont preset  {value}"), t::BODY, t::TEXT());
+    widgets::caret(ui.painter(), rect.right_center() - vec2(10.0, 0.0), t::TEXT());
+    let limit = d.max as usize + 1;
     let (kept, field) = (egui::Id::unique((id, "kept")), egui::Id::unique((id, "search")));
     let opening = resp.clicked();
     let mut picked = None;
     // A click in the search field (to move the caret or select) keeps the list open.
-    let popup = egui::Popup::menu(&resp).id(egui::Id::unique((id, "list"))).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    popup.show(|ui| {
+    let popup = egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+    let menu = popup.show(|ui| {
         ui.set_min_width(260.0);
         let mut st: PresetSearch = if opening { PresetSearch::default() } else { ui.data(|d| d.get_temp(kept)).unwrap_or_default() };
-        // The keys the list walks with are taken before the field sees them.
-        let keys = [Key::ArrowDown, Key::ArrowUp, Key::Home, Key::End, Key::PageDown, Key::PageUp, Key::Enter, Key::Escape];
-        let key = ui.input_mut(|i| keys.into_iter().find(|key| i.consume_key(Modifiers::NONE, *key)));
+        // Use up Escape here before the player window checks it too.
+        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            ui.close();
+            resp.request_focus();
+            return;
+        }
+        // The keys the list walks with are taken before the field sees them, unless a row has the
+        // keyboard: Enter then chooses that row. The key that opened the list is not one of them.
+        let on_row = ui.memory(|m| m.focused()).is_some_and(|f| st.rows.contains(&f));
+        let keys = [Key::ArrowDown, Key::ArrowUp, Key::Home, Key::End, Key::PageDown, Key::PageUp, Key::Enter];
+        let key = if on_row { None } else { ui.input_mut(|i| keys.into_iter().find(|key| i.consume_key(Modifiers::NONE, *key))) };
+        let key = key.filter(|_| !opening);
         let edit = egui::TextEdit::singleline(&mut st.query).id(field).hint_text("Search presets…").font(font(13.0)).desired_width(250.0);
         let edit = ui.add(edit);
         app.register_in(ui, &format!("{id}.search"), edit.rect);
         if opening {
             edit.request_focus();
         }
-        let found = loopcraft_engine::sfpresets::matching(&sf, &st.query);
+        if count > limit {
+            ui.label(format!("The player can select the first {limit} presets"));
+        }
+        let found = loopcraft_engine::sfpresets::matching(sf, &st.query);
         if opening {
             st.at = found.iter().position(|(n, _)| *n == current).unwrap_or(0);
         } else if edit.changed() {
@@ -583,7 +595,8 @@ fn preset_list(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, channel: u
             _ => st.at,
         }
         .min(last);
-        let walked = matches!(key, Some(k) if k != Key::Enter && k != Key::Escape) || opening;
+        // The row the keys or a new search put the list on is brought into sight.
+        let walked = matches!(key, Some(k) if k != Key::Enter) || opening || edit.changed();
         if key == Some(Key::Enter) {
             picked = found.get(st.at).map(|(n, _)| *n);
         }
@@ -607,6 +620,7 @@ fn preset_list(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, channel: u
             area = area.vertical_scroll_offset(top.max(0.0));
         }
         let mut active = None;
+        let mut laid = Vec::new();
         let rows = area.show_rows(ui, widgets::MENU_ROW_H, found.len(), |ui, range| {
             for k in range {
                 let Some(&(n, preset)) = found.get(k) else { continue };
@@ -614,7 +628,11 @@ fn preset_list(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, channel: u
                 let row =
                     ui.push_id(n, |ui| widgets::menu_row(ui, widgets::MenuRow::new(label).mark(widgets::Mark::Radio(n == current)), Sense::click())).inner;
                 app.register_in(ui, &format!("{id}.{n}"), row.rect);
-                widgets::access(app, ui, row.id, |node| node.set_selected(k == st.at));
+                widgets::access(app, ui, row.id, |node| {
+                    node.set_role(egui::accesskit::Role::MenuItemRadio);
+                    node.set_toggled((n == current).into());
+                    node.set_selected(k == st.at);
+                });
                 if k == st.at {
                     ui.painter().rect_stroke(row.rect, 3.0, Stroke::new(1.0, t::ACCENT()), egui::StrokeKind::Inside);
                     active = Some(row.id);
@@ -622,62 +640,37 @@ fn preset_list(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, channel: u
                 if row.clicked() {
                     picked = Some(n);
                 }
+                laid.push(row.id);
             }
         });
-        (st.top, st.view) = (rows.state.clamped_offset().y, rows.inner_rect.height());
+        (st.top, st.view, st.rows) = (rows.state.clamped_offset().y, rows.inner_rect.height(), laid);
         // The search field keeps the keyboard; a screen reader follows the row the keys are on.
         if let Some(row) = active {
             widgets::access(app, ui, edit.id, |node| node.set_active_descendant(row.accesskit_id()));
         }
-        if picked.is_some() || key == Some(Key::Escape) {
+        if picked.is_some() {
             ui.close();
+            // Chosen with the keyboard, the keyboard goes back to the selector, as on Escape.
+            if key == Some(Key::Enter) || on_row {
+                resp.request_focus();
+            }
         }
         ui.data_mut(|d| d.insert_temp(kept, st));
     });
-    if let Some(n) = picked {
-        app.exec("soundfont.preset", json!({"channel": channel, "index": n}));
-    }
-}
-
-/// A SoundFont's own instruments, in the same order as the preset knob. Bank and program
-/// distinguish instruments with the same name.
-fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, target: Place, plugin: &Plugin, sf: &loopcraft_dsp::SoundFont) {
-    let Some(d) = plugin.kind.params().get(soundfont::PRESET) else { return };
-    let count = sf.presets.len();
-    let knob = plugin.get(soundfont::PRESET);
-    let current = (knob.round() as usize).min(count.saturating_sub(1));
-    let Some(preset) = sf.preset(current) else { return };
-    let label = |p: &loopcraft_dsp::Preset| format!("{} ({}:{})", p.name, p.bank, p.program);
-    let value = format!("{} / {count}  {}", current + 1, label(preset));
-    let resp = widgets::hit(app, ui, id, rect, Sense::click(), "SoundFont preset: choose an instrument by name, bank and program");
-    widgets::button_face(ui.painter(), rect, &resp, t::BUTTON(), false);
-    widgets::label(ui.painter(), rect.shrink2(vec2(18.0, 0.0)), &format!("SoundFont preset  {value}"), t::BODY, t::TEXT());
-    widgets::caret(ui.painter(), rect.right_center() - vec2(10.0, 0.0), t::TEXT());
-    let limit = d.max as usize + 1;
-    let menu = egui::Popup::menu(&resp).show(|ui| {
-        // Use up Escape here before the player window checks it too.
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            ui.close();
-            resp.request_focus();
-            return;
-        }
-        if count > limit {
-            ui.label(format!("The player can select the first {limit} presets"));
-        }
-        widgets::menu_scroll(ui, id, |ui| {
-            for (i, preset) in sf.presets.iter().take(limit).enumerate() {
-                let name = label(preset);
-                let row = widgets::MenuRow::new(name.as_str()).mark(widgets::Mark::Radio(i == current));
-                if widgets::menu_entry(app, ui, id, &i.to_string(), &name, row, true) && knob != i as f32 {
-                    // Omit the drag key so each choice is its own undo step.
-                    let (command, mut params) = param_command(target);
-                    params["param"] = json!(d.id);
-                    params["value"] = json!(i);
-                    app.exec(command, params);
-                }
+    // Without a drag key, so each choice is its own undo step; a channel's is recorded as its
+    // Preset automation.
+    if let Some(n) = picked.filter(|n| *n as f32 != knob) {
+        let (command, params) = match target {
+            Place::Channel(i) => ("soundfont.preset", json!({"channel": i, "index": n})),
+            Place::Effect(..) => {
+                let (command, mut params) = param_command(target);
+                params["param"] = json!(d.id);
+                params["value"] = json!(n);
+                (command, params)
             }
-        });
-    });
+        };
+        app.exec(command, params);
+    }
     widgets::access(app, ui, resp.id, |node| {
         node.set_has_popup(egui::accesskit::HasPopup::Menu);
         node.set_expanded(menu.is_some_and(|m| !m.response.should_close()));
@@ -1270,11 +1263,22 @@ mod tests {
             rig.h.key_press_modifiers(Modifiers::NONE, key);
             rig.frames(8);
         };
+        let focused = |rig: &Rig| {
+            let node = rig.h.query_by(|n| n.is_focused() && n.role() != Role::Window)?.accesskit_node();
+            Some((node.role(), node.label().unwrap_or_default()))
+        };
+        let selected = |rig: &Rig, label: &str| rig.h.get_by_label(label).accesskit_node().data().is_selected() == Some(true);
+        // The selector opens its list with the search field holding the keyboard.
+        // (A screen reader is pointed from the field to the row the search is on.)
         press(&mut rig, Key::Enter);
         assert_eq!(rig.h.get_by_label("SoundFont preset").accesskit_node().data().is_expanded(), Some(true));
-        assert!(rig.h.get_by_label("Piano (0:5)").accesskit_node().is_focused());
+        let picker = format!("{tag}.instrument");
+        let in_search = |rig: &Rig| rig.h.ctx.memory(|m| m.has_focus(egui::Id::unique((picker.as_str(), "search"))));
+        assert!(in_search(&rig), "the search field does not have the keyboard");
+        assert_eq!(focused(&rig), Some((Role::MenuItemRadio, "000:005  Piano".to_string())));
+        assert!(rig.has(&format!("{tag}.instrument.search")) && selected(&rig, "000:005  Piano"));
         press(&mut rig, Key::ArrowDown);
-        assert!(rig.h.get_by_label("Piano (8:5)").accesskit_node().is_focused());
+        assert!(selected(&rig, "008:005  Piano") && !selected(&rig, "000:005  Piano"));
         press(&mut rig, Key::Escape);
         let selector = rig.h.get_by_role_and_label(Role::Button, "SoundFont preset").accesskit_node();
         assert!(selector.is_focused());
@@ -1283,6 +1287,17 @@ mod tests {
         press(&mut rig, Key::Enter);
         press(&mut rig, Key::ArrowDown);
         press(&mut rig, Key::Enter);
+        assert_eq!(current(&rig), 1.0);
+        // A row given the keyboard (Tab from the search field) is what Enter chooses, not the
+        // row the search is on (the preset playing).
+        press(&mut rig, Key::Enter);
+        assert!(selected(&rig, "008:005  Piano"));
+        press(&mut rig, Key::Tab);
+        assert!(!in_search(&rig));
+        assert_eq!(focused(&rig), Some((Role::MenuItemRadio, "000:005  Piano".to_string())), "Tab did not reach the first row");
+        press(&mut rig, Key::Enter);
+        assert_eq!(current(&rig), 0.0);
+        rig.run("edit.undo", json!({}));
         assert_eq!(current(&rig), 1.0);
         rig.run("edit.undo", json!({}));
         assert_eq!(current(&rig), 0.0);
@@ -1592,7 +1607,7 @@ mod tests {
         let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
         rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
         rig.frames(3);
-        let list = format!("plugin.Channel({channel}).fontPresets");
+        let list = format!("plugin.Channel({channel}).instrument");
         let get = |rig: &crate::rig::Rig| rig.app().session.project.channels[channel].plugin.get(soundfont::PRESET);
         // Every preset by bank and program; a click chooses one.
         rig.click(&list);
@@ -1637,7 +1652,7 @@ mod tests {
         let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
         rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
         rig.frames(3);
-        let list = format!("plugin.Channel({channel}).fontPresets");
+        let list = format!("plugin.Channel({channel}).instrument");
         let row = |n: usize| format!("{list}.{n}");
         let get = |rig: &crate::rig::Rig| rig.app().session.project.channels[channel].plugin.get(soundfont::PRESET);
         // A click in the search field keeps the list open, and typing still narrows it.
@@ -1663,6 +1678,19 @@ mod tests {
         rig.key("Home");
         rig.frames(3);
         assert!(rig.has(&row(0)) && !rig.has(&row(59)), "Home left the first row out of sight");
+        // A search typed from the bottom (every row still matches) goes back to the first match,
+        // in sight, and that is what Enter chooses.
+        rig.run("channel.param", json!({"channel": channel, "param": "preset", "value": 30}));
+        rig.key("End");
+        rig.frames(3);
+        rig.text("sound");
+        rig.frames(3);
+        assert!(rig.has(&row(0)) && !rig.has(&row(59)), "the search left its first match out of sight");
+        rig.key("Enter");
+        rig.frames(2);
+        assert_eq!(get(&rig), 0.0);
+        rig.click(&list);
+        rig.frames(2);
         rig.key("End");
         rig.frames(3);
         rig.key("Enter");
