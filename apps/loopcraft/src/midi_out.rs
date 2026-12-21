@@ -36,25 +36,15 @@ impl Timed {
 
 /// To the thread that sends what the audio callback hands over; set by the first output made.
 static LANE: OnceLock<SyncSender<Timed>> = OnceLock::new();
-/// Messages handed to the lane and not yet taken by its thread.
+/// Messages handed to the lane and not yet sent (or dropped) by its thread, waiting ones included.
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
 /// How many ports have been opened: the one open now is the last.
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
-/// Whether `message` lets go of something a device already heard: a note off (or a note on at
-/// velocity 0), or stop.
-fn releases(message: &[u8]) -> bool {
-    match message {
-        [status, ..] if status & 0xF0 == 0x80 => true,
-        [status, _, 0] if status & 0xF0 == 0x90 => true,
-        [0xFC, ..] => true,
-        _ => false,
-    }
-}
-
 /// The note offs the lane still owes: one for each note on let in whose note off has not come,
 /// by MIDI channel and key. A note on (or the clock) is only let in with room left for all of
-/// them and a stop, so a note off or a stop always finds room; a note off whose note on was
+/// them and a stop, and a stop only with room left for all of them, so a note off always finds
+/// room, and so does the stop after anything that starts a device; a note off whose note on was
 /// never let in is not let in either.
 struct Ledger {
     owed: [AtomicU16; 16 * 128],
@@ -87,7 +77,8 @@ impl Ledger {
                 self.owing.fetch_sub(1, Ordering::AcqRel);
                 queued < cap
             }
-            [0xFC] => queued < cap,
+            // (One refused has one let in before it and nothing that starts a device since.)
+            [0xFC] => queued.saturating_add(owing).saturating_add(1) <= cap,
             _ => queued.saturating_add(owing).saturating_add(2) <= cap,
         }
     }
@@ -103,7 +94,7 @@ pub fn timed(due: Instant, message: &[u8]) {
     let len = message.len().min(3);
     bytes[..len].copy_from_slice(&message[..len]);
     let Some(lane) = LANE.get() else { return };
-    if !LEDGER.admit(QUEUED.fetch_add(1, Ordering::AcqRel), MAX_OUTGOING, message)
+    if !LEDGER.admit(QUEUED.fetch_add(1, Ordering::AcqRel), MAX_WAITING, message)
         || lane.try_send(Timed { due, bytes, len, port: OPENED.load(Ordering::Acquire) }).is_err()
     {
         taken();
@@ -115,20 +106,16 @@ fn taken() {
     QUEUED.fetch_sub(1, Ordering::AcqRel);
 }
 
-/// Most messages kept waiting for their moment; more are dropped.
+/// Most messages handed to the lane and not yet sent ([`QUEUED`]); more are not let in ([`Ledger`]).
 const MAX_WAITING: usize = 4 * MAX_OUTGOING;
 
-/// What the lane holds until it is due.
+/// What the lane holds until it is due: no more than [`MAX_WAITING`], as the lane lets in.
 #[derive(Default)]
 struct Waiting(Vec<Timed>);
 
 impl Waiting {
-    /// Keeps `t` if there is room for it; a note's end or stop always. (Those come no faster than
-    /// the lane lets them in: [`Ledger`].)
     fn take(&mut self, t: Timed) {
-        if releases(t.message()) || self.0.len() < MAX_WAITING {
-            self.0.push(t);
-        }
+        self.0.push(t);
     }
 
     /// Sends what is due by `now`: in the order they are due, and those due at once in the order
@@ -145,17 +132,17 @@ impl Waiting {
 fn lane(port: &Port, timed: &Receiver<Timed>) {
     let mut waiting = Waiting::default();
     loop {
-        let next = waiting.send(Instant::now(), |t| send_to(port, Some(t.port), t.message()));
+        let next = waiting.send(Instant::now(), |t| {
+            send_to(port, Some(t.port), t.message());
+            taken();
+        });
         // Sending takes time: the wait is from after it.
         let next = match next {
             Some(due) => timed.recv_timeout(due.saturating_duration_since(Instant::now())),
             None => timed.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match next {
-            Ok(t) => {
-                taken();
-                waiting.take(t);
-            }
+            Ok(t) => waiting.take(t),
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
         }
@@ -206,7 +193,7 @@ impl Default for MidirOut {
         let started = std::thread::Builder::new().name("midi-sync".into()).spawn(move || sync(&shared, &rx, epoch));
         // The renderer's messages: one lane, for the first output made (the app makes one).
         if LANE.get().is_none() {
-            let (tx, rx) = mpsc::sync_channel(MAX_OUTGOING);
+            let (tx, rx) = mpsc::sync_channel(MAX_WAITING);
             let shared = port.clone();
             if std::thread::Builder::new().name("midi-out".into()).spawn(move || lane(&shared, &rx)).is_ok() {
                 let _ = LANE.set(tx);
@@ -321,12 +308,6 @@ mod tests {
         }
     }
 
-    fn timed(due: Instant, message: &[u8], port: u64) -> Timed {
-        let mut bytes = [0; 3];
-        bytes[..message.len()].copy_from_slice(message);
-        Timed { due, bytes, len: message.len(), port }
-    }
-
     #[test]
     fn a_full_queue_still_takes_the_end_of_every_note_and_stop() {
         // The lane fills with note ons (and the clock) that nothing drains: as many as it lets in.
@@ -338,27 +319,36 @@ mod tests {
         }
         let ons = ledger.owing.load(Ordering::Acquire);
         assert!(ons > 256 && queued < cap, "{ons} {queued}");
-        // Each of them still gets its note off, and then stop; a note off with no note on let in does not.
+        // Stopped again and again, with a restart refused between: the stops never take the room
+        // the note offs need.
+        for _ in 0..3 {
+            queued += usize::from(ledger.admit(queued, cap, &[0xFC]));
+            queued += usize::from(ledger.admit(queued, cap, &[0xFB]));
+        }
+        // Each of them still gets its note off; a note off with no note on let in does not.
         assert!(!ledger.admit(queued, cap, &[0x8F, 127, 0]));
         for i in (0..2 * cap).step_by(2).take(ons) {
             assert!(ledger.admit(queued, cap, &[0x80 | (i % 16) as u8, (i / 16 % 128) as u8, 0]), "note off {i}");
             queued += 1;
         }
+        // Never more let in than the lane holds (what waits for its time is counted until sent).
+        assert!(queued <= cap, "{queued}");
+    }
+
+    #[test]
+    fn a_device_started_since_the_last_stop_can_always_be_stopped() {
+        let (ledger, cap) = (Ledger::new(), 8);
+        let mut queued = 0;
+        queued += usize::from(ledger.admit(queued, cap, &[0x90, 60, 100]));
+        while ledger.admit(queued, cap, &[0xF8]) {
+            queued += 1;
+        }
         assert!(ledger.admit(queued, cap, &[0xFC]));
+        queued += 1;
+        // Nothing started since: a second stop is not needed, and the note off still fits.
+        assert!(!ledger.admit(queued, cap, &[0xFC]));
+        assert!(ledger.admit(queued, cap, &[0x80, 60, 0]));
         assert!(queued < cap);
-        // What waits for its time keeps every end too.
-        let now = Instant::now();
-        let mut waiting = Waiting::default();
-        for _ in 0..MAX_WAITING + 300 {
-            waiting.take(timed(now, &[0x90, 60, 100], 0));
-        }
-        for _ in 0..300 {
-            waiting.take(timed(now, &[0x80, 60, 0], 0));
-        }
-        waiting.take(timed(now, &[0xFC], 0));
-        let mut sent = Vec::new();
-        waiting.send(now, |t| sent.push(t.message().to_vec()));
-        assert_eq!(sent.iter().filter(|m| m[0] != 0x90).count(), 301);
     }
 
     #[test]

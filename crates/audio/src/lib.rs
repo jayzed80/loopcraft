@@ -1180,10 +1180,13 @@ impl Renderer {
 
     /// Hands over what the MIDI output is to send, in order, each `at` frames into the last
     /// [`Renderer::render`] (0 for what came between calls): a host that drains it after each call
-    /// sends each one that many frames after the block's own time. Never allocates.
+    /// sends each one that many frames after the block's own time. Like the metronome, each is
+    /// as late as the mix is ([`Renderer::latency`]), so it goes with the sound it plays along
+    /// with. Never allocates.
     pub fn drain_midi(&mut self, mut send: impl FnMut(&midiout::Outgoing)) {
         self.midi_out.drains = self.midi_out.drains.wrapping_add(1);
-        self.midi_out.out.iter().for_each(&mut send);
+        let late = u32::try_from(self.latency()).unwrap_or(u32::MAX);
+        self.midi_out.out.iter().for_each(|o| send(&midiout::Outgoing { at: o.at.saturating_add(late), ..*o }));
         self.midi_out.out.clear();
     }
 
@@ -2299,19 +2302,21 @@ impl Renderer {
             let left = stretch_end.map_or(usize::MAX, |e| (((e - self.pos) / tps).ceil() as usize).max(1));
             let n = (frames - frame).min(left);
             let t1 = self.pos + n as f64 * tps;
-            self.midi_out.moved(frame, n, self.pos, tps, stretch_end.unwrap_or(f64::INFINITY));
+            // A recording marker or a deferred jump plays through the frame that crosses it.
+            let plays_through = match stop {
+                Some((at, Some(i))) if at < t1 => match self.project.markers[i].kind {
+                    MarkerKind::Record => true,
+                    MarkerKind::Jump => self.project.jumps.next(&self.bars, at) > at,
+                    _ => false,
+                },
+                _ => false,
+            };
+            // So the sync may start on the sixteenth such a marker lies on; never on a loop's end.
+            let sync_end = if plays_through { end } else { stretch_end };
+            self.midi_out.moved(frame, n, self.pos, tps, sync_end.unwrap_or(f64::INFINITY));
             // The stretch's last frame can run past its end: what lies there belongs to after the wrap.
             let until = stretch_end.map_or(t1, |e| t1.min(e));
             if self.metronome {
-                // A recording marker or a deferred jump plays through the frame that crosses it.
-                let plays_through = match stop {
-                    Some((at, Some(i))) if at < t1 => match self.project.markers[i].kind {
-                        MarkerKind::Record => true,
-                        MarkerKind::Jump => self.project.jumps.next(&self.bars, at) > at,
-                        _ => false,
-                    },
-                    _ => false,
-                };
                 let click_end = if plays_through { end.map_or(t1, |e| t1.min(e)) } else { until };
                 self.click(self.pos, click_end, frame, tps, None);
             }

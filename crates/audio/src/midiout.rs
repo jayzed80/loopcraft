@@ -158,10 +158,11 @@ impl MidiOut {
         let gate = if gate.is_finite() { gate.max(0.0) } else { f64::INFINITY };
         let on = at as f64;
         let mut new = Held { channel, key, vel, on, off: on + gate, sent: false };
-        // A gate that ends inside the frame the same key starts again in is let go there, first.
+        // A gate that ends inside the frame the same key starts again in, or on the frame after it
+        // (the next note's frame worked out from a playhead a hair short), is let go there, first.
         for held in self.held.iter_mut().filter(|h| h.channel == channel && h.key == key) {
             let (first, next) = if held.on < on { (held, on) } else { (&mut new, held.on) };
-            if first.off < next + 1.0 && first.end() > next {
+            if first.off <= next + 1.0 + 1e-6 && first.end() > next {
                 first.off = next;
             }
         }

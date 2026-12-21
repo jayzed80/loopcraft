@@ -2,7 +2,7 @@
 //! frame, for a song at a set tempo rendered in blocks of any size.
 
 use super::*;
-use loopcraft_project::{Channel, Marker, Note, Plugin};
+use loopcraft_project::{Channel, EffectSlot, Marker, Note, Plugin, maximizer};
 
 const SR: u32 = 48_000;
 
@@ -103,6 +103,31 @@ fn a_key_struck_again_is_let_go_first_and_a_cut_note_ends_where_its_voice_does()
     assert!(off.is_some() && off == on, "{out:?}");
 }
 
+#[test]
+fn a_key_struck_again_a_few_blocks_on_is_let_go_first() {
+    // Rendered in blocks of 256, the playhead adds up a hair short of tick 24, and the next note's
+    // frame is worked out one early: its key is still let go before it is struck again.
+    let mut p = Project { tempo: 120.0, ..Project::default() };
+    p.patterns[0].notes.clear();
+    let ch = p.add_channel(Channel::default()).unwrap();
+    let id = p.channels[ch].id;
+    let note = |start| Note { key: 60, start, len: 24, vel: 1.0, ..Note::default() };
+    p.patterns[0].notes.insert(id, vec![note(0), note(24)]);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), SR as f32);
+    r.set_midi_out(true, false);
+    r.play();
+    let (mut out, mut done, mut block) = (Vec::new(), 0, vec![0.0; 2 * 256]);
+    while done < 10_000 {
+        r.render(&mut block);
+        r.drain_midi(|o| out.push((done + o.at as usize, o.message().to_vec())));
+        done += 256;
+    }
+    let ch = (ch % 16) as u8;
+    let off = out.iter().position(|(_, m)| *m == vec![0x80 | ch, 60, 0]);
+    let on = out.iter().rposition(|(_, m)| *m == vec![0x90 | ch, 60, 127]);
+    assert!(off.is_some() && on.is_some() && off < on && out[on.unwrap_or(0)].0 > 0, "{out:?}");
+}
+
 /// A song of a pattern (with a note held its whole length) and `marker`, playing from the top with
 /// the sync on, in one block of `frames`: what goes out, as (frame, message).
 fn marked(marker: Marker, frames: usize) -> Vec<(u32, Vec<u8>)> {
@@ -129,6 +154,53 @@ fn a_marker_stops_or_moves_the_sync_at_its_own_frame() {
     let out = marked(Marker { tick: 48, kind: MarkerKind::Jump, to: 192, ..Marker::default() }, 50_000);
     let after: Vec<_> = out.iter().filter(|(_, m)| m[0] != 0xF8).map(|(_, m)| m.clone()).collect();
     assert_eq!(after, [vec![0xFA], vec![0xFC], vec![0xF2, 8, 0], vec![0xFB]], "{out:?}");
+}
+
+#[test]
+fn the_sync_starts_on_the_sixteenth_a_marker_it_plays_through_lies_on() {
+    // At 130 BPM from tick 90, the stretch that reaches the recording marker at tick 96 runs a hair
+    // past it: the song position (sixteenth 4) and continue still go there, not a sixteenth later.
+    let mut p = Project { tempo: 130.0, markers: vec![Marker { tick: 96, kind: MarkerKind::Record, ..Marker::default() }], ..Project::default() };
+    let source = ClipSource::Pattern { index: 0 };
+    p.clips = vec![Clip { track: 0, start: 0, len: 4 * 384, offset: 0, source, muted: false, group: 0, audio: Default::default() }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), SR as f32);
+    r.mode = PlayMode::Song;
+    r.set_midi_out(false, true);
+    r.seek(90.0);
+    r.play();
+    r.render(&mut vec![0.0; 2 * 8192]);
+    let mut out = Vec::new();
+    r.drain_midi(|o| out.push((o.at, o.message().to_vec())));
+    let position = out.iter().find(|(_, m)| m[0] == 0xF2);
+    let tick = 96.0 - 90.0;
+    let frame = tick / (130.0 / 60.0 * 96.0) * f64::from(SR);
+    assert!(position.is_some_and(|(at, m)| *m == vec![0xF2, 4, 0] && (f64::from(*at) - frame).abs() <= 1.0), "{out:?}");
+}
+
+#[test]
+fn a_note_goes_out_as_late_as_the_mix_that_looks_ahead_plays_it() {
+    let first_on = |ahead: bool| {
+        let mut p = Project { tempo: 120.0, ..Project::default() };
+        p.patterns[0].notes.clear();
+        let ch = p.add_channel(Channel::default()).unwrap();
+        let id = p.channels[ch].id;
+        p.patterns[0].notes.insert(id, vec![Note { key: 60, start: 3, len: 24, vel: 1.0, ..Note::default() }]);
+        if ahead {
+            let plugin =
+                super::tests_more::plugin_with(PluginKind::Maximizer, &[(maximizer::GAIN, 0.0), (maximizer::CEILING, 0.0), (maximizer::LOOKAHEAD, 5.0)]);
+            p.mixer[0].effects = vec![EffectSlot { plugin, ..Default::default() }];
+        }
+        let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), SR as f32);
+        r.set_midi_out(true, false);
+        r.play();
+        r.render(&mut vec![0.0; 2 * 2048]);
+        let mut on = None;
+        r.drain_midi(|o| on = on.or((o.bytes[0] & 0xF0 == 0x90).then_some(o.at as usize)));
+        (on, r.latency())
+    };
+    let ((plain, none), (late, latency)) = (first_on(false), first_on(true));
+    assert!(none == 0 && latency > 0, "{latency}");
+    assert!(plain.is_some() && late == plain.map(|at| at + latency), "{plain:?} {late:?} {latency}");
 }
 
 #[test]
