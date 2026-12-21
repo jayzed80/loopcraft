@@ -21,6 +21,7 @@ pub const COMMANDS: &[Command] = &[
         // Recovered work has never been saved anywhere the user chose, and its copy is still on disk.
         s.dirty = true;
         s.autosaved = Some(s.revision);
+        s.autosave_mark = path().and_then(|p| crate::read_file(p).ok()).map(|b| fingerprint(&b));
         Ok(json!({"warnings": warnings}))
     })),
     cmd("file.discardRecovery", "Discard recovered work", "", "", "", |_, _| {
@@ -61,6 +62,14 @@ pub fn recovery() -> Option<Project> {
     serde_json::from_slice(&crate::read_file(path()?).ok()?).ok()
 }
 
+/// Tells one recovery copy from another written to the same file.
+fn fingerprint(bytes: &[u8]) -> u64 {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut hasher = DefaultHasher::new();
+    hasher.write(bytes);
+    hasher.finish()
+}
+
 /// Removes the recovery copy (after a save, on a clean exit, or when the user declines it).
 pub fn clear() {
     if let Some(path) = path() {
@@ -70,9 +79,11 @@ pub fn clear() {
 }
 
 impl Session {
-    /// Removes this session's recovery copy, if it wrote or adopted one.
+    /// Removes this session's recovery copy, if it wrote or adopted one and the shared file still
+    /// holds it rather than another session's later copy.
     pub(crate) fn clear_autosave(&mut self) {
-        if self.autosaved.take().is_some() {
+        let mark = self.autosave_mark.take();
+        if self.autosaved.take().is_some() && mark.is_some() && mark == path().and_then(|p| crate::read_file(p).ok()).map(|b| fingerprint(&b)) {
             clear();
         }
     }
@@ -92,6 +103,7 @@ impl Session {
         let json = serde_json::to_vec(&*self.project).map_err(|e| Error::Io(e.to_string()))?;
         craft_atomic::atomic_write(&path, &json).map_err(io)?;
         self.autosaved = Some(self.revision);
+        self.autosave_mark = Some(fingerprint(&json));
         // A named project also keeps each changed copy among its backups, stamped with the time it
         // is written there. From the bytes in hand: another session may replace the shared file.
         if let Some(project) = &self.path
@@ -153,6 +165,16 @@ mod tests {
         assert!(s.autosave().unwrap());
         s.execute("file.recover", &json!({})).unwrap();
         assert_eq!(recovery().unwrap().tempo, 96.0);
+        clear();
+
+        // Another session's later copy of the shared file outlives this session's new project.
+        let (mut a, mut b) = (Session::default(), Session::default());
+        a.execute("transport.tempo", &json!({"bpm": 95})).unwrap();
+        assert!(a.autosave().unwrap());
+        b.execute("transport.tempo", &json!({"bpm": 94})).unwrap();
+        assert!(b.autosave().unwrap());
+        a.execute("file.new", &json!({})).unwrap();
+        assert_eq!(recovery().unwrap().tempo, 94.0, "another session's recovery copy was removed");
         clear();
 
         std::fs::write(dir.join("autosave.loopproj"), b"{ damaged").unwrap();
