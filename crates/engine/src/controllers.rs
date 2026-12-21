@@ -215,6 +215,8 @@ pub(crate) fn target_of(s: &Session, id: &str, p: &Value) -> Option<Target> {
             let channel = channel()?;
             Target::ChannelParam { channel: channel.id, param: param_index(channel.plugin.kind, p)? }
         }
+        // A preset chosen from the SoundFont Player's list turns its Preset knob.
+        "soundfont.preset" => Target::ChannelParam { channel: channel()?.id, param: loopcraft_project::soundfont::PRESET },
         "mixer.set" if set("volume") => Target::InsertVolume { insert: insert()? },
         "mixer.set" if set("pan") => Target::InsertPan { insert: insert()? },
         "mixer.effect" => {

@@ -158,6 +158,34 @@ mod tests {
     }
 
     #[test]
+    fn a_preset_chosen_while_recording_automation_writes_the_preset_lane() {
+        let mut s = session();
+        let ch = s.channel;
+        for (id, p) in [
+            ("playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0})),
+            ("playlist.setClip", json!({"clip": 0, "len": 4 * 384})),
+            ("transport.mode", json!({"mode": "song"})),
+            ("options.recordAutomation", json!({})),
+            ("transport.record", json!({"on": true})),
+            ("transport.play", json!({})),
+        ] {
+            s.execute(id, &p).unwrap();
+        }
+        let mut block = vec![0.0f32; 2 * 4800];
+        (0..4).for_each(|_| s.with_renderer(|r| r.render(&mut block)));
+        let (steps, automation) = (s.history().0.len(), s.project.automation.clone());
+        s.execute("soundfont.preset", &json!({"name": "Marimba"})).unwrap();
+        let target = loopcraft_project::Target::ChannelParam { channel: s.project.channels[ch].id, param: soundfont::PRESET };
+        // It is the last tweaked parameter, and the pass wrote its lane.
+        assert_eq!(s.controllers.last_tweaked.as_ref().map(|t| &t.target), Some(&target));
+        assert!(s.project.automation.iter().any(|clip| clip.target == target), "no Preset lane");
+        assert_eq!(s.history().0.len(), steps + 1);
+        // One undo takes back the preset and its curve.
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!((s.project.channels[ch].plugin.get(soundfont::PRESET), &s.project.automation), (0.0, &automation));
+    }
+
+    #[test]
     fn bad_requests_are_refused_and_change_nothing() {
         let mut s = session();
         let before = s.project.clone();
