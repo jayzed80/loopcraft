@@ -2,7 +2,7 @@
 //! frame, for a song at a set tempo rendered in blocks of any size.
 
 use super::*;
-use loopcraft_project::{Channel, Note};
+use loopcraft_project::{Channel, Marker, Note, Plugin};
 
 const SR: u32 = 48_000;
 
@@ -66,6 +66,100 @@ fn notes_and_clock_go_out_at_their_frame_not_the_blocks() {
     let (out, other) = (same(&out), same(&other));
     assert_eq!(out.len(), other.len());
     assert!(out.iter().zip(&other).all(|(a, b)| a.1 == b.1 && a.0.abs_diff(b.0) <= 1), "{out:?}\n{other:?}");
+}
+
+/// What a pattern of `notes` on one channel (set up by `set`) sends in its first beat, in one
+/// block, as (frame, message), and the MIDI channel.
+fn beat(notes: Vec<Note>, set: impl Fn(&mut Channel)) -> (Vec<(u32, Vec<u8>)>, u8) {
+    let mut p = Project { tempo: 120.0, ..Project::default() };
+    p.patterns[0].notes.clear();
+    let mut channel = Channel { plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() };
+    set(&mut channel);
+    let ch = p.add_channel(channel).unwrap();
+    let id = p.channels[ch].id;
+    p.patterns[0].notes.insert(id, notes);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), SR as f32);
+    r.set_midi_out(true, false);
+    r.play();
+    r.render(&mut vec![0.0; 2 * 96 * 250]);
+    let mut out = Vec::new();
+    r.drain_midi(|o| out.push((o.at, o.message().to_vec())));
+    (out, (ch % 16) as u8)
+}
+
+#[test]
+fn a_key_struck_again_is_let_go_first_and_a_cut_note_ends_where_its_voice_does() {
+    let note = |key, start, len| Note { key, start, len, vel: 1.0, ..Note::default() };
+    let (out, ch) = beat(vec![note(60, 0, 24), note(60, 24, 24)], |_| {});
+    let at = |m: Vec<u8>| out.iter().position(|(_, sent)| *sent == m);
+    let (off, on) = (at(vec![0x80 | ch, 60, 0]), out.iter().rposition(|(_, m)| *m == vec![0x90 | ch, 60, 127]));
+    assert!(off.is_some() && on.is_some() && off < on && out[off.unwrap()].0 == out[on.unwrap()].0, "{out:?}");
+    // On a mono channel the next note cuts the long one off at its own frame (tick 24), not at its end.
+    let (out, ch) = beat(vec![note(60, 0, 96), note(64, 24, 24)], |c| {
+        c.settings.set("mono", 1.0);
+    });
+    let off = out.iter().find(|(_, m)| *m == vec![0x80 | ch, 60, 0]).map(|(at, _)| *at);
+    let on = out.iter().find(|(_, m)| *m == vec![0x90 | ch, 64, 127]).map(|(at, _)| *at);
+    assert!(off.is_some() && off == on, "{out:?}");
+}
+
+/// A song of a pattern (with a note held its whole length) and `marker`, playing from the top with
+/// the sync on, in one block of `frames`: what goes out, as (frame, message).
+fn marked(marker: Marker, frames: usize) -> Vec<(u32, Vec<u8>)> {
+    let mut p = Project { tempo: 120.0, markers: vec![marker], ..Project::default() };
+    let source = ClipSource::Pattern { index: 0 };
+    p.clips = vec![Clip { track: 0, start: 0, len: 4 * 384, offset: 0, source, muted: false, group: 0, audio: Default::default() }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), SR as f32);
+    r.mode = PlayMode::Song;
+    r.set_midi_out(false, true);
+    r.play();
+    r.render(&mut vec![0.0; 2 * frames]);
+    let mut out = Vec::new();
+    r.drain_midi(|o| out.push((o.at, o.message().to_vec())));
+    out
+}
+
+#[test]
+fn a_marker_stops_or_moves_the_sync_at_its_own_frame() {
+    // A stop at tick 48 (frame 12000): every clock before it goes first, and the stop goes there.
+    let out = marked(Marker { tick: 48, kind: MarkerKind::Stop, ..Marker::default() }, 16_384);
+    let stop = out.iter().position(|(_, m)| *m == vec![0xFC]).unwrap_or(0);
+    assert!(stop > 0 && out[stop].0.abs_diff(12_000) <= 1 && out[..stop].iter().all(|(_, m)| *m == vec![0xF8] || *m == vec![0xFA]), "{out:?}");
+    // A jump there to tick 192: stopped where it jumps, then the new place (sixteenth 8) and continue.
+    let out = marked(Marker { tick: 48, kind: MarkerKind::Jump, to: 192, ..Marker::default() }, 50_000);
+    let after: Vec<_> = out.iter().filter(|(_, m)| m[0] != 0xF8).map(|(_, m)| m.clone()).collect();
+    assert_eq!(after, [vec![0xFA], vec![0xFC], vec![0xF2, 8, 0], vec![0xFB]], "{out:?}");
+}
+
+#[test]
+fn what_is_noted_between_two_audio_callbacks_waits_for_the_next() {
+    let mut p = Project { tempo: 120.0, ..Project::default() };
+    let ch = p.add_channel(Channel::default()).unwrap();
+    let id = p.channels[ch].id;
+    p.patterns[0].notes.insert(id, vec![Note { key: 60, start: 0, len: 96, vel: 1.0, ..Note::default() }]);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), SR as f32);
+    r.set_midi_out(true, true);
+    r.play();
+    r.render(&mut vec![0.0; 512]);
+    r.drain_midi(|_| {});
+    // Stopped between callbacks: the frontend's look finds nothing to send at once.
+    r.stop();
+    let mut now = Vec::new();
+    r.drain_midi_unheard(|o| now.push(o.message().to_vec()));
+    assert!(now.is_empty(), "{now:?}");
+    r.render(&mut vec![0.0; 512]);
+    let mut timed = Vec::new();
+    r.drain_midi(|o| timed.push(o.message().to_vec()));
+    assert!(timed.contains(&vec![0x80 | (ch % 16) as u8, 60, 0]) && timed.contains(&vec![0xFC]), "{timed:?}");
+    // With no callback since (the device gone), the next look sends what is noted.
+    r.set_midi_out(true, false);
+    r.drain_midi_unheard(|_| {});
+    r.seek(0.0);
+    r.play();
+    r.render(&mut vec![0.0; 512]);
+    let mut late = Vec::new();
+    r.drain_midi_unheard(|o| late.push(o.message().to_vec()));
+    assert!(late.contains(&vec![0x90 | (ch % 16) as u8, 60, 127]), "{late:?}");
 }
 
 #[test]

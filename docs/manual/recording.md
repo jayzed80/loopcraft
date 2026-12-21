@@ -220,9 +220,11 @@ forgets them.
 
 **Options ▸ MIDI settings** also picks an output port. **Options ▸ Enable MIDI output** sends the
 notes there, and **Options ▸ Enable MIDI master sync** sends clock, start, continue, stop and the
-song position: on Play, and when you move the playhead while it plays, a song position and a
-continue (a start, from the top) go out at the next sixteenth note, then the clock, 24 to the
-quarter note, through loops without a gap. The notes and the clock are placed by the audio
+song position: on Play, and when you move the playhead while it plays (or a jump or skip marker
+moves it, after a stop at the marker's sample), a song position and a continue (a start, from
+the top) go out at the next sixteenth note, then the clock, 24 to the quarter note, through loops
+without a gap. A note ends where its sound does, also when a cut group or the polyphony limit
+cuts it short; a note that ends where the next one on its key starts is let go first. The notes and the clock are placed by the audio
 engine at the exact sample they fall on, not at the start of the audio buffer they are in, and
 leave as that sample is heard: the app holds each one until its moment (the MIDI library it uses
 takes no timestamps, so the system's timer decides how close: well under a millisecond on Linux
@@ -251,6 +253,6 @@ It listens on the MIDI inputs switched on in the settings.
   to a frame late. Controller knobs, and a linked pedal or wheel, are handled by
   [controller links](automation.md#midi-controller-links).
 - A VST3 instrument is not handed channel pressure or the pitch wheel.
-- MIDI output notes are the song's: notes you play live are not sent on. A stop marker or a jump
-  ends the sounding notes at the start of the audio buffer it falls in, not at its sample.
+- MIDI output notes are the song's: notes you play live are not sent on. When the output queue
+  is full, note starts and clock ticks are dropped first; a note's end and stop are kept.
 - A song position is not sent while stopped: it goes with the continue when the song plays.

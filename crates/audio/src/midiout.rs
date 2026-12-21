@@ -39,13 +39,25 @@ impl Outgoing {
     }
 }
 
-/// A note sent and not ended yet: its MIDI channel and key, and the frame it ends at, from the
-/// start of the block being rendered.
+/// A note started and not ended yet: its MIDI channel, key and velocity, the frames it starts and
+/// ends at, from the start of the block being rendered, and whether its note on went out. A note
+/// on goes out with the block its frame falls in, so one a stop cancels first is never sent.
 #[derive(Clone, Copy, Debug)]
 struct Held {
     channel: u8,
     key: u8,
+    vel: u8,
+    on: f64,
     off: f64,
+    sent: bool,
+}
+
+impl Held {
+    /// The frame its note off goes at: the renderer holds a voice through the frame its gate ends
+    /// inside, and lets it go on the next; never before the frame after its note on.
+    fn end(&self) -> f64 {
+        (self.off - 1e-6).ceil().max(self.on.floor() + 1.0)
+    }
 }
 
 /// The renderer's MIDI output: what is switched on, what sounds, and where the sync is.
@@ -67,8 +79,16 @@ pub(crate) struct MidiOut {
     waiting: Option<f64>,
     /// Ticks played since the last clock, while the clock goes out.
     since: f64,
+    /// The song tick the last stretch played up to: one that starts before it moved back (a wrap).
+    reached: f64,
     /// Ticks to the quarter note.
     ppq: f64,
+    /// The frame of the block where the song stops or moves, while a marker acts there; 0 else.
+    pub now: f64,
+    /// How many times a host draining after each render took the messages ([`crate::Renderer::drain_midi`]).
+    pub drains: u64,
+    /// [`MidiOut::drains`] as it was when last looked at for the messages no audio callback took.
+    pub seen: u64,
 }
 
 impl MidiOut {
@@ -83,13 +103,27 @@ impl MidiOut {
             rolling: false,
             waiting: None,
             since: 0.0,
+            reached: 0.0,
             ppq: f64::from(ppq.max(1)),
+            now: 0.0,
+            drains: 0,
+            seen: 0,
         }
     }
 
     /// Notes `message` at frame `at` of the block, after what is already noted at or before it.
     /// Dropped when the list is full, or (`room`) has less than its spare room left.
     fn push(&mut self, at: f64, message: &[u8], room: usize) -> bool {
+        self.place(at, message, room, false)
+    }
+
+    /// A note off at frame `at`: before what else is noted at that frame, so a key struck again
+    /// there is let go first.
+    fn release_key(&mut self, at: f64, channel: u8, key: u8) {
+        self.place(at, &[0x80 | channel, key, 0], 0, true);
+    }
+
+    fn place(&mut self, at: f64, message: &[u8], room: usize, first: bool) -> bool {
         if self.out.len() + room >= MAX_OUTGOING || message.is_empty() {
             return false;
         }
@@ -100,7 +134,9 @@ impl MidiOut {
         let mut bytes = [0; 3];
         let len = message.len().min(3);
         bytes[..len].copy_from_slice(&message[..len]);
-        let place = self.out.partition_point(|o| o.at <= at);
+        // (Between calls nothing goes before what is still to be drained.)
+        let first = first && self.rendering;
+        let place = self.out.partition_point(|o| o.at < at || (o.at == at && !first));
         self.out.insert(place, Outgoing { at, bytes, len: len as u8 });
         true
     }
@@ -113,32 +149,65 @@ impl MidiOut {
         }
         let (channel, key) = ((channel % 16) as u8, key.min(127));
         let vel = if vel.is_finite() { (vel * 127.0).round().clamp(1.0, 127.0) as u8 } else { 100 };
-        if self.push(at as f64, &[0x90 | channel, key, vel], SPARE + self.held.len()) {
-            let gate = if gate.is_finite() { gate.max(0.0) } else { f64::INFINITY };
-            self.held.push(Held { channel, key, off: at as f64 + gate });
+        let gate = if gate.is_finite() { gate.max(0.0) } else { f64::INFINITY };
+        let on = at as f64;
+        self.held.push(Held { channel, key, vel, on, off: on + gate, sent: false });
+    }
+
+    /// The note of rack channel `channel` and `key` that sounds at frame `at` is cut off there:
+    /// the renderer choked its voice (a cut group, the polyphony limit).
+    pub fn cut(&mut self, channel: usize, key: u8, at: f64) {
+        let channel = (channel % 16) as u8;
+        let sounding = self.held.iter_mut().filter(|h| h.channel == channel && h.key == key && h.on < at && h.off > at);
+        if let Some(held) = sounding.min_by(|a, b| a.on.total_cmp(&b.on)) {
+            held.off = at;
         }
     }
 
-    /// The notes that end inside a block of `frames` go; the rest are moved on by it.
+    /// The notes that start inside a block of `frames` go out, and those that end inside it; the
+    /// rest are moved on by it. At a frame where one note ends and another starts, the end goes first.
     pub fn ended(&mut self, frames: usize) {
         let block = frames as f64;
         let mut i = 0;
         while let Some(&held) = self.held.get(i) {
-            if held.off < block {
-                self.push(held.off, &[0x80 | held.channel, held.key, 0], 0);
+            if held.sent && held.end() < block {
+                self.release_key(held.end(), held.channel, held.key);
                 self.held.swap_remove(i);
             } else {
-                self.held[i].off -= block;
                 i += 1;
             }
+        }
+        let mut sent = self.held.iter().filter(|h| h.sent).count();
+        let mut i = 0;
+        while let Some(&held) = self.held.get(i) {
+            if !held.sent && held.on < block {
+                // A note on is only sent with room kept for its note off.
+                if !self.push(held.on, &[0x90 | held.channel, held.key, held.vel], SPARE + sent) {
+                    self.held.swap_remove(i);
+                    continue;
+                }
+                if held.end() < block {
+                    self.release_key(held.end(), held.channel, held.key);
+                    self.held.swap_remove(i);
+                    continue;
+                }
+                self.held[i].sent = true;
+                sent += 1;
+            }
+            i += 1;
+        }
+        for held in &mut self.held {
+            held.on -= block;
+            held.off -= block;
         }
     }
 
     /// A tempo change: what is left of each note is as many ticks as before (`by` the old ticks a
     /// frame over the new).
     pub fn stretch(&mut self, by: f64) {
-        for held in self.held.iter_mut().filter(|h| h.off.is_finite() && h.off > 0.0) {
-            held.off *= by;
+        for held in self.held.iter_mut().filter(|h| h.off.is_finite()) {
+            let from = held.on.max(0.0);
+            held.off = from + (held.off - from).max(0.0) * by;
         }
     }
 
@@ -148,10 +217,18 @@ impl MidiOut {
         self.halt(at);
     }
 
-    /// Every note ends now.
+    /// Every note ends at frame `at`: one that started before it in this block goes out first; one
+    /// still to start is never sent.
     pub fn silence(&mut self, at: f64) {
         while let Some(held) = self.held.pop() {
-            self.push(at, &[0x80 | held.channel, held.key, 0], 0);
+            if !held.sent && held.on < at && self.rendering {
+                if !self.push(held.on, &[0x90 | held.channel, held.key, held.vel], SPARE + self.held.len()) {
+                    continue;
+                }
+            } else if !held.sent {
+                continue;
+            }
+            self.release_key(at.max(held.on.floor() + 1.0).max(0.0), held.channel, held.key);
         }
     }
 
@@ -180,10 +257,12 @@ impl MidiOut {
             self.waiting = Some((pos / sixteenth - 1e-6).ceil().max(0.0) * sixteenth);
         }
         let ticks = n as f64 * tps;
+        let moved_back = pos < self.reached - 1e-6;
+        self.reached = pos + ticks;
         let mut from = 0.0;
         if let Some(at) = self.waiting {
-            // A song that wrapped before reaching it goes on from where it landed.
-            let at = if at < pos - 1e-6 { (pos / sixteenth - 1e-6).ceil().max(0.0) * sixteenth } else { at };
+            // A song that wrapped (or was moved past it) before reaching it goes on from where it landed.
+            let at = if at < pos - 1e-6 || moved_back { (pos / sixteenth - 1e-6).ceil().max(0.0) * sixteenth } else { at };
             if at - pos >= ticks {
                 self.waiting = Some(at);
                 return;
@@ -226,14 +305,14 @@ mod tests {
         m.note(0, 200, f32::NAN, 2, f64::INFINITY);
         m.ended(8);
         let sent: Vec<_> = m.out.iter().map(|o| (o.at, o.message().to_vec())).collect();
-        assert_eq!(sent, [(2, vec![0x90, 127, 100]), (10, vec![0x91, 60, 127])]);
-        // Ended in the next block, 7 frames into it; the held one only at the stop.
+        assert_eq!(sent, [(2, vec![0x90, 127, 100])]);
+        // The other starts and ends in the next block, 2 and 7 frames into it; the held one only at the stop.
         m.out.clear();
         m.base = 100;
         m.ended(8);
         m.release(3.0);
         let sent: Vec<_> = m.out.iter().map(|o| (o.at, o.message().to_vec())).collect();
-        assert_eq!(sent, [(103, vec![0x80, 127, 0]), (107, vec![0x81, 60, 0])]);
+        assert_eq!(sent, [(102, vec![0x91, 60, 127]), (103, vec![0x80, 127, 0]), (107, vec![0x81, 60, 0])]);
         // Bounded: a song too busy to drain drops notes, never a note's end.
         m.out.clear();
         for i in 0..3000 {
@@ -245,6 +324,35 @@ mod tests {
         let ons = m.out.iter().filter(|o| o.bytes[0] == 0x90).count();
         let offs = m.out.iter().filter(|o| o.bytes[0] == 0x80).count();
         assert_eq!((ons, offs, m.held.len()), (offs, ons, 0));
+    }
+
+    #[test]
+    fn a_note_goes_out_with_the_block_it_starts_in_and_ends_on_the_frame_after_its_gate() {
+        let mut m = MidiOut::new(96);
+        m.rendering = true;
+        m.notes = true;
+        // An echo three blocks ahead: nothing goes out until its block, and a stop before it sends nothing.
+        m.note(0, 60, 1.0, 1000, 100.0);
+        m.ended(256);
+        m.release(0.0);
+        m.ended(256);
+        assert!(m.out.is_empty(), "{:?}", m.out);
+        // Held 10.5 frames, its voice sounds through frame 10: the note off goes at 11.
+        m.note(0, 62, 1.0, 0, 10.5);
+        m.ended(256);
+        assert_eq!(m.out.iter().map(|o| o.at).collect::<Vec<_>>(), [0, 11]);
+    }
+
+    #[test]
+    fn the_clock_starts_after_a_wrap_where_the_loop_comes_round() {
+        let mut m = MidiOut::new(96);
+        m.rendering = true;
+        m.sync = true;
+        // Played from tick 90 in a loop of 0..96: the next sixteenth is the loop's end, never reached.
+        m.moved(0, 60, 90.0, 0.1);
+        assert!(m.out.is_empty());
+        m.moved(60, 100, 0.0, 0.1);
+        assert_eq!(m.out.first().map(|o| (o.at, o.bytes[0])), Some((60, START)));
     }
 
     #[test]

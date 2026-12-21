@@ -1161,7 +1161,7 @@ impl Renderer {
             p.started
         });
         self.gates.clear();
-        self.midi_out.release(0.0);
+        self.midi_out.release(self.midi_out.now);
     }
 
     /// What goes to a MIDI output port ([`midiout`]): the notes the song starts and ends, and the
@@ -1182,6 +1182,20 @@ impl Renderer {
     /// [`Renderer::render`] (0 for what came between calls): a host that drains it after each call
     /// sends each one that many frames after the block's own time. Never allocates.
     pub fn drain_midi(&mut self, mut send: impl FnMut(&midiout::Outgoing)) {
+        self.midi_out.drains = self.midi_out.drains.wrapping_add(1);
+        self.midi_out.out.iter().for_each(&mut send);
+        self.midi_out.out.clear();
+    }
+
+    /// Hands over what the MIDI output is to send when no host drains it after each render (no
+    /// audio callback: a headless run, the audio device gone), to be sent at once; nothing while
+    /// one has drained since the last look, so what a command noted between two callbacks waits
+    /// for the next one, in its place after what the output still holds.
+    pub fn drain_midi_unheard(&mut self, mut send: impl FnMut(&midiout::Outgoing)) {
+        if self.midi_out.drains != self.midi_out.seen {
+            self.midi_out.seen = self.midi_out.drains;
+            return;
+        }
         self.midi_out.out.iter().for_each(&mut send);
         self.midi_out.out.clear();
     }
@@ -1474,6 +1488,10 @@ impl Renderer {
             }
         }
         self.refresh_audio = true;
+        // The devices that follow the clock are stopped there, and told the new place at its next sixteenth.
+        if to.max(0.0) != at {
+            self.midi_out.halt(self.midi_out.now);
+        }
         self.move_playhead(self.pos, to.max(0.0), false);
     }
 
@@ -1816,6 +1834,9 @@ impl Renderer {
             // (One that started before, in this block or one before it, not with it.)
             if (v.delay < at || v.started_before()) && channel::cuts(channels, e.channel, v.channel) {
                 v.choke(at);
+                if v.played.is_none() {
+                    self.midi_out.cut(v.channel, v.key, at as f64);
+                }
                 cut_gate(&mut self.gates, v);
                 cut_taken(&mut self.handoffs, v.id, frame);
             } else if v.delay > at && channel::cuts(channels, v.channel, e.channel) {
@@ -1826,6 +1847,9 @@ impl Renderer {
         let over = (self.voices.iter_mut().filter(held).count() + 1).saturating_sub(max);
         for v in self.voices.iter_mut().filter(held).take(if max > 0 { over } else { 0 }) {
             v.choke(at);
+            if v.played.is_none() {
+                self.midi_out.cut(v.channel, v.key, at as f64);
+            }
             cut_gate(&mut self.gates, v);
             cut_taken(&mut self.handoffs, v.id, frame);
         }
@@ -1846,6 +1870,10 @@ impl Renderer {
         let Some(ch) = channels.get(e.channel) else { return false };
         let s = &ch.settings;
         let frames = f64::from(s.porta()) / 1000.0 * f64::from(self.sample_rate);
+        // A waiting note that cuts it off ends its MIDI note there too.
+        if let Some(cut) = cut.filter(|_| played.is_none()) {
+            self.midi_out.cut(e.channel, e.key, cut as f64);
+        }
         if let Some(v) = self.spawn(channels, e.channel, e.key, e.vel, e.pan, at, gate, 0.0, None) {
             if e.fine != 0.0 {
                 v.tune(e.fine);
@@ -2302,7 +2330,10 @@ impl Renderer {
                 // A pause or stop lets every note go: for the Envelope Controllers, where the
                 // marker is. What started before it in this block stays heard.
                 let gates = std::mem::take(&mut self.gates);
+                // What it stops or moves goes to the MIDI output at its frame.
+                self.midi_out.now = frame as f64;
                 self.act(at, marker);
+                self.midi_out.now = 0.0;
                 let cut = frame as f64;
                 self.gates = gates;
                 if !self.playing {
