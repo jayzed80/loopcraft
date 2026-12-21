@@ -18,8 +18,9 @@ LoopCraft, pick one of its parameters under **Automate a parameter…** instead.
 parameters the plugin lets a host automate, and fills in once the plugin has loaded. The clip starts
 flat at the parameter's default, and its curve spans the parameter's whole range.
 
-The clip appears on the first free playlist track, as long as the song, flat at the control's
-present value. It is also listed under the patterns at the left of the playlist, from where you can
+The clip appears in the playlist on the first unlocked track that plays (neither it nor its track group is muted; a soloed track plays even when its group is muted) and has no
+clips, else the first unlocked track that plays, else the first unlocked track with no clips, else
+the first unlocked track. It is as long as the song, flat at the control's present value. It is also listed under the patterns at the left of the playlist, from where you can
 place it again; right-click it there to delete it.
 
 **Add ▸ Automation for last tweaked parameter** does the same for whatever you moved last.
@@ -53,7 +54,7 @@ The point menu:
 | Mode | The shape of the stretch after this point: **Single curve**, **Hold** (stays until the next point), **Smooth**, **Half sine**, **Stairs**, **Pulse** |
 | Steps | How many stairs or pulses |
 | Reset tension | Straightens the stretch |
-| Type in value… | Sets the point's level in the target's own units: "-6 dB", "50% left", "138 BPM", "on" |
+| Type in value… | Sets the point's level in the target's own units: "-6 dB", "50% left", "138 BPM", "on", or a choice by its name ("High pass", "4 bars"): whatever the point's read-out shows |
 | Copy value, Paste value | |
 | Delete | |
 
@@ -90,8 +91,16 @@ for the curve at full size.
 - **Snap**: points land on the grid of the toolbar's snap setting.
 - **Slide**: dragging a point takes every point after it along, keeping their spacing and levels.
   The switch also applies when you drag a single point with Select or in the Playlist.
-  Full-length Playlist clips follow the end of the curve. Trimmed clips keep their length.
 - The scale at the left reads in the target's units.
+
+Full-length Playlist clips follow the end of the curve when you slide points, move a selection,
+draw, paste or stretch time. Moving a selection and pasting work this way even with Slide off.
+When the level jumps at the last tick (Hold, Stairs or points sharing a tick), the clip leaves
+one step for that level to play, even if you drag the point straight up or down with Slide off.
+A full-length clip lasts at least one bar. Inside that bar overlapping clips keep their usual
+order. In the extra time added for a jump, the next clip on the same control takes over.
+Mute it or move it away to hear the last level again.
+Trimmed clips and clips that start partway through the curve keep their length.
 
 Along the bottom: **Simplify** (drops points a straight line already covers, within the tolerance in
 the box beside Paste), **Flip vertically**, **Flip horizontally**, **Copy**, **Paste** (after the
@@ -120,7 +129,8 @@ the export, the random shape included.
 
 1. Switch on **Options ▸ Record automation**.
 2. Arm **Record** and play the song.
-3. Move a fader or knob.
+3. Move a fader or knob. With **Remote control** on, you can also move a MIDI controller
+   [linked to that parameter](#midi-controller-links).
 
 The move is written as a curve for that parameter, thinned to a point a sixteenth, in a new clip if
 the parameter had none. The whole pass is one undo step.
@@ -142,7 +152,8 @@ controller. From then on that controller moves the parameter. The hint bar says 
   move their parameter instead of holding or bending the notes; unlinked, they keep playing the
   selected channel.
 
-Links are saved with the project. Controller moves are not undo steps.
+Links are saved with the project. Ordinary controller moves stay outside the undo history.
+Moves recorded as automation belong to the pass's single undo step.
 
 ## Known limits
 
@@ -158,5 +169,5 @@ Links are saved with the project. Controller moves are not undo steps.
 - A [Peak Controller](effects.md#peak-controller) and an [Envelope Controller](effects.md#envelope-controller)
   are effects: each drives one control, from the level of its mixer track or from an envelope its
   notes start.
-- Recording automation was checked with a standing playhead only; controller links were checked
-  with simulated controller messages, not hardware.
+- Controller recording was checked during song playback with simulated MIDI messages. Testing
+  with a hardware controller is still pending.

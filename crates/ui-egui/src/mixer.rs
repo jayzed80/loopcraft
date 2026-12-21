@@ -123,7 +123,15 @@ pub(crate) fn menu<const N: usize>(
     resp.context_menu(|ui| {
         let menu = format!("{id}.menu");
         for (label, command, params) in items() {
-            if widgets::menu_item(app, ui, &menu, &widgets::menu_id(label), label, true) {
+            let item = widgets::menu_id(label);
+            let label = if command == "transport.halfSpeed" && app.session.half_speed_suspended().is_some() {
+                "Half speed (suspended while audio recording is armed)"
+            } else {
+                label
+            };
+            // A switch is ticked while it is on.
+            let row = widgets::MenuRow::new(label).mark(app.session.checked(command).map_or(widgets::Mark::None, widgets::Mark::Tick));
+            if widgets::menu_entry(app, ui, &menu, &item, label, row, true) {
                 picked = Some((command, params));
             }
         }

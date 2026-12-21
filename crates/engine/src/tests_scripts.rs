@@ -330,3 +330,22 @@ fn the_manual_examples_run() {
     }
     let _ = std::fs::remove_dir_all(folder);
 }
+
+#[test]
+fn a_script_that_undoes_starts_new_steps_after_an_earlier_drag() {
+    // A drag made by hand before the script does not swallow the script's edit with the same key.
+    let mut s = Session::default();
+    let first = s.project.tempo;
+    command(&mut s, "transport.tempo", json!({"bpm": 100, "drag": "tempo"}));
+    run(&mut s, "edit.undo\ntransport.tempo {\"bpm\": 110, \"drag\": \"tempo\"}");
+    command(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.project.tempo, first);
+    command(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.project.tempo, 110.0);
+    // Edits after a scripted undo are each undone on their own.
+    run(&mut s, "edit.undo\ntransport.tempo {\"bpm\": 120}\ntransport.tempo {\"bpm\": 130}");
+    command(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.project.tempo, 120.0);
+    command(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.project.tempo, first);
+}

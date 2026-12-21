@@ -137,8 +137,18 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
 /// Moves the notes by `across` grids and `up` semitones, all of them or none: a note that would
 /// leave the grid keeps them all where they are (`moved` false).
 fn nudge(s: &mut Session, p: &Value, across: i64, up: i64) -> Result<Value> {
-    let semitones = num(p, "semitones").map_or(1, |n| n.clamp(1.0, MAX_SEMITONES) as i64);
+    let semitones = match num(p, "semitones") {
+        None => 1,
+        Some(n) if !n.is_finite() || n < 0.0 => return Err(crate::Error::BadParam(format!("'semitones' must be 0 or greater, not {n}"))),
+        Some(0.0) => 0,
+        Some(n) => n.clamp(1.0, MAX_SEMITONES) as i64,
+    };
     let (dtick, dkey) = (across * i64::from(grid(p)), up * semitones);
+    if dtick == 0 && dkey == 0 {
+        let notes = notes_mut(s, p)?;
+        let picked = group(notes, p)?;
+        return Ok(json!({"indexes": picked, "moved": false, "dstart": 0, "dkey": 0}));
+    }
     let notes = notes_mut(s, p)?;
     let picked = group(notes, p)?;
     let lands = |n: &Note| {
@@ -344,5 +354,24 @@ mod tests {
     #[test]
     fn only_grid_commands_are_on_the_grid() {
         assert!(on_grid("pianoRoll.moveLeft") && !on_grid("marker.prev") && !on_grid("note.edit"));
+    }
+
+    #[test]
+    fn nudge_with_zero_moves_nothing_and_negative_is_refused() {
+        let mut s = Session::default();
+        run(&mut s, "pianoRoll.addNote", json!({"start": 192, "key": 60, "len": 48}));
+        let down = run(&mut s, "pianoRoll.moveDown", json!({"start": 192, "key": 60, "semitones": 0}));
+        assert_eq!((down["moved"].clone(), down["dkey"].clone()), (json!(false), json!(0)));
+        let up = run(&mut s, "pianoRoll.moveUp", json!({"start": 192, "key": 60, "semitones": 0}));
+        assert_eq!((up["moved"].clone(), up["dkey"].clone()), (json!(false), json!(0)));
+        assert!(s.execute("pianoRoll.moveDown", &json!({"start": 192, "key": 60, "semitones": -3})).is_err());
+        let id = s.project.channels[s.channel].id;
+        assert_eq!(s.project.patterns[s.pattern].notes[&id][0].key, 60);
+        let frac_up = run(&mut s, "pianoRoll.moveUp", json!({"start": 192, "key": 60, "semitones": 0.5}));
+        assert_eq!((frac_up["moved"].clone(), frac_up["dkey"].clone()), (json!(true), json!(1)));
+        assert_eq!(s.project.patterns[s.pattern].notes[&id][0].key, 61);
+        let frac_down = run(&mut s, "pianoRoll.moveDown", json!({"start": 192, "key": 61, "semitones": 0.5}));
+        assert_eq!((frac_down["moved"].clone(), frac_down["dkey"].clone()), (json!(true), json!(-1)));
+        assert_eq!(s.project.patterns[s.pattern].notes[&id][0].key, 60);
     }
 }

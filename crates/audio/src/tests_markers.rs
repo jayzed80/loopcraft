@@ -94,6 +94,25 @@ fn an_export_skips_jumps_once_and_stops_where_the_markers_say() {
 }
 
 #[test]
+fn a_forward_marker_keeps_the_scheduled_hit_without_restarting_it() {
+    for kind in [MarkerKind::Skip, MarkerKind::Jump] {
+        let mut p = song(vec![Marker { tick: 376, kind, to: 384, ..Marker::default() }, marker(1.0, MarkerKind::Plain, 0)]);
+        assert!(p.channels[0].settings.set("offset", 100.0));
+        p.patterns[0].notes.insert(p.channels[0].id, vec![Note { start: 372, len: 4, ..Note::default() }]);
+        // The eight skipped ticks don't consume any of the 800-frame wait.
+        let due = 372 * TICK + 800;
+        for pieces in [&[(0, 480)][..], &[(0, 376), (376, 8), (384, 96)], &[(0, 376), (376, 4), (380, 8), (388, 92)]] {
+            let mut p = p.clone();
+            p.clips = pieces.iter().map(|&(start, len)| Clip { start, offset: start, len, ..p.clips[0].clone() }).collect();
+            for out in [play(&mut live(p.clone()), due + 256), export(p)] {
+                let first = out.iter().position(|s| s.abs() > 1e-4).unwrap();
+                assert!((due - 1..due + 256).contains(&first), "{kind:?} {pieces:?} first sounded at frame {first}");
+            }
+        }
+    }
+}
+
+#[test]
 fn live_playback_jumps_to_the_frame_pauses_stops_and_starts_recording() {
     // The jump is made on the frame the marker falls on, whatever block that is in.
     let mut r = live(song(vec![marker(1.0, MarkerKind::Jump, 3 * 384)]));

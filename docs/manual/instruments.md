@@ -128,9 +128,13 @@ formant, a stretch of the harmonic series and an envelope on the brightness.
 
 ## SoundFont Player
 
-Plays a preset of a SoundFont 2 (`.sf2`) file. Click the bar under the presets to load one; the
-**Preset** knob picks the preset inside it, and **Envelope** chooses between the file's envelope and
-your own. [Parameters](_generated/instruments.md#soundfont-player).
+Click the bar under **Presets** to load a SoundFont 2 (`.sf2`) file. Open **SoundFont preset** to
+choose an instrument by name. The numbers in parentheses give the bank and program. Use the arrow
+keys to move through the menu, Enter to choose or Escape to cancel. Click the file name to load
+another SoundFont.
+
+The **Preset** knob selects the same instruments in file order. **Envelope** chooses between the
+file's envelope and your own. [Parameters](_generated/instruments.md#soundfont-player).
 
 ## Slicer
 

@@ -164,16 +164,19 @@ An audio clip's own fields are part of the clip in `engine.inspect` (`project.cl
 
 | Command | Parameters |
 |---|---|
-| `playlist.clipProps` | `clip`, and any of `gain` (dB), `fade_in`, `fade_out` (ticks), `curve_in`, `curve_out`, `reversed`, `transpose` (semitones, ±24), `fine` (cents, ±100), `keep_length` (repitch at the clip's length even at a stretch of 1), and one of `stretch` (0.25 to 4), `len` (ticks to stretch the clip to) or `bars`. A new stretch scales the clip's `len`, `offset` and fades; the answer has the `audio` fields and `len` |
+| `playlist.clipProps` | `clip`, and any of `gain` (dB), `fade_in`, `fade_out` (ticks), `curve_in`, `curve_out`, `reversed`, `transpose` (semitones, ±24), `fine` (cents, ±100), `keep_length` (repitch at the clip's length even at a stretch of 1), `resample` (link pitch and speed when stretched), `anchor_end` (stretch from the left edge, keeping `start + len` fixed and clamping at tick 0), and one of `stretch` (0.25 to 4), `len` (ticks to stretch the clip to) or `bars`. A new stretch scales the clip's `len`, `offset` and fades; the answer has the `audio` fields, `len`, and `start` |
 | `playlist.crossfade` | `clips` (those of them that overlap or meet) or `clip` (with its neighbours), `curve?` (`equalPower`), `len?` (ticks two clips that only meet are made to overlap by; 24). Answers `crossfades`: `[{from, to, len}]`. An error when nothing can be crossed |
 | `playlist.split` | `clips`, `tick?` (the playhead). Cuts those the tick lies inside; answers `clips`, the new parts last |
 | `playlist.quantizeClips` | `clips`. Moves each listed clip's start to the nearest line of the playlist's snap (`playlist.snap`, else the toolbar's). Omitted group members stay in place. Preserves lengths, offsets and tracks. Returns the number moved in `quantized` |
 | `playlist.chop` | `clip`, `sensitivity?` (0 to 1; 0.5). Answers `clips`: the clip and the parts after it |
 | `playlist.stripSilence` | `clip`, `threshold?` (dB; -48), `min?` (milliseconds; 100). Answers `clips` and `removed` (0 when nothing was silent: no undo step) |
 | `playlist.setClip` | `offset` slides what a clip plays under it (slip editing) |
+| `playlist.stretchMode` | `open?` (toggles when omitted): dragging either edge of an audio clip stretches it instead of trimming (`view.arrange.stretch_mode`) |
 
-A stretched clip plays a copy made on a worker: an offline render (`render`, an export, a bounce)
-always has it; live playback uses it once it is ready.
+A stretched clip plays a copy made on a worker (an offline render — an export, a bounce — always has
+it; live playback uses it once it is ready), except when `resample` is enabled with no separate
+`transpose` or `fine`, in which case the renderer changes the playback rate directly without a
+worker copy.
 
 ### Audio editor
 
@@ -196,7 +199,7 @@ audio as the chain has left it.
 | `audio.marker` | `at?` (the cursor) adds one, `remove` (index), `clear` |
 | `audio.markersToPads` | A new Drum Pads channel, a pad for each stretch between the markers (16 at most), on the sample with the edits applied |
 | `audio.markersToSlicer` | A new Slicer channel in Markers mode on a new file of the sample as heard (edits and envelope; they stay in the editor) holding the markers as cue points (67 inside the sample at most: a slice per key); answers `channel`, `slices` and `path` |
-| `audio.toPlaylist` | `from?`, `to?` (the selection, else the whole sample), `tick?` (the song position), `track?` (the first with no clips): the audio as heard (edits and envelope; they stay in the editor) written as `<name> clip <n>.wav` and placed as `record.import` places a take, a new sampler channel and an audio clip as long as the audio, one undo step; answers what `record.import` does, with `from`, `to` and `frames` |
+| `audio.toPlaylist` | `from?`, `to?` (the selection, else the whole sample), `tick?` (the song position), `track?` (the first unlocked track that plays (neither it nor its track group muted; a soloed track plays even when its group is muted) with no clips, else the first unlocked one that plays, else the first unlocked one with no clips, else the first unlocked one): the audio as heard (edits and envelope; they stay in the editor) written as `<name> clip <n>.wav` and placed as `record.import` places a take, a new sampler channel and an audio clip as long as the audio, one undo step; answers what `record.import` does, with `from`, `to` and `frames` |
 | `audio.measure` | `from?`, `to?`: `peak` and `rms` (dBFS), `lufs` (integrated, BS.1770; `null` for silence) |
 | `audio.tempo` | `from?`, `to?`, `set?` (the sampler's stretch tempo). Answers `bpm`; an error with no steady beat |
 | `audio.batch` | `folder`, `out?` (`"<folder> processed"`; never the folder itself), `ops?` (`["mono", {"op": "normalize", "db": -1}, …]`; the dialog's when omitted: `view.audio_editor.batch`), `background?`. Every audio file of the folder (not its subfolders) is read, edited and written as a WAV under a free name; answers `files`, `skipped` (with why) and `count`. Cancelled, it takes back what it wrote |
@@ -384,8 +387,11 @@ without `--bridge`) has no window and is not affected.
   (`floating`), the snap setting (`snap`), and the piano roll's tool, highlighted scale, root and
   ghost switch (`piano`). `piano.snap` and `arrange.snap` are each editor's own snap, `null` while
   it follows the toolbar's; their boxes are `piano.snap` and `playlist.snap` (items `<id>.0`, Main,
-  to `<id>.5`, none, then `<id>.6`, Half beat). Execute the command with the same id and a `snap` parameter of `auto`
-  (Line), `step`, `halfbeat`, `beat`, `bar`, `none` or `null` (Main).
+  to `<id>.5`, none, then `<id>.6`, Half beat, `<id>.7`, 1/6 step, `<id>.8`, 1/4 step, `<id>.9`,
+  1/3 step, `<id>.10`, 1/2 step, `<id>.11`, 1/6 beat, `<id>.12`, 1/4 beat, `<id>.13`, 1/3 beat).
+  Execute the command with the same id and a `snap` parameter of `auto` (Line), `sixthstep`,
+  `quarterstep`, `thirdstep`, `halfstep`, `step`, `sixthbeat`, `quarterbeat`, `thirdbeat`,
+  `halfbeat`, `beat`, `bar`, `none` or `null` (Main).
 - `engine.inspect` → `monitor` has what the top bar's load well shows: `load` and `peak` (the
   audio thread's share of its time, 1 = all of it), `memory_mb` (the app's resident memory where
   the platform lets the standard library read it, Linux and Android; `null` elsewhere),

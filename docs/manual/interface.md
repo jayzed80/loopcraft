@@ -13,11 +13,18 @@ Top row:
   names the project.
 - **PAT / SONG**: what Play plays, the selected pattern or the playlist (<kbd>L</kbd>).
 - **Play**, **Stop**, **Record**. <kbd>Space</kbd> plays and stops.
-- **Tempo**: drag up or down. Right-click for **Tap tempo**, **Create automation clip** and
-  **Link to controller…**.
+- **Tempo**: drag up or down, or scroll the mouse wheel (1 BPM per step; hold <kbd>Shift</kbd> for
+  0.1 BPM). Right-click for **Tap tempo**, **Half speed**, **Presets** (70–220 BPM), **Halve tempo**,
+  **Double tempo**, **Create automation clip** and **Link to controller…**. **Half speed** (ticked
+  while on) plays everything at half the tempo while the tempo shown and saved stays as it is, so a
+  hard part can be recorded slowly: notes land where they belong at the real tempo. Audio clips in
+  the playlist keep to the beat by playing an octave lower. With audio recording armed in Song mode,
+  the menu shows that half speed is suspended and playback runs at full speed. Disarming restores
+  the selected speed. Half speed applies only to the current session. Turn it off to hear the take
+  at full speed.
 - **Metronome** (<kbd>Ctrl</kbd>+<kbd>M</kbd>), **Start on input**, **Recording precount**,
   **Blend recorded notes** and **Loop record** (lit means on), then **Stop sound**
-  (<kbd>Ctrl</kbd>+<kbd>H</kbd>), which silences everything that is ringing.
+  (<kbd>Ctrl</kbd>+<kbd>H</kbd>), which silences everything that is ringing. Right-click **Metronome** to choose its sound.
 - **Song position** in bars, steps and ticks.
 - The output monitor: a scope of the output, the master's peaks, and the engine's load: a bar and
   the share of its time the audio thread takes, a graph of the last 15 seconds of it (turning red
@@ -42,7 +49,7 @@ Bottom row:
   with it; double-click it to go back to 0. Audio clips keep the pitch they were recorded at.
 - **Song position slider**: drag or click to move the playhead along the song (or the pattern).
 - **Typing keyboard to piano** and **Step edit**.
-- **Snap**: what edits align to. Click for the next of Line, Step, Half beat, Beat, Bar and none.
+- **Snap**: what edits align to. Click for the next of Line, Step, Half beat, Beat, Bar, none, 1/6 step, 1/4 step, 1/3 step, 1/2 step, 1/6 beat, 1/4 beat and 1/3 beat.
 - **Pattern selector**: the arrows step through the patterns, the name opens the list, **+** makes
   a new pattern. <kbd>F4</kbd> (or **Find next empty** at the top of the list) selects the next
   empty pattern after the selected one, or makes one, and asks for its name; <kbd>Ctrl</kbd>+<kbd>F4</kbd>
@@ -187,8 +194,8 @@ The Options menu opens the settings window on one of five tabs.
 | Tab | What is there |
 |---|---|
 | Audio | Output device, input device, buffer size, sample rate, **Test tone**, **Rescan devices** |
-| MIDI | Input ports to listen to, the output port, **Rescan devices** |
-| General | Interface scale, how often the recovery copy is written, tempo of new projects, typing keyboard, metronome, reopen the last project on start, show the welcome window on start, **High contrast**, **Reduce motion** (interface scale, high contrast and reduce motion can each follow the system: see [Seeing](#seeing)) |
+| MIDI | Input ports to listen to, **Incoming MIDI** (the latest messages from them), the output port, **Rescan devices** |
+| General | Interface scale, how often the recovery copy is written, tempo of new projects, typing keyboard, metronome and its sound (Beep, Wood, Cowbell or Tick), reopen the last project on start, show the welcome window on start, **High contrast**, **Reduce motion** (interface scale, high contrast and reduce motion can each follow the system: see [Seeing](#seeing)) |
 | Keyboard | Every command with its shortcut |
 | Theme | Charcoal, Dark, Light |
 

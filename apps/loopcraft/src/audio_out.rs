@@ -604,11 +604,21 @@ pub struct AudioHost {
     interface: Interface,
     clock: Arc<SongClock>,
     worker: Option<Worker>,
+    #[cfg(test)]
+    test_open: Option<Arc<Attempt>>,
 }
 
 impl AudioHost {
     pub fn new(renderer: Arc<Mutex<Renderer>>, input: Arc<Mutex<String>>) -> Self {
-        AudioHost { renderer, input, interface: Interface::default(), clock: Arc::default(), worker: None }
+        AudioHost {
+            renderer,
+            input,
+            interface: Interface::default(),
+            clock: Arc::default(),
+            worker: None,
+            #[cfg(test)]
+            test_open: None,
+        }
     }
 
     /// Notes how far the song is in `clock`, shared with `audio_in`.
@@ -670,6 +680,8 @@ impl AudioSettingsHost for AudioHost {
         let (req, renderer, stop_flag) = (request.clone(), self.renderer.clone(), cancelled.clone());
         let (interface, waker, clock) = (self.interface.clone(), self.interface.waker.clone(), self.clock.clone());
         let open: Arc<Attempt> = Arc::new(move |trial: &Trial| attempt(&req, &renderer, &interface, &clock, trial));
+        #[cfg(test)]
+        let open = self.test_open.clone().unwrap_or(open);
         let thread = match std::thread::Builder::new().name("lc-audio-out".into()).spawn(move || {
             // Even when superseded meanwhile: the output after this one waits only for this.
             if previous.is_some_and(|thread| !ended(&thread, HANDOVER)) {
@@ -987,6 +999,8 @@ mod tests {
         // is blocked opening it again.
         blocked.state = Some(Ok(opened("Speakers")));
         host.worker = Some(blocked);
+        // If this thread stalls past HANDOVER before drop, the replacement must never try a real device.
+        host.test_open = Some(Arc::new(|trial| drop(trial.told.send(Told::NoMore))));
         let started = std::time::Instant::now();
         // Neither a change of settings nor leaving the app waits for it.
         let other = Prefs { output_device: "DAC".into(), ..Prefs::default() };

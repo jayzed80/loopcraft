@@ -159,13 +159,11 @@ fn crossfade(s: &mut Session, p: &Value) -> Result<Value> {
 fn split(s: &mut Session, p: &Value) -> Result<Value> {
     let list = if flag(p, "alone") == Some(true) { named_clips(s, p)? } else { clip_list(s, p)? };
     let at = tick(p, "tick").unwrap_or_else(|| playhead(s));
-    let across: Vec<usize> = list.iter().copied().filter(|i| s.project.clips.get(*i).is_some_and(|c| c.start < at && at < c.end())).collect();
-    if across.is_empty() {
+    if !list.iter().any(|i| s.project.clips.get(*i).is_some_and(|c| c.start < at && at < c.end())) {
         return Err(Error::BadParam(format!("none of the clips lies across tick {at}: put the playhead inside one")));
     }
-    let project = s.edit();
-    let made: Vec<usize> = across.iter().flat_map(|i| cut(project, *i, &[at])).collect();
-    Ok(json!({"tick": at, "clips": list.into_iter().chain(made).collect::<Vec<_>>()}))
+    let clips = cut(s.edit(), &list, &[at]);
+    Ok(json!({"tick": at, "clips": clips}))
 }
 
 /// Cuts clip `i` at the song ticks `cuts` and answers with the clips it is now.
@@ -175,8 +173,7 @@ fn parts(s: &mut Session, i: usize, mut cuts: Vec<Tick>) -> Result<Value> {
     if cuts.len() >= MAX_PARTS {
         return Err(Error::BadParam(format!("that would cut the clip into {} parts: {MAX_PARTS} is the most", cuts.len() + 1)));
     }
-    let made = cut(s.edit(), i, &cuts);
-    Ok(json!({"clips": std::iter::once(i).chain(made).collect::<Vec<_>>()}))
+    Ok(json!({"clips": cut(s.edit(), &[i], &cuts)}))
 }
 
 /// Cuts an audio clip at the transients of its sample: each part starts on a hit.
@@ -280,10 +277,24 @@ fn merge_automation(s: &mut Session, p: &Value) -> Result<Value> {
                 "clip {i} starts or ends inside a curved or stepped stretch of its curve, which merging would reshape: move that edge onto a point first"
             )));
         }
-        chosen.push((i, clip, curve));
+        chosen.push((i, clip.clone(), curve));
     }
     chosen.sort_by_key(|(_, clip, _)| clip.start);
-    let (Some(&(at, first, head)), Some(&(_, last, _)), true) = (chosen.first(), chosen.last(), chosen.len() > 1) else {
+    // Discard only the automatically added time that the following clip
+    // already plays over. A real overlap or a tail that resumes still matters.
+    for i in 1..chosen.len() {
+        let (left, right) = chosen.split_at_mut(i);
+        let (Some((_, clip, _)), Some((_, next, _))) = (left.last_mut(), right.first()) else { continue };
+        if clip.start < next.start
+            && next.start < clip.end()
+            && next.end() >= clip.end()
+            && clip.automation_tail_start(project).is_some_and(|tail| tail <= next.start)
+            && next.automation_tail_start(project).is_none_or(|tail| tail >= clip.end())
+        {
+            clip.len = next.start - clip.start;
+        }
+    }
+    let (Some(&(at, ref first, head)), Some((_, last, _)), true) = (chosen.first(), chosen.last(), chosen.len() > 1) else {
         return Err(Error::BadParam("merging takes two or more automation clips".into()));
     };
     for pair in chosen.windows(2) {
@@ -331,11 +342,23 @@ fn merge_automation(s: &mut Session, p: &Value) -> Result<Value> {
             && matches!(c.source, ClipSource::Automation { index } if project.automation.get(index).is_some_and(|a| a.target == head.target))
     };
     for (u, other) in project.clips.iter().enumerate().filter(|(u, c)| list.binary_search(u).is_err() && of_target(c)) {
-        for (k, ..) in chosen.iter().filter(|(_, clip, _)| other.start < clip.end() && clip.start < other.end()) {
-            if u > *k {
-                hi = hi.min(u);
-            } else {
-                lo = lo.max(u + 1);
+        let other_tail = other.automation_tail_start(project).unwrap_or(other.end());
+        for (k, clip, _) in chosen.iter().filter(|(_, clip, _)| other.start < clip.end() && clip.start < other.end()) {
+            let (from, to) = (other.start.max(clip.start), other.end().min(clip.end()));
+            let tail = clip.automation_tail_start(project).unwrap_or(clip.end());
+            // The merged clip plays in ordinary list order throughout. Where both
+            // were ordinary, keep that order. Where only our tail played, it yielded.
+            if from < other_tail {
+                if u > *k || tail < to.min(other_tail) {
+                    hi = hi.min(u);
+                }
+                if u < *k && from < tail {
+                    lo = lo.max(u + 1);
+                }
+            }
+            // An outside tail cannot win over the interior of the merged clip.
+            if u > *k && tail.max(other_tail) < to {
+                return Err(Error::BadParam("merging would change which overlapping final jump plays".into()));
             }
         }
     }
@@ -691,6 +714,27 @@ mod tests {
         let before = (s.project.clone(), s.history().0.len());
         assert!(s.execute("playlist.mergeAutomation", &json!({"clips": [4, 5]})).unwrap_err().to_string().contains("points"));
         assert_eq!((s.project.clone(), s.history().0.len()), before);
+    }
+
+    #[test]
+    fn merging_cannot_turn_a_final_jump_into_a_winning_overlap() {
+        let mut s = Session::default();
+        for (start, end) in [(0.5, 0.5), (0.2, 0.8), (0.4, 0.4)] {
+            run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, start], [768, end]]}));
+        }
+        run(&mut s, "automation.shape", json!({"automation": 1, "index": 0, "mode": "hold"}));
+        for (index, start) in [(0, 768), (1, 0), (2, 792)] {
+            run(&mut s, "playlist.addClip", json!({"automation": index, "start": start}));
+        }
+        let before = s.project.clone();
+        // Clip 0 wins over the jump but loses to clip 2. No one list position can do both.
+        assert!(s.execute("playlist.mergeAutomation", &json!({"clips": [1, 2]})).unwrap_err().to_string().contains("overlap"));
+        assert_eq!(s.project, before);
+        // If it covers only the jump, the merged clip can go before it.
+        run(&mut s, "playlist.setClip", json!({"clip": 0, "len": 24}));
+        let tempo = loopcraft_audio::tempo_at(&s.project, 780.0);
+        run(&mut s, "playlist.mergeAutomation", json!({"clips": [1, 2]}));
+        assert_eq!(loopcraft_audio::tempo_at(&s.project, 780.0), tempo);
     }
 
     #[test]

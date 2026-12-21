@@ -2,7 +2,7 @@
 //! demand, the files they marked as favourites, and audio and MIDI files auditioned straight to the
 //! output (never through the mix).
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use loopcraft_project::PluginKind;
@@ -267,8 +267,12 @@ fn list(_: &mut Session, p: &Value) -> Result<Value> {
 /// the top first, and whether the walk stopped before it had seen everything.
 fn find_files(query: &str, limit: usize) -> (Vec<Value>, bool) {
     let mut queue: VecDeque<(PathBuf, usize)> = folders().into_iter().map(|f| (PathBuf::from(f), 0)).collect();
-    let (mut found, mut budget) = (Vec::new(), MAX_WALK);
+    let (mut found, mut budget, mut seen) = (Vec::new(), MAX_WALK, HashSet::new());
     while let Some((dir, depth)) = queue.pop_front() {
+        // A folder added twice, inside another added one or reached again by a link is read once.
+        if !seen.insert(std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())) {
+            continue;
+        }
         // A folder that cannot be read (gone, or not ours to read) has nothing to offer.
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
@@ -437,6 +441,30 @@ mod tests {
         }
         s.execute("browser.removeFolder", &json!({"path": path})).unwrap();
         assert!(!s.can_undo(), "searching and starring are not edits");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn search_lists_a_file_once_when_added_folders_overlap() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-library-overlap-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for file in ["qxoverlap kick.wav", "sub/qxoverlap snare.wav"] {
+            std::fs::write(dir.join(file), b"x").unwrap();
+        }
+        let (path, sub) = (dir.to_string_lossy().into_owned(), dir.join("sub").to_string_lossy().into_owned());
+        let added = [path.clone(), sub, format!("{path}{}", std::path::MAIN_SEPARATOR)];
+
+        let mut s = Session::default();
+        for folder in &added {
+            s.execute("browser.addFolder", &json!({"path": folder})).unwrap();
+        }
+        let found = s.execute("browser.search", &json!({"query": "qxoverlap"})).unwrap();
+        let mut names: Vec<_> = found["matches"].as_array().unwrap().iter().map(|m| m["name"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["qxoverlap kick.wav", "qxoverlap snare.wav"], "each file once");
+        for folder in &added {
+            s.execute("browser.removeFolder", &json!({"path": folder})).unwrap();
+        }
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

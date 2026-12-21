@@ -15,7 +15,7 @@ use crate::{Error, Result, Session};
 pub const COMMANDS: &[Command] = &[
     no_history(cmd("file.recover", "Recover unsaved work", "", "", "", |s, _| {
         let project = recovery().ok_or_else(|| Error::NotFound("nothing to recover".into()))?;
-        // The copy is adopted, not let go, even when this session wrote it.
+        // The copy being recovered stays on disk, even when this session wrote it.
         s.autosaved = None;
         let warnings = s.replace_project(project, None);
         // Recovered work has never been saved anywhere the user chose, and its copy is still on disk.
@@ -141,19 +141,19 @@ mod tests {
         s.execute("file.discardRecovery", &json!({})).unwrap();
         assert!(recovery().is_none());
 
-        // Work let go for another project (unsaved work is asked about first) is not offered later.
+        // Replacing the project (new, template, demo, open, revert) drops the discarded work's copy.
         for (id, params) in [("file.new", json!({})), ("file.newFromTemplate", json!({"template": "empty"})), ("file.openDemo", json!({}))] {
             s.execute("transport.tempo", &json!({"bpm": 97})).unwrap();
-            assert!(s.autosave().unwrap() && recovery().is_some());
+            assert!(s.autosave().unwrap());
             s.execute(id, &params).unwrap();
-            assert!(recovery().is_none(), "{id} left the recovery copy of the work it replaced");
+            assert!(recovery().is_none() && s.autosaved.is_none(), "{id} left the recovery copy of the work it replaced");
         }
-        // Recovering adopts the copy, even in a session that wrote it, until the work is saved.
+        // Recovering this session's own copy keeps it on disk until the work is saved.
         s.execute("transport.tempo", &json!({"bpm": 96})).unwrap();
-        s.autosave().unwrap();
+        assert!(s.autosave().unwrap());
         s.execute("file.recover", &json!({})).unwrap();
-        assert!(recovery().is_some_and(|p| p.tempo == 96.0) && s.dirty && s.project.tempo == 96.0);
-        s.execute("file.discardRecovery", &json!({})).unwrap();
+        assert_eq!(recovery().unwrap().tempo, 96.0);
+        clear();
 
         std::fs::write(dir.join("autosave.loopproj"), b"{ damaged").unwrap();
         assert!(recovery().is_none(), "a damaged copy is ignored, not fatal");

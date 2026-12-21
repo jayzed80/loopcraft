@@ -4,12 +4,18 @@
 //! shows them) and Apply runs the command on what the piano roll's tools act on: the selected
 //! notes, else the time selection, else every note.
 //!
+//! Properties is opened on notes and shows their values (one note's own start and length), so it
+//! keeps to them instead: Apply acts on the notes it was opened on, in their channel and pattern,
+//! whatever is selected or shown by then, and the dialog closes once anything edits the project
+//! ([`Dialog::on`]).
+//!
 //! The playlist's clip tools that take numbers (consolidating, a clip's pitch and stretch, chopping
-//! and stripping silence) use the same window: their commands are not `note.*`, the clip or clips
-//! they work on ride along as a fixed parameter, and Apply runs the command as the playlist does.
+//! and stripping silence) and its picker's transpose use the same window: their commands are not
+//! `note.*`, the clips or patterns they work on ride along as a fixed parameter, and Apply runs the
+//! command as the playlist does.
 
 use egui::{Rect, Ui, pos2, vec2};
-use loopcraft_engine::pianoroll::{Dialog, SHAPES};
+use loopcraft_engine::pianoroll::{Dialog, MAX_GRID, SHAPES, Target};
 use serde_json::{Map, Value, json};
 
 use crate::theme as t;
@@ -45,7 +51,9 @@ pub(crate) const PROPS_MANY: &str = "propsMany";
 
 /// More ticks than a pattern is ever long.
 const TICKS: f64 = 1e6;
-const GRID: (&str, &str, Input) = ("grid", "Grid (ticks)", Input::Number(1.0, 384.0, 24.0, 6.0));
+/// As coarse as the commands take, so the piano roll's snap opens the dialog as it is: a bar of
+/// five or more beats is longer than a bar of 4/4.
+const GRID: (&str, &str, Input) = ("grid", "Grid (ticks)", Input::Number(1.0, MAX_GRID, 24.0, 6.0));
 const SEED: (&str, &str, Input) = ("seed", "Seed", Input::Number(0.0, 9999.0, 1.0, 1.0));
 const LEVEL: (&str, &str, Input) = ("field", "Level", Input::Choice(&["velocity", "pan", "fine", "cutoff", "resonance", "release"]));
 const TIMING: f64 = 96.0;
@@ -62,7 +70,7 @@ pub(crate) const TOOLS: &[Tool] = &[
             GRID,
             ("strength", "Strength", Input::Number(0.0, 1.0, 1.0, 0.05)),
             // Starts at most this far from a line move; the default reaches past any grid's.
-            ("tolerance", "Tolerance (ticks)", Input::Number(0.0, 384.0, 384.0, 1.0)),
+            ("tolerance", "Tolerance (ticks)", Input::Number(0.0, MAX_GRID / 2.0, MAX_GRID / 2.0, 1.0)),
             ("lengths", "Lengths", Input::Choice(&["keep-length", "keep-end", "snap-length", "snap-end"])),
         ],
     },
@@ -178,6 +186,13 @@ pub(crate) const TOOLS: &[Tool] = &[
             ("keep_length", "Keep length", Input::Switch),
         ],
     },
+    // The playlist picker's: on the patterns picked there, by as much as `pattern.transpose` takes.
+    Tool {
+        id: "transposePatterns",
+        label: "Transpose patterns",
+        command: "pattern.transpose",
+        fields: &[("patterns", "", Input::Fixed), ("semitones", "Semitones", Input::Number(-127.0, 127.0, 0.0, 1.0))],
+    },
     Tool { id: "fitBars", label: "Fit to bars", command: "playlist.clipProps", fields: &[CLIP, ("bars", "Bars", Input::Number(1.0, 64.0, 1.0, 1.0))] },
     Tool {
         id: "chopClip",
@@ -256,6 +271,9 @@ fn stored(value: f64, step: f64) -> Value {
 /// over them.
 pub(crate) fn open(app: &mut LoopcraftApp, id: &str, given: &Value) {
     let Some(tool) = tool(id) else { return };
+    if tool.command == "pattern.transpose" {
+        app.playlist.transpose_project = std::sync::Arc::downgrade(&app.session.project);
+    }
     let start = |input: &Input| match *input {
         Input::Number(_, _, start, step) => stored(start, step),
         Input::Choice(names) => json!(names.first()),
@@ -264,7 +282,7 @@ pub(crate) fn open(app: &mut LoopcraftApp, id: &str, given: &Value) {
         Input::Fixed => json!(true),
     };
     let params = tool.fields.iter().map(|(key, _, input)| (key.to_string(), given.get(*key).cloned().unwrap_or_else(|| start(input)))).collect();
-    app.session.view.piano.dialog = Some(Dialog { tool: id.to_string(), params });
+    app.session.view.piano.dialog = Some(Dialog { tool: id.to_string(), params, on: None });
 }
 
 pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
@@ -273,6 +291,19 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
         app.session.view.piano.dialog = None;
         return;
     };
+    // Patterns have no stable IDs. Once the project changes, the saved indexes may name other patterns.
+    if tool.command == "pattern.transpose" && app.playlist.transpose_project.as_ptr() != std::sync::Arc::as_ptr(&app.session.project) {
+        app.session.view.piano.dialog = None;
+        app.status = "Project changed. Select the patterns to transpose again.".into();
+        return;
+    }
+    // Properties shows the values of the notes it was opened on: once any of them has changed or
+    // gone, it closes rather than write those values onto what they have become.
+    if shown.on.as_ref().is_some_and(|on| on.live(&app.session.project).is_none()) {
+        app.session.view.piano.dialog = None;
+        app.status = "Note properties closed: the notes it was opened on have changed or are gone".into();
+        return;
+    }
     let mut params = shown.params.clone();
     let rows: usize = tool.fields.iter().filter(|field| !matches!(field.2, Input::Fixed)).map(|field| lines(ctx, &field.2)).sum();
     let size = vec2(WIDTH, rows as f32 * ROW + FOOT + 34.0);
@@ -280,28 +311,44 @@ pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame:
     let (id, mut done) = (egui::Id::unique(("piano.dialog", tool.id)), None);
     let open = widgets::window(app, ctx, id, tool.label, workspace.center() - size / 2.0, workspace, frame, |app, ui| {
         let area = pickers::well(ui, size);
-        done = body(app, ui, area, tool, &mut params);
+        done = body(app, ui, area, tool, shown.on.as_ref(), &mut params);
     });
     // Enter applies (and Escape leaves, as in every window), unless a number is being typed.
     done = done.or_else(|| app.entered(ctx, id).then_some(true));
     // A command that refuses its parameters keeps the dialog open on the reason (in the hint bar).
     let closed = match done.filter(|_| open) {
-        Some(true) if on_clips(tool) => app.clip_command(tool.command, Value::Object(params.clone())).is_some(),
-        Some(true) => app.note_tool(tool.command, Value::Object(params.clone())),
+        Some(true) if !tool.command.starts_with("note.") => {
+            let done = app.clip_command(tool.command, Value::Object(params.clone())).is_some();
+            // Transposing moves no pattern: the picker's selection still names the same ones.
+            if done && tool.command == "pattern.transpose" {
+                app.playlist.picks_held.keep(&app.session.project);
+            }
+            done
+        }
+        Some(true) => match &shown.on {
+            Some(on) => app.target_tool(on, tool.command, params.clone()),
+            None => app.note_tool(tool.command, Value::Object(params.clone())),
+        },
         Some(false) => true,
         None => !open,
     };
     app.session.view.piano.dialog = (!closed).then_some(Dialog { params, ..shown });
 }
 
-/// Whether the tool is one of the playlist's, on clips, not one of the piano roll's, on notes.
-fn on_clips(tool: &Tool) -> bool {
-    !tool.command.starts_with("note.")
+/// The footer and button hints for a playlist tool's fixed targets.
+fn playlist_target(tool: &Tool, params: &Map<String, Value>) -> Option<(String, &'static str)> {
+    let (one, many) = match tool.command {
+        "pattern.transpose" => ("pattern", "patterns"),
+        command if command.starts_with("playlist.") => ("clip", "clips"),
+        _ => return None,
+    };
+    let count = params.get(many).and_then(Value::as_array).map_or(1, Vec::len);
+    Some((if count == 1 { format!("On the {one}") } else { format!("On the {count} selected {many}") }, many))
 }
 
-/// Paints the dialog and applies what is clicked to `params`. Returns what its buttons said:
-/// `Some(true)` to apply, `Some(false)` to leave.
-fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: &Tool, params: &mut Map<String, Value>) -> Option<bool> {
+/// Paints the dialog, open on the notes `on` (or on what the tools act on), and applies what is
+/// clicked to `params`. Returns what its buttons said: `Some(true)` to apply, `Some(false)` to leave.
+fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: &Tool, on: Option<&Target>, params: &mut Map<String, Value>) -> Option<bool> {
     let mut y = area.top();
     for (key, caption, input) in tool.fields {
         if matches!(input, Input::Fixed) {
@@ -343,18 +390,19 @@ fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: &Tool, params: &m
 
     let foot = Rect::from_min_max(pos2(area.left(), area.bottom() - 24.0), area.max);
     let (target, buttons) = foot.split_left_right_at_x(foot.right() - 172.0);
-    let clips = params.get("clips").and_then(Value::as_array).map_or(1, Vec::len);
-    let on = match app.note_targets() {
-        _ if on_clips(tool) && clips == 1 => "On the clip".to_string(),
-        _ if on_clips(tool) => format!("On the {clips} selected clips"),
-        Some(notes) if app.piano.selected.is_empty() => format!("On the {} notes in the time selection", notes.len()),
-        Some(notes) if notes.len() == 1 => "On the selected note".to_string(),
-        Some(notes) => format!("On the {} selected notes", notes.len()),
-        None => "On every note".to_string(),
-    };
-    widgets::label(ui.painter(), target, &on, 12.0, t::TEXT_DIM());
+    let (said, what) = playlist_target(tool, params).unwrap_or_else(|| {
+        let said = match (app.note_targets(), on.map(|on| on.indexes.len())) {
+            (_, Some(1)) => "On the note it was opened on".to_string(),
+            (_, Some(n)) => format!("On the {n} notes it was opened on"),
+            (Some(notes), None) if app.piano.selected.is_empty() => format!("On the {} notes in the time selection", notes.len()),
+            (Some(notes), None) if notes.len() == 1 => "On the selected note".to_string(),
+            (Some(notes), None) => format!("On the {} selected notes", notes.len()),
+            (None, None) => "On every note".to_string(),
+        };
+        (said, "notes")
+    });
+    widgets::label(ui.painter(), target, &said, 12.0, t::TEXT_DIM());
     let (left, right) = buttons.split_left_right_at_fraction(0.5);
-    let what = if on_clips(tool) { "clips" } else { "notes" };
     let leave = widgets::text_button(
         app,
         ui,
@@ -486,6 +534,43 @@ mod tests {
     }
 
     #[test]
+    fn the_quantize_dialog_on_a_bar_longer_than_4_4_quantizes_to_the_bar_as_the_menu_does() {
+        // A bar of 5/4 is 480 ticks, one of 17/1 is 6,528 and one of 32/1, the longest, 12,288.
+        for (beats, unit, start, bar) in [(5, 4, 300, 480), (17, 1, 3264, 6528), (32, 1, 6145, 12_288)] {
+            let mut session = Session::default();
+            let project = std::sync::Arc::make_mut(&mut session.project);
+            (project.beats_per_bar, project.beat_unit) = (beats, unit);
+            session.execute("piano.snap", &json!({"snap": "bar"})).unwrap();
+            session.execute("note.add", &json!({"start": start, "len": 24, "key": 60})).unwrap();
+            let mut rig = Rig::with(session, 1.0 / 60.0);
+            rig.key("F7");
+            rig.frames(2);
+            let starts = |rig: &Rig| {
+                let s = &rig.app().session;
+                s.project.patterns[0].notes[&s.project.channels[s.channel].id].iter().map(|n| n.start).collect::<Vec<_>>()
+            };
+            // Every grid tool's dialog opens on the bar and keeps it.
+            for id in ["quantize", "arpeggiate", "chop"] {
+                rig.click("piano.tools");
+                rig.click(&format!("piano.menu.dialog.{id}"));
+                rig.frames(2);
+                let grid = rig.app().session.view.piano.dialog.as_ref().and_then(|d| d.params.get("grid").cloned());
+                assert_eq!(grid, Some(json!(bar)), "{beats}/{unit} {id}");
+                rig.key("Escape");
+            }
+            rig.click("piano.tools");
+            rig.click("piano.menu.quantize");
+            assert_eq!(starts(&rig), [bar], "{beats}/{unit} Tools ▸ Quantize: the nearest bar line");
+            rig.run("edit.undo", json!({}));
+            rig.click("piano.tools");
+            rig.click("piano.menu.dialog.quantize");
+            rig.frames(2);
+            rig.click("piano.dialog.go");
+            assert_eq!(starts(&rig), [bar], "{beats}/{unit} Quantize…: the same bar line, not a grid of its own");
+        }
+    }
+
+    #[test]
     fn each_number_of_the_note_properties_dialogs_is_named_by_its_caption() {
         let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
         for id in [PROPS, PROPS_MANY] {
@@ -497,6 +582,15 @@ mod tests {
                 assert!(field.is_some_and(|field| field.accesskit_node().numeric_value().is_some()), "{id}: no number named {caption} that tells its value");
             }
             rig.key("Escape");
+        }
+    }
+
+    #[test]
+    fn transpose_footer_and_hints_name_the_pattern_targets() {
+        let tool = super::tool("transposePatterns").unwrap();
+        for (patterns, footer) in [(json!([1]), "On the pattern"), (json!([1, 3]), "On the 2 selected patterns")] {
+            let params = serde_json::Map::from_iter([("patterns".into(), patterns)]);
+            assert_eq!(super::playlist_target(tool, &params), Some((footer.into(), "patterns")));
         }
     }
 }

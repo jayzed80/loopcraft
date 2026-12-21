@@ -167,6 +167,19 @@ impl Project {
         self.bars_for(&self.markers)
     }
 
+    /// The length of the bar at a single tick, without building a map on the audio thread.
+    pub fn bar_len_at(&self, tick: Tick) -> Tick {
+        let mut section = Section::new(0, 0, self.beats_per_bar, self.beat_unit);
+        for marker in self.markers.iter().filter(|m| m.kind == MarkerKind::Signature) {
+            let start = section.ceil(marker.tick);
+            if start > tick {
+                break;
+            }
+            section = section.then(start, marker);
+        }
+        section.len
+    }
+
     /// The bar map for one arrangement's markers in the project's base signature.
     pub fn bars_for(&self, markers: &[Marker]) -> Bars {
         let mut bars = Bars { base: Section::new(0, 0, self.beats_per_bar, self.beat_unit), changes: Vec::new() };
@@ -248,6 +261,9 @@ mod tests {
         assert_eq!((bars.next(768), bars.prev(768), bars.next(1343), bars.prev(0), bars.prev(1345)), (1056, 384, 1344, 0, 1344));
         assert_eq!((bars.count(0), bars.count(1), bars.count(768), bars.count(2017), bars.span(768, 2016), bars.span(800, 1100)), (0, 1, 2, 7, 4, 2));
         assert_eq!((bars.at(1343).unit, bars.at(1344).unit, bars.at(u32::MAX).len), (4, 8, 384));
+        for tick in [0, 767, 768, 1343, 1344, 2015, 2016, 2500] {
+            assert_eq!(p.bar_len_at(tick), bars.at(tick).len);
+        }
         // Without markers it is the project's one signature, and nothing is allocated for it.
         let plain = Project { beats_per_bar: 6, beat_unit: 8, ..Project::default() }.bars();
         assert_eq!((plain.sections().count(), plain.base.len, plain.base.beat, plain.locate(300), plain.changes.capacity()), (1, 288, 48, (1, 0, 12), 0));

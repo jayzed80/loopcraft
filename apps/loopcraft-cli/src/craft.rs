@@ -207,29 +207,43 @@ pub fn describe(id: &str, out: &mut dyn Write) -> Result<(), String> {
 }
 
 /// The parameters to show in a command's example, the ones its description names without a `?`: `"channel?, param (id or index),
-/// value"` gives `param` and `value`. Commas inside brackets belong to a parameter's note.
+/// value"` gives `param` and `value`. Punctuation inside brackets belongs to a parameter's note.
 pub fn template_params(described: &str) -> Vec<String> {
     let mut parts = Vec::new();
     let (mut depth, mut start) = (0i32, 0);
+    let mut end = described.len();
     for (i, ch) in described.char_indices() {
         match ch {
             '(' | '[' | '{' => depth += 1,
             ')' | ']' | '}' => depth -= 1,
-            ',' | ';' | ':' if depth == 0 => {
+            ',' if depth == 0 => {
                 parts.push(&described[start..i]);
                 start = i + 1;
+            }
+            // These headings introduce more parameters. Otherwise the list ends at the
+            // explanation or the notes for individual operations (e.g. audio.op).
+            ':' if depth == 0 && matches!(described[start..i].trim(), "any of" | "then any of" | "one of") => start = i + 1,
+            // A mode heading after the common arguments isn't a parameter either.
+            ':' if depth == 0 && described[start..i].trim() == "intoPattern" => {
+                end = start;
+                break;
+            }
+            ':' | ';' if depth == 0 => {
+                end = i;
+                break;
             }
             _ => {}
         }
     }
-    parts.push(&described[start..]);
+    parts.push(&described[start..end]);
     parts
         .into_iter()
         .filter_map(|part| {
             let part = part.trim();
+            let part = part.strip_prefix("else ").unwrap_or(part);
             let name: String = part.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
-            let rest = &part[name.len()..];
-            let required = !name.is_empty() && !rest.starts_with('?') && !rest.trim_start().starts_with("or ");
+            let rest = part[name.len()..].trim_start();
+            let required = !name.is_empty() && (rest.is_empty() || rest.starts_with(['(', '[', '{', '|', '+']));
             required.then_some(name)
         })
         .collect()
@@ -451,6 +465,12 @@ mod tests {
     fn template_params_skip_optional_and_bracketed() {
         assert_eq!(template_params("channel?, param (id or index), value"), ["param", "value"]);
         assert_eq!(template_params("tick? or bar? (1 = the first, as the ruler counts), numerator (1–32), denominator? (1, 2, 4)"), ["numerator"]);
+        assert_eq!(template_params("channel?, then any of: mono, porta (ms), cut"), ["mono", "porta", "cut"]);
+        assert_eq!(template_params("one of: level (0–1), value, name (typed: on, off)"), ["level", "value", "name"]);
+        assert_eq!(template_params("op (draw; effect), from?; draw: from, values"), ["op"]);
+        assert_eq!(template_params("text | path | name: answers ok, errors and warnings"), ["text"]);
+        assert_eq!(template_params("clips? (indexes: first, last), else start, end (ticks)"), ["start", "end"]);
+        assert!(template_params("steps back in the editor's own edits").is_empty());
         assert!(template_params("").is_empty());
     }
 
