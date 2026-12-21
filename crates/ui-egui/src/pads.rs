@@ -2,13 +2,14 @@
 //! the bottom left, and beside them the sample of the pad that was last touched, with the start
 //! and end of what it plays to drag. The knobs under them are that pad's settings, then the kit's.
 //!
-//! A pad is struck by pressing it: the note goes through [`LoopcraftApp::play`], as a key of the
+//! A pad is struck by pressing it: the note goes through [`LoopcraftApp::input_key`], as a key of the
 //! typing keyboard does, so it sounds, records and steps like one; the higher on the pad, the
 //! harder. A pad lights while a note of it plays. A file dragged out of the browser onto a pad
 //! becomes its sample; a right-click has the rest (load, clear, edit, copy, paste, swap).
 //! Controls go by the pad's index: `plugin.<target>.pad<n>`, `…pad<n>.<setting>`, `…pad<n>.wave`.
 
 use egui::{Align2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use loopcraft_engine::pianoroll::InputSource;
 use loopcraft_project::{ClipSource, ParamDesc, Plugin, PluginKind, Project, STEP, drum_pads as dp};
 use serde_json::{Value, json};
 
@@ -188,7 +189,7 @@ pub(crate) fn section(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, channel: 
     let was = ui.data(|d| d.get_temp::<u8>(struck_at));
     if was != struck.map(|(key, _)| key) {
         if let Some(key) = was {
-            app.play(key, false, None);
+            app.input_key(InputSource::Pad, key, false, None);
         }
         ui.data_mut(|d| d.remove::<u8>(struck_at));
         if let Some((key, vel)) = struck {
@@ -196,7 +197,7 @@ pub(crate) fn section(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, channel: 
             if app.session.channel != channel {
                 app.exec("channel.select", json!({"channel": channel}));
             }
-            app.play(key, true, Some(vel));
+            app.input_key(InputSource::Pad, key, true, Some(vel));
             ui.data_mut(|d| d.insert_temp(struck_at, key));
         }
     }

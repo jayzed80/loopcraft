@@ -28,11 +28,13 @@ pub(crate) struct Song {
     /// playing or a selection being rendered offline: what makes a sound of its own only while
     /// the song runs (the Lo-Fi's hiss and crackle) is silent then.
     pub stopped: bool,
+    /// Whether the song plays at half its tempo ([`crate::Renderer::set_half_speed`]).
+    pub slowed: bool,
 }
 
 impl Default for Song {
     fn default() -> Self {
-        Song { pos: 0.0, tps: 0.0, bar: f64::from(PPQ * 4), stopped: false }
+        Song { pos: 0.0, tps: 0.0, bar: f64::from(PPQ * 4), stopped: false, slowed: false }
     }
 }
 
@@ -69,7 +71,7 @@ impl Ctx<'_> {
 
     /// Seconds a bar takes at the block's tempo.
     pub fn bar_secs(&self) -> f32 {
-        (self.song.bar / f64::from(PPQ)) as f32 * 60.0 / self.tempo.clamp(10.0, 999.0)
+        (self.song.bar / f64::from(PPQ)) as f32 * 60.0 / crate::played_tempo(self.tempo)
     }
 }
 

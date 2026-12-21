@@ -264,6 +264,10 @@ pub struct AudioProps {
     /// Whether this automation placement has its own length. Absent in older files and on other clip types.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automation_trimmed: Option<bool>,
+    /// Source ticks of the last jump and the first tick added for it. They
+    /// differ when part of that step already fit in the placement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation_tail: Option<(Tick, Tick)>,
 }
 
 impl Default for AudioProps {
@@ -282,6 +286,7 @@ impl Default for AudioProps {
             keep_length: false,
             frozen: 0,
             automation_trimmed: None,
+            automation_tail: None,
         }
     }
 }
@@ -701,6 +706,19 @@ impl Project {
 impl Clip {
     pub fn end(&self) -> Tick {
         self.start.saturating_add(self.len)
+    }
+
+    /// Where the automatically added part of a final step yields to other clips.
+    /// Slicing changes the offset, but keeps the original source ticks.
+    pub fn automation_tail_start(&self, project: &Project) -> Option<Tick> {
+        let (jump, added) = self.audio.automation_tail?;
+        let limit = self.offset.saturating_add(self.len);
+        if limit > jump.saturating_add(STEP) {
+            return None;
+        }
+        let bar = project.bar_len_at(self.start.saturating_sub(self.offset));
+        let tail = added.max(jump).max(bar);
+        (tail < limit).then(|| self.start.saturating_add(tail.saturating_sub(self.offset)))
     }
 
     /// A clip a frozen track's audio stands for: muted and out of sight until the track is unfrozen.

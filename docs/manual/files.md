@@ -17,7 +17,7 @@ uses, which it refers to by path.
 | Recent ▸ | | The ten projects last opened or saved, newest first. One whose file is gone is dimmed: choosing it takes it off the list. **Clear list** empties it |
 | Save | <kbd>Ctrl</kbd>+<kbd>S</kbd> | Asks for a place the first time |
 | Save as… | <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+<kbd>S</kbd> | |
-| Save new version | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> | Saves beside the project under the next number: `song.loopproj`, then `song_2.loopproj` |
+| Save new version | <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>S</kbd> | Saves beside the project under the next free number: `song.loopproj`, then `song_2.loopproj`; a version that is already there is never replaced |
 | Revert to saved | | Throws away the changes since the last save |
 | Demo songs ▸ | | One of the four built-in [demo songs](#demo-songs) |
 | Save as template… | | Keeps the project as a named template |
@@ -141,7 +141,7 @@ a preview tone.)
 |---|---|---|
 | Import as | New project, Add to project, Into pattern | A new project replaces the open one (it asks first when there is unsaved work) and opens in song mode. Add to project keeps everything and adds channels, patterns and clips. Into pattern adds only notes: to the selected channel, in the selected pattern. The dialog opens on New project when the open project has no notes and no clips |
 | Channels | Auto, By track, By channel, Merged | What becomes a channel: each track of the file, each MIDI channel, or all of it as one. Auto goes by track, and by channel for a file that is a single track (format 0) |
-| Patterns | One, 4 bars, 8 bars, 16 bars, Markers | One pattern for the whole file; or one every so many bars, where stretches that hold the same notes share a pattern; or one from each marker of the file to the next. Either way clips are laid on a free playlist track so that the song plays as the file does |
+| Patterns | One, 4 bars, 8 bars, 16 bars, Markers | One pattern for the whole file; or one every so many bars, where stretches that hold the same notes share a pattern; or one from each marker of the file to the next. Either way the clips are laid out so that the song plays as the file does, on one playlist track picked as for a recorded audio take: the first unlocked track that plays (neither it nor its track group is muted; a soloed track plays even when its group is muted) and has no clips, else the first unlocked track that plays, else the first unlocked track with no clips, else the first unlocked track |
 | Tempo | on, off | On takes the file's tempo. A file that changes tempo also gets a tempo automation clip that steps as the file does. A file with no tempo at all leaves a project it is added to at its own tempo; a new project for it is at 120 BPM, as the file plays on its own |
 | Quantize | Off, 1/64, 1/32, 1/16, 1/8 | Moves the start of every note to the nearest line of that grid |
 | SoundFont | Built-in synths, or an `.sf2` file | Click for the file dialog: every channel then plays the SoundFont's preset for its track's bank and program (drums on the percussion bank) instead of a built-in synth. **Built-in** goes back to the synths. Not for Into pattern, and not in the web app |
@@ -172,7 +172,8 @@ What becomes of what is in a MIDI file:
 | Tempo changes | The project's tempo (the first) and, when there are more, a tempo automation clip of steps. With none, a new project is at 120 BPM and a project the file is added to keeps its tempo |
 | Time signature | The project's, in a new project; added to an existing project, the file does not change the signature it starts in. Each later change becomes a [signature change](playlist.md#tempo-and-time-signature) of the song. One that is not on a bar line counts from the next bar line; one a project cannot keep (more than 32 beats, or a 64th-note beat) is dropped and counted |
 | Markers and cue points | Playlist markers |
-| Pitch bend, other controllers, channel pressure, later program changes | Dropped, and counted in the report |
+| Pitch bend | A "*channel* pitch" automation clip of steps, in semitones: the wheel all the way up or down bends by the channel's bend range, which the file sets with registered parameter 0 (controllers 101 and 100 at 0, then data entry, controllers 6 and 38), or two semitones when it sets none. It starts at rest. A channel that merges several MIDI channels follows the bend of the one that plays most of its notes; the others' bends are dropped and counted unless they are the same. Notes for a pattern have no place for it, so there it is dropped and counted. Instruments that take their pitch when a note starts (the Pluck, for one) bend the notes that start during a bend, not the notes already ringing |
+| Other controllers, channel pressure, later program changes | Dropped, and counted in the report |
 | Lyrics, polyphonic aftertouch, system exclusive data, key signatures | Left out |
 
 A file that is cut short, has wrong lengths in it or garbage after its end gives what could be read
@@ -301,7 +302,8 @@ longer have any.
 - A MIDI export uses only the range (full song or pattern) and its own two choices; the audio
   options do not apply to it.
 - MIDI import and export were tested on files LoopCraft's tests build by hand and on its own
-  exports, not on files from other programs. Pitch bend is not imported.
+  exports, not on files from other programs. A MIDI export writes no pitch bend or controller
+  curves: only each channel's volume and pan at the start.
 - Controllers belong to a MIDI channel: every channel of the project that plays a MIDI channel's
   notes follows its controllers, wherever they are in the file (on a mixing track, say, or on
   another track that plays it too). What a track sets up to the MIDI channel's first note (on any

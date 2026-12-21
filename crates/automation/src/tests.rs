@@ -107,6 +107,16 @@ fn a_script_runs_in_one_call() {
 }
 
 #[test]
+fn undo_after_a_script_that_steps_history_reverts_its_last_edit() {
+    let mut c = client();
+    c.execute("transport.tempo", json!({"bpm": 110}));
+    c.tool("run_script", json!({"text": "edit.undo\ntransport.tempo {\"bpm\": 120}\ntransport.tempo {\"bpm\": 130}"}));
+    assert_eq!(c.tool("inspect", json!({}))["project"]["tempo"], 130.0);
+    c.execute("edit.undo", json!({}));
+    assert_eq!(c.tool("inspect", json!({}))["project"]["tempo"], 120.0);
+}
+
+#[test]
 fn errors_are_reported_not_fatal() {
     let mut c = client();
     for (name, arguments) in

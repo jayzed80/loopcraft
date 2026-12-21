@@ -42,11 +42,10 @@ const FADE: usize = 64;
 const SPINS: usize = 2000;
 
 /// (pattern, local range start and end, local→song shift, performance lane from 1, or 0 for the
-/// song's, whether to resume cut notes, arrangement clip index): a stretch of a pattern a
-/// block plays.
-pub(crate) type Span = (usize, f64, f64, f64, usize, bool, Option<usize>);
-/// (channel, block frame, key to reach, frames it takes): a slide note a block starts.
-pub(crate) type Slide = (usize, usize, f32, f64);
+/// song's, arrangement clip index, local bounds of the whole placement or launched pass).
+pub(crate) type Span = (usize, f64, f64, f64, usize, Option<usize>, std::ops::Range<f64>);
+/// (channel, block frame, key to reach, frames it takes, source lane): a slide note a block starts.
+pub(crate) type Slide = (usize, usize, f32, f64, usize);
 
 /// The block scratch whose size follows the project: made when a project is staged.
 #[derive(Default)]

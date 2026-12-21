@@ -26,7 +26,9 @@ use loopcraft_project::{ChannelSettings, ControllerLink, PITCH_BEND, Project, ST
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::commands::{Command, automation_add, cmd, describe, flag, index, missing, need, no_history, num, param_index, parse_target, text, toggle};
+use crate::commands::{
+    Command, automation_add, cmd, describe, flag, index, missing, need, need_index, no_history, num, param_index, parse_target, text, toggle,
+};
 use crate::{Error, Result, Session};
 
 const ON: &str = "on? (toggles when omitted)";
@@ -341,8 +343,9 @@ fn target(s: &Session, p: &Value) -> Result<(Target, String)> {
 
 /// The controller a command names: (MIDI channel, controller number).
 fn source(p: &Value) -> Result<(u8, u8)> {
-    let (cc, channel) = (need(p, "cc")?, num(p, "channel").unwrap_or(0.0));
-    if !(0.0..=f64::from(PITCH_BEND)).contains(&cc) || !(0.0..=15.0).contains(&channel) {
+    let cc = need_index(p, "cc")?;
+    let channel = if p["channel"].is_null() { 0 } else { need_index(p, "channel")? };
+    if cc > usize::from(PITCH_BEND) || channel > 15 {
         return Err(Error::BadParam(format!("'cc' is 0–{PITCH_BEND} and 'channel' 0–15")));
     }
     Ok((channel as u8, cc as u8))
@@ -533,6 +536,24 @@ mod tests {
             assert!(s.execute(id, &bad).is_err(), "{id} {bad}");
         }
         assert_eq!(s.project.controllers.len(), 2);
+    }
+
+    #[test]
+    fn fractional_controller_numbers_cannot_relink_or_move_a_parameter() {
+        let mut s = Session::default();
+        run(&mut s, "options.midiRemote", json!({"on": true}));
+        run(&mut s, "controller.link", json!({"target": {"type": "tempo"}, "cc": 7.0, "channel": 2.0}));
+        let links = s.project.controllers.clone();
+        let tempo = s.project.tempo;
+        for (cc, channel) in [(7.5, 2.0), (7.0, 2.5), (127.9, 2.0)] {
+            let link = json!({"target": {"type": "channel-volume", "channel": 1}, "cc": cc, "channel": channel});
+            assert!(s.execute("controller.link", &link).is_err());
+            assert!(s.execute("controller.input", &json!({"cc": cc, "channel": channel, "value": 1})).is_err());
+        }
+        assert_eq!(s.project.controllers, links);
+        assert_eq!(s.project.tempo, tempo);
+        run(&mut s, "controller.input", json!({"cc": 7, "channel": 2, "value": 1}));
+        assert_ne!(s.project.tempo, tempo);
     }
 
     #[test]

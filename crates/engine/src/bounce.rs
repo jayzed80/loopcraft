@@ -48,7 +48,7 @@ pub const COMMANDS: &[Command] = &[
         "track; tail? (seconds, as playlist.consolidate), sample_rate?, background? (its clips are rendered through their channels and effects to one audio clip and stay, muted, behind it)",
         freeze,
     ),
-    cmd("playlist.unfreezeTrack", "Unfreeze track", "", "", "track (its clips sound again; the frozen audio's clip and channel go)", unfreeze),
+    cmd("playlist.unfreezeTrack", "Unfreeze track", "", "", "track (its original clips sound again in this arrangement)", unfreeze),
     cmd("options.projectInfo", "Project info", "", "", "author?, genre?, comments?", project_info),
     cmd("file.saveAsTemplate", "Save as template…", "File/Save as template…", "", "name", save_template),
     cmd("file.exportData", "Project data files…", "File/Export/Project data files…", "", "path (folder the project's samples are copied into)", export_data),
@@ -329,8 +329,8 @@ fn freeze(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"path": placed["path"], "channel": placed["channel"], "clip": project.clips.len().saturating_sub(1), "track": track, "frozen": places.len()}))
 }
 
-/// Thaws a frozen track: the clips its audio stood for sound again, and the audio's clip and
-/// channel go. The file stays in the recordings folder.
+/// Replaces the frozen render with its originals in this arrangement. Other arrangements
+/// can share its audio channel, and the file stays in the recordings folder.
 fn unfreeze(s: &mut Session, p: &Value) -> Result<Value> {
     let track = crate::arrange::track_at(s, p)?;
     let mut ids: Vec<u32> = s.project.clips.iter().filter(|c| c.track == track && c.audio.frozen != 0).map(|c| c.audio.frozen).collect();
@@ -340,11 +340,22 @@ fn unfreeze(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam(format!("track {} is not frozen", track + 1)));
     }
     let mut restored = 0;
-    for clip in s.edit().clips.iter_mut().filter(|c| ids.contains(&c.audio.frozen) && c.frozen_original()) {
+    let project = s.edit();
+    project.clips.retain_mut(|clip| {
+        if !ids.contains(&clip.audio.frozen) {
+            return true;
+        }
+        if !clip.frozen_original() {
+            return false;
+        }
         (clip.muted, clip.audio.frozen) = (false, 0);
         restored += 1;
+        true
+    });
+    ids.retain(|&id| !project.all_clips().any(|c| c.audio.frozen == id || c.source == ClipSource::Audio { channel: id }));
+    if !ids.is_empty() {
+        crate::commands::remove_channels(s, &ids);
     }
-    crate::commands::remove_channels(s, &ids);
     Ok(json!({"track": track, "restored": restored}))
 }
 
@@ -514,6 +525,30 @@ mod tests {
         }
         assert_eq!(s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap()["restored"], 1);
         assert_eq!(s.project, before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn layered_arrangements_can_thaw_the_same_render_independently() {
+        let (mut s, dir) = saved_session("layer-freeze");
+        s.execute("arrangement.add", &json!({"name": "B"})).unwrap();
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+        let originals = s.project.clips.clone();
+        let channels = s.project.channels.clone();
+        s.execute("playlist.freezeTrack", &json!({"track": 0, "tail": 0})).unwrap();
+        let frozen = s.project.clips.clone();
+        let heard = played(&s);
+        assert!(heard.iter().any(|v| v.abs() > 1e-5));
+        s.execute("arrangement.select", &json!({"arrangement": 0})).unwrap();
+        s.execute("arrangement.layer", &json!({"arrangement": 1})).unwrap();
+        s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap();
+        assert_eq!(s.project.clips, originals);
+        s.execute("arrangement.select", &json!({"arrangement": 1})).unwrap();
+        assert_eq!(s.project.clips, frozen);
+        assert!(played(&s) == heard);
+        s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap();
+        assert_eq!(s.project.channels, channels);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

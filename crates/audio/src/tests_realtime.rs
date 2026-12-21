@@ -99,9 +99,12 @@ fn played(r: &mut Renderer, block: usize, frames: usize) -> AudioBuffer {
 /// more when a wrap inside a block began to end the block there (`Renderer::turn`), so that what
 /// plays after it reads its automation and tempo where the loop starts: the offline render, which
 /// does not loop, still held, and so did 0xc2cb_b066_a0b4_9bad, 0x9015_2b26_9fe0_1610 and
-/// 0x59ae_1712_be93_c5e3 looping with the block left whole.
-pub(super) const OFFLINE: u64 = 0xbab3_8349_f743_db98;
-const LOOPING: [(usize, u64); 3] = [(64, 0xc062_0f48_4bd9_c4b6), (256, 0x9dec_cc72_d073_a93f), (1024, 0x3127_d875_9e41_cdb2)];
+/// 0x59ae_1712_be93_c5e3 looping with the block left whole. All were re-taken when the Delay's
+/// line grew from 8 s to 16 s for half speed (the song has a Delay): where it reads between two
+/// samples is rounded to a longer line. With the 8 s line, 0xbab3_8349_f743_db98 offline and
+/// 0xc062_0f48_4bd9_c4b6, 0x9dec_cc72_d073_a93f and 0x3127_d875_9e41_cdb2 looping still hold.
+pub(super) const OFFLINE: u64 = 0x863c_bad4_64b5_3e80;
+const LOOPING: [(usize, u64); 3] = [(64, 0xe59b_b090_9efc_3c50), (256, 0xe135_ea4d_5916_29ae), (1024, 0x055a_9599_3f6c_f1b6)];
 /// Sines, exponentials and powers come from the platform's maths library, so the last bit is
 /// only the same where the fingerprints were taken.
 pub(super) const PINNED: bool = cfg!(all(target_os = "windows", target_arch = "x86_64"));

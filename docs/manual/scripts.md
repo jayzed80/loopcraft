@@ -45,8 +45,10 @@ script touches no file except through the commands it runs.
 unclosed repeat or a bad variable name stops it there, with its line number. A command that fails
 while it runs stops it too, and the project goes back to what it was before the script (files the
 script wrote stay written, and the project counts as unsaved). A script that runs is one undo step
-(<kbd>Ctrl</kbd>+<kbd>Z</kbd> takes it all back), unless it says `# undo: each`, or it opens a
-project or saves it under another name: then each command is a step, as it would be by hand.
+(<kbd>Ctrl</kbd>+<kbd>Z</kbd> takes it all back), unless it says `# undo: each`, it opens a
+project or saves it under another name, or it undoes or redoes (`edit.undo`, `edit.redo`,
+`edit.step`): then each command is a step, as it would be by hand, and an undo is no edit of its
+own, so a later `edit.redo` still brings back what it undid.
 
 **Bounds.** A script holds up to 10,000 lines (1 MB), runs at most 100,000 lines and turns of a
 repeat in all, nests repeats 8 deep and runs other scripts 4 deep. Past a bound it stops with an

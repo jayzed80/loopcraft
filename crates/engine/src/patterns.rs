@@ -50,6 +50,8 @@ pub(crate) fn relist(s: &mut Session, order: &[usize]) {
             _ => true,
         });
     }
+    // The picker's picks are places, which now hold other patterns (even identical ones).
+    s.view.arrange.pattern_picks = None;
     // A selected pattern that went leaves the one that took its place selected.
     s.pattern = now(selected).unwrap_or(selected).min(s.project.patterns.len().saturating_sub(1));
     crate::midiio::follow_patterns(s, now);
