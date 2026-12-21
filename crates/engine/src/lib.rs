@@ -366,6 +366,9 @@ pub struct Session {
     /// Bumped on every project change; UIs cache against it.
     pub revision: u64,
     last_drag: Option<String>,
+    /// The drag (as in `last_drag`) of a jump marker that was given a target during it: from then
+    /// on the jump keeps that target, even where it passes over it.
+    pub(crate) typed_to: Option<String>,
     /// Clock readings of the current run of tempo taps.
     pub(crate) taps: Vec<f64>,
     /// The revision the recovery copy holds.
@@ -436,6 +439,7 @@ impl Session {
             dirty: false,
             revision: 0,
             last_drag: None,
+            typed_to: None,
             taps: Vec::new(),
             autosaved: None,
             clipboard: Vec::new(),

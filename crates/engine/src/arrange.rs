@@ -1032,9 +1032,16 @@ fn marker_set(s: &mut Session, p: &Value) -> Result<Value> {
     if i >= s.project.markers.len() {
         return Err(missing("marker", i));
     }
-    let followers = jumps_following(&drag_start(s, "marker.set", p).markers, &s.project.markers, i)
+    let mut followers = jumps_following(&drag_start(s, "marker.set", p).markers, &s.project.markers, i)
         .or_else(|| jumps_following(&s.project.markers, &s.project.markers, i))
         .unwrap_or_default();
+    // A target typed earlier in this drag is kept, even where the jump passes over it.
+    let drag = text(p, "drag").map(|d| format!("marker.set:{d}"));
+    let typed = drag.is_some() && s.typed_to == drag && s.last_drag == drag;
+    if typed {
+        followers.retain(|&j| j != i);
+    }
+    s.typed_to = if typed || p.get("to").is_some() { drag } else { None };
     let project = s.edit();
     // The jumps that follow are marked (no tick is past `MAX_TICK`) so the sorts cannot lose them.
     for &j in &followers {
@@ -2659,6 +2666,13 @@ mod tests {
         run(&mut s, "marker.add", json!({"tick": 384, "name": "loop", "kind": "jump", "to": 384}));
         let at = run(&mut s, "marker.set", json!({"marker": 0, "tick": 768, "to": 96, "drag": "marker"}))["marker"].clone();
         run(&mut s, "marker.set", json!({"marker": at, "tick": 960, "drag": "marker"}));
+        assert_eq!(jumps(&s), [(960, 96)]);
+        // Passing over the typed target on the way does not make it a jump to itself again.
+        run(&mut s, "marker.set", json!({"marker": 0, "tick": 384, "to": 384}));
+        let mut at = run(&mut s, "marker.set", json!({"marker": 0, "tick": 768, "to": 96, "drag": "across"}))["marker"].clone();
+        for tick in [96, 960] {
+            at = run(&mut s, "marker.set", json!({"marker": at, "tick": tick, "drag": "across"}))["marker"].clone();
+        }
         assert_eq!(jumps(&s), [(960, 96)]);
         // With no target typed, a jump to itself follows itself through the whole drag.
         run(&mut s, "marker.set", json!({"marker": 0, "tick": 1152, "to": 1152}));
