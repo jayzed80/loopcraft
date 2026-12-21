@@ -13,17 +13,7 @@ use crate::scope::{self, Scoped};
 use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
-    no_history(cmd("file.recover", "Recover unsaved work", "", "", "", |s, _| {
-        let project = recovery().ok_or_else(|| Error::NotFound("nothing to recover".into()))?;
-        // The copy being recovered stays on disk, even when this session wrote it.
-        s.autosaved = None;
-        let warnings = s.replace_project(project, None);
-        // Recovered work has never been saved anywhere the user chose, and its copy is still on disk.
-        s.dirty = true;
-        s.autosaved = Some(s.revision);
-        s.autosave_mark = path().and_then(|p| crate::read_file(p).ok()).map(|b| fingerprint(&b));
-        Ok(json!({"warnings": warnings}))
-    })),
+    no_history(cmd("file.recover", "Recover unsaved work", "", "", "", |s, _| recover(s, || {}))),
     cmd("file.discardRecovery", "Discard recovered work", "", "", "", |_, _| {
         clear();
         Ok(Value::Null)
@@ -62,6 +52,23 @@ pub fn recovery() -> Option<Project> {
     serde_json::from_slice(&crate::read_file(path()?).ok()?).ok()
 }
 
+/// Adopts the recovery copy as this session's project. `after_read` runs once the copy is read
+/// (tests publish another session's copy there).
+fn recover(s: &mut Session, after_read: impl FnOnce()) -> Result<Value> {
+    let bytes = path().and_then(|p| crate::read_file(p).ok());
+    let project: Project = bytes.as_deref().and_then(|b| serde_json::from_slice(b).ok()).ok_or_else(|| Error::NotFound("nothing to recover".into()))?;
+    after_read();
+    // The copy being recovered stays on disk, even when this session wrote it.
+    s.autosaved = None;
+    let warnings = s.replace_project(project, None);
+    // Recovered work has never been saved anywhere the user chose, and its copy is still on disk.
+    s.dirty = true;
+    s.autosaved = Some(s.revision);
+    // The copy it loaded, not whatever the shared file holds by now.
+    s.autosave_mark = bytes.as_deref().map(fingerprint);
+    Ok(json!({"warnings": warnings}))
+}
+
 /// Tells one recovery copy from another written to the same file.
 fn fingerprint(bytes: &[u8]) -> u64 {
     use std::hash::{DefaultHasher, Hasher};
@@ -78,13 +85,41 @@ pub fn clear() {
     }
 }
 
+/// Removes the recovery copy at `path` if it is the one fingerprinted `mark`. The copy is moved
+/// aside before it is checked, so another session's copy published meanwhile lands at `path` and is
+/// never the one deleted.
+fn clear_if_mine(path: &std::path::Path, mark: u64, taken: impl FnOnce()) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    // Named by the copy sought: sessions that share a name hold the same copy.
+    let aside = path.with_extension(format!("clearing-{mark:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed)));
+    if std::fs::rename(path, &aside).is_err() {
+        return;
+    }
+    taken();
+    if crate::read_file(&aside).ok().map(|b| fingerprint(&b)) != Some(mark) {
+        // Another session's copy: put it back, unless a still later copy has taken its place.
+        if std::fs::hard_link(&aside, path).is_err() && !path.exists() {
+            let _ = std::fs::rename(&aside, path);
+        }
+    }
+    // Already gone (put back by rename) is fine.
+    let _ = std::fs::remove_file(&aside);
+}
+
 impl Session {
     /// Removes this session's recovery copy, if it wrote or adopted one and the shared file still
     /// holds it rather than another session's later copy.
     pub(crate) fn clear_autosave(&mut self) {
+        self.clear_autosave_then(|| {});
+    }
+
+    /// [`Self::clear_autosave`]; `taken` runs once the copy is moved aside (tests publish another
+    /// session's copy there).
+    fn clear_autosave_then(&mut self, taken: impl FnOnce()) {
         let mark = self.autosave_mark.take();
-        if self.autosaved.take().is_some() && mark.is_some() && mark == path().and_then(|p| crate::read_file(p).ok()).map(|b| fingerprint(&b)) {
-            clear();
+        if let (Some(_), Some(mark), Some(path)) = (self.autosaved.take(), mark, path()) {
+            clear_if_mine(&path, mark, taken);
         }
     }
 
@@ -175,6 +210,29 @@ mod tests {
         assert!(b.autosave().unwrap());
         a.execute("file.new", &json!({})).unwrap();
         assert_eq!(recovery().unwrap().tempo, 94.0, "another session's recovery copy was removed");
+        clear();
+
+        // Concurrent: B publishes while A is removing its own copy...
+        let (mut a, mut b) = (Session::default(), Session::default());
+        a.execute("transport.tempo", &json!({"bpm": 93})).unwrap();
+        assert!(a.autosave().unwrap());
+        b.execute("transport.tempo", &json!({"bpm": 92})).unwrap();
+        a.clear_autosave_then(|| assert!(b.autosave().unwrap()));
+        assert_eq!(recovery().unwrap().tempo, 92.0, "a copy published while another was cleared was removed");
+        // ...or after A has read its copy to recover it: A holds its own copy, not B's.
+        clear();
+        let (mut a, mut b) = (Session::default(), Session::default());
+        a.execute("transport.tempo", &json!({"bpm": 91})).unwrap();
+        assert!(a.autosave().unwrap());
+        b.execute("transport.tempo", &json!({"bpm": 90})).unwrap();
+        recover(&mut a, || assert!(b.autosave().unwrap())).unwrap();
+        assert_eq!(a.project.tempo, 91.0);
+        a.execute("file.new", &json!({})).unwrap();
+        assert_eq!(recovery().unwrap().tempo, 90.0, "recovering took another session's copy for its own");
+        // A copy taken aside by mistake goes back.
+        clear_if_mine(&dir.join("autosave.loopproj"), 0, || {});
+        assert_eq!(recovery().unwrap().tempo, 90.0);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains("clearing")).count(), 0);
         clear();
 
         std::fs::write(dir.join("autosave.loopproj"), b"{ damaged").unwrap();
