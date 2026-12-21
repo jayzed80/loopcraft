@@ -249,6 +249,9 @@ pub struct AudioProps {
     pub curve_out: FadeCurve,
     /// How many times as long the clip plays its sample, at the pitch it has (1 = as it is).
     pub stretch: f32,
+    /// When stretched, change speed and pitch together (tape-style resampling) instead of
+    /// preserving pitch.
+    pub resample: bool,
     /// The clip's own pitch, in semitones and cents. An unstretched clip is repitched by playing
     /// its sample faster or slower, so what it plays gets shorter or longer; a stretched one, or
     /// one that keeps its length, keeps its length.
@@ -264,6 +267,10 @@ pub struct AudioProps {
     /// Whether this automation placement has its own length. Absent in older files and on other clip types.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub automation_trimmed: Option<bool>,
+    /// Source ticks of the last jump and the first tick added for it. They
+    /// differ when part of that step already fit in the placement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub automation_tail: Option<(Tick, Tick)>,
 }
 
 impl Default for AudioProps {
@@ -277,11 +284,13 @@ impl Default for AudioProps {
             curve_in,
             curve_out,
             stretch: 1.0,
+            resample: false,
             transpose: 0.0,
             fine: 0.0,
             keep_length: false,
             frozen: 0,
             automation_trimmed: None,
+            automation_tail: None,
         }
     }
 }
@@ -701,6 +710,19 @@ impl Project {
 impl Clip {
     pub fn end(&self) -> Tick {
         self.start.saturating_add(self.len)
+    }
+
+    /// Where the automatically added part of a final step yields to other clips.
+    /// Slicing changes the offset, but keeps the original source ticks.
+    pub fn automation_tail_start(&self, project: &Project) -> Option<Tick> {
+        let (jump, added) = self.audio.automation_tail?;
+        let limit = self.offset.saturating_add(self.len);
+        if limit > jump.saturating_add(STEP) {
+            return None;
+        }
+        let bar = project.bar_len_at(self.start.saturating_sub(self.offset));
+        let tail = added.max(jump).max(bar);
+        (tail < limit).then(|| self.start.saturating_add(tail.saturating_sub(self.offset)))
     }
 
     /// A clip a frozen track's audio stands for: muted and out of sight until the track is unfrozen.

@@ -175,9 +175,16 @@ pub fn menu_item(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, item: &str, la
 /// [`menu_item`] for an entry that is more than its label (a shortcut, a tick, lettering of its
 /// own): `row` is drawn as it comes, and `label` is what the keyboard finds it by.
 pub fn menu_entry(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, item: &str, label: &str, row: MenuRow<'_>, enabled: bool) -> bool {
+    let mark = row.mark;
     let button = ui.add_enabled_ui(enabled, |ui| menu_row(ui, row, Sense::click())).inner;
     app.register_in(ui, &format!("{menu}.{item}"), button.rect);
-    access(app, ui, button.id, |node| node.set_role(Role::MenuItem));
+    access(app, ui, button.id, |node| match mark {
+        Mark::Radio(on) => {
+            node.set_role(Role::MenuItemRadio);
+            node.set_toggled(on.into());
+        }
+        _ => node.set_role(Role::MenuItem),
+    });
     // In a scroll area it is read where the area starts, wherever it has been scrolled to.
     let scrolled = ui.stack().iter().any(|above| above.kind() == Some(egui::UiKind::ScrollArea));
     app.focus.entry_at(&button, label, focus::Menu::Item, if scrolled { ui.clip_rect().min } else { button.rect.min });
@@ -211,13 +218,74 @@ pub fn list_item(app: &mut LoopcraftApp, ui: &mut Ui, menu: &str, item: &str, la
 pub fn submenu(app: &mut LoopcraftApp, ui: &Ui, id: &str, label: &str, entry: &Response) {
     app.register_in(ui, id, entry.rect);
     app.focus.entry(entry, label, focus::Menu::Sub);
+    tell_submenu(app, ui, entry);
+}
+
+/// Tells assistive technology that the entry `entry` of the open menu in `ui` opens a submenu: a
+/// menu item with a popup menu, expanded while that submenu is open, that expanding opens and
+/// collapsing closes ([`focus::Focus::opens`]).
+pub fn tell_submenu(app: &mut LoopcraftApp, ui: &Ui, entry: &Response) {
+    let open = egui::containers::menu::MenuState::from_ui(ui, |state, _| state.open_item == Some(egui::containers::menu::SubMenu::id_from_widget_id(entry.id)));
+    app.focus.opens(entry.id, open);
+    access(app, ui, entry.id, |node| {
+        node.set_role(Role::MenuItem);
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.set_expanded(open);
+        node.add_action(if open { egui::accesskit::Action::Collapse } else { egui::accesskit::Action::Expand });
+    });
 }
 
 /// An entry of an open menu that opens the submenu `content` while the pointer is on it (or it is
-/// clicked); register it with [`submenu`].
+/// clicked); register it with [`submenu`]. Assistive technology that collapses the entry closes
+/// the submenu, and it stays shut, even under a pointer that rests on the entry, until the pointer
+/// moves, something is clicked or a key is pressed.
 pub fn sub_menu(ui: &mut Ui, label: &str, content: impl FnOnce(&mut Ui)) -> Response {
+    use egui::containers::menu::{MenuState, SubMenu};
     let entry = menu_row(ui, MenuRow::new(label).sub(), Sense::click());
-    egui::containers::menu::SubMenu::new().show(ui, &entry, content);
+    let (target, sub, shut) = (entry.id.accesskit_id(), SubMenu::id_from_widget_id(entry.id), entry.id.with("collapsed"));
+    let pass = ui.ctx().cumulative_pass_nr();
+    let collapse = ui.input(|i| {
+        i.events.iter().any(|e| matches!(e, egui::Event::AccessKitActionRequest(r) if r.action == egui::accesskit::Action::Collapse && r.target_node == target))
+    });
+    let closed = collapse
+        && MenuState::from_ui(ui, |state, _| {
+            let open = state.open_item == Some(sub);
+            if open {
+                state.open_item = None;
+            }
+            open
+        });
+    // The menu a submenu opens from, so a closing one can tell the keyboard was somewhere under it.
+    let parent_of = |layer: egui::Id| layer.with("loopcraft.sub_menu.parent");
+    ui.data_mut(|d| d.insert_temp(parent_of(sub), ui.layer_id()));
+    // A command of the closed submenu (or of one under it) that had the keyboard went with it: back
+    // to the entry, so the arrows go on in this menu.
+    if closed {
+        let focused = ui.ctx().memory(|m| m.focused()).and_then(|id| ui.ctx().read_response(id));
+        let mut layer = focused.map(|resp| resp.layer_id);
+        // (Bounded: submenus nest a few deep.)
+        for _ in 0..16 {
+            match layer {
+                Some(at) if at.id != sub && at != ui.layer_id() => layer = ui.data(|d| d.get_temp::<egui::LayerId>(parent_of(at.id))),
+                _ => break,
+            }
+        }
+        if layer.is_some_and(|at| at.id == sub) {
+            ui.memory_mut(|m| m.request_focus(entry.id));
+        }
+    }
+    // Kept shut only while the menu stays on screen and nothing but assistive technology acts.
+    let stirred = entry.clicked()
+        || ui.input(|i| {
+            i.pointer.delta() != egui::Vec2::ZERO || i.pointer.any_click() || i.events.iter().any(|e| matches!(e, egui::Event::Key { pressed: true, .. }))
+        });
+    let held = closed || (!stirred && ui.data(|d| d.get_temp::<u64>(shut)).is_some_and(|last| last.saturating_add(1) >= pass));
+    if held {
+        ui.data_mut(|d| d.insert_temp(shut, pass));
+    } else {
+        ui.data_mut(|d| d.remove::<u64>(shut));
+        SubMenu::new().show(ui, &entry, content);
+    }
     entry
 }
 
@@ -1398,16 +1466,22 @@ pub fn dropdown(app: &mut LoopcraftApp, ui: &Ui, id: &str, rect: Rect, shown: &s
     label(p, Rect::from_min_max(rect.min + vec2(6.0, 0.0), rect.max - vec2(16.0, 0.0)), shown, size, mix(t::TEXT(), t::KNOB_MARK(), near));
     caret(p, rect.right_center() - vec2(10.0, 0.0), mix(t::TEXT_DIM(), t::ACCENT(), near));
     let mut picked = None;
-    egui::Popup::menu(&resp).show(|ui| {
-        for (n, name) in options.iter().enumerate() {
-            let item = menu_row(ui, MenuRow::new(*name).mark(Mark::Radio(current == Some(n))), Sense::click());
-            app.register_in(ui, &format!("{id}.{n}"), item.rect);
-            app.focus.entry(&item, name, focus::Menu::Item);
-            if item.clicked() {
-                picked = Some(n);
-                ui.close();
+    let max_h = (ui.ctx().content_rect().height() - 24.0).max(120.0);
+    egui::Popup::menu(&resp).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside).show(|ui| {
+        egui::ScrollArea::vertical().max_height(max_h).show(ui, |ui| {
+            for (n, name) in options.iter().enumerate() {
+                let item = menu_row(ui, MenuRow::new(*name).mark(Mark::Radio(current == Some(n))), Sense::click());
+                app.register_in(ui, &format!("{id}.{n}"), item.rect);
+                app.focus.entry(&item, name, focus::Menu::Item);
+                if item.gained_focus() {
+                    item.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+                }
+                if item.clicked() {
+                    picked = Some(n);
+                    ui.close();
+                }
             }
-        }
+        });
     });
     picked
 }

@@ -66,7 +66,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, place
     p.text(head.left_center() + vec2(6.0, 0.0), Align2::LEFT_CENTER, "Markers", font(12.0), t::TEXT_DIM());
     p.line_segment([head.left_bottom(), lane.right_bottom()], line(t::BORDER()));
     let down = ui.painter().with_clip_rect(Rect::from_min_max(lane.min, pos2(lane.right(), foot)));
-    let hint = "Time marker: click to jump, drag to move (Alt: off the grid), double-click (or Ctrl+click its left edge) to select up to the next marker, right-click to rename and more";
+    let hint = "Time marker: click or press Enter to jump, drag to move (Alt: off the grid), double-click, Ctrl+click its left edge or press Ctrl+Enter (Cmd+Enter on Mac) to select up to the next marker, right-click to rename and more";
     for (i, marker) in marks.iter().filter_map(|i| Some((*i, project.markers.get(*i)?))) {
         let x = place.x_of(marker.tick as f32);
         let wide = p.layout_no_wrap(marker.name.clone(), font(12.0), Color32::WHITE).size().x + 2.0 * PAD;
@@ -83,9 +83,9 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, place
         if resp.drag_started_by(egui::PointerButton::Primary) {
             app.playlist.markers.drag = Some(i);
         }
-        // Ctrl on the tab's left edge, or a double-click anywhere on it, selects the marker's section.
         let edge = resp.interact_pointer_pos().is_some_and(|at| at.x < x + PAD) && ui.input(|input| input.modifiers.command);
-        if resp.double_clicked() || (edge && resp.clicked()) {
+        let select = resp.has_focus() && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter));
+        if select || resp.double_clicked() || (edge && resp.clicked()) {
             app.exec("playlist.selectTime", json!({"marker": i}));
         } else if resp.clicked() {
             app.exec("transport.seek", json!({"tick": marker.tick}));
@@ -154,4 +154,29 @@ fn menu(app: &mut LoopcraftApp, resp: &egui::Response, project: &Project, i: usi
             app.exec("marker.remove", json!({"marker": i}));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rig::Rig;
+
+    #[test]
+    fn a_focused_marker_selects_its_section_from_the_keyboard() {
+        const BAR: u32 = 384;
+        let mut rig = Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.run("playlist.addClip", json!({"track": 0, "start": 0, "len": 8 * BAR}));
+        for (bar, name) in [(0, "Intro"), (2, "Verse"), (6, "Outro")] {
+            rig.run("marker.add", json!({"tick": bar * BAR, "name": name}));
+        }
+        rig.run("transport.mode", json!({"mode": "song"}));
+        rig.h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique("playlist.marker0")));
+        rig.key("Tab");
+        assert!(rig.h.ctx.memory(|m| m.has_focus(egui::Id::unique("playlist.marker1"))));
+        rig.send("ui.key", json!({"key": "Enter", "ctrl": true}));
+        assert_eq!(rig.app().session.view.arrange.time, Some((2 * BAR, 6 * BAR)));
+        assert_eq!(rig.app().transport.tick, 0.0);
+        rig.key("Enter");
+        assert_eq!(rig.app().transport.tick, f64::from(2 * BAR));
+    }
 }

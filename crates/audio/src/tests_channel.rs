@@ -997,6 +997,231 @@ fn the_polyphony_limit_ends_the_oldest_held_note() {
 }
 
 #[test]
+fn a_delayed_hit_applies_the_voice_limit_when_it_sounds() {
+    let note = |start, key| Note { start, key, len: PPQ, ..Note::default() };
+    let mut p = project(vec![(tone(&[("max_voices", 1.0), ("offset", 100.0)]), vec![note(92, 69)])]);
+    p.patterns.push(Default::default());
+    p.patterns[1].notes.insert(p.channels[0].id, vec![note(84, 57)]);
+    let clip =
+        |track, len| Clip { track, start: 0, len, offset: 0, source: ClipSource::Pattern { index: track }, muted: false, group: 0, audio: Default::default() };
+    // The first clip queues A4 at the beat. A3 from the other placement starts after
+    // that beat but before A4 sounds, so A4 must still take its one voice.
+    let hear = |len, frames| {
+        let clips = vec![clip(0, len), clip(1, 2 * PPQ)];
+        let mut r = Renderer::new(Arc::new(Project { clips, ..p.clone() }), bank(), SR as f32);
+        r.mode = PlayMode::Song;
+        r.play();
+        live(&mut r, frames, 0.95)
+    };
+    for frames in [128, 4096] {
+        let (short, long) = (hear(PPQ, frames), hear(2 * PPQ, frames));
+        assert!(near(hz(&short, 0.54, 0.575), 57));
+        assert!(near(hz(&short, 0.7, 0.9), 69));
+        let ratio = energy(&short, 0.7, 0.9) / energy(&long, 0.7, 0.9);
+        assert!((ratio - 1.0).abs() < 0.01, "one voice with either clip length in blocks of {frames}: {ratio}");
+    }
+}
+
+#[test]
+fn a_late_hat_rings_past_the_pattern_wrap_and_each_placement() {
+    let mut p = Project { tempo: 140.0, ..Project::default() };
+    let hit = Note { start: 372, len: 12, key: 60, ..Note::default() };
+    p.patterns[0].notes.insert(p.channels[2].id, vec![hit]);
+    let clip =
+        |start| Clip { track: 0, start, len: 384, offset: 0, source: ClipSource::Pattern { index: 0 }, muted: false, group: 0, audio: Default::default() };
+    p.clips = vec![clip(0), clip(384)];
+    let hear = |p: &Project, mode| render_offline(Arc::new(p.clone()), bank(), 8000, mode, 0.5);
+    let bar = 4.0 * 60.0 / 140.0;
+    let check = |out: &AudioBuffer, end: f64, offset: f64| {
+        let expected = end - bar * 12.0 / 384.0 + offset;
+        assert_eq!(energy(out, end - 0.1, expected - 0.001), 0.0);
+        assert!(energy(out, expected, expected + 0.03) > 0.0, "missing hit at {expected}");
+    };
+    for offset in [40.0, 60.0] {
+        assert!(p.channels[2].settings.set("offset", offset));
+        let seconds = f64::from(offset) / 1000.0;
+        check(&hear(&p, PlayMode::Pattern(0)), bar, seconds);
+        let song = hear(&p, PlayMode::Song);
+        check(&song, bar, seconds);
+        check(&song, bar * 2.0, seconds);
+    }
+
+    // Across a live wrap, even when the last block is shorter than the delay.
+    let mut r = Renderer::new(Arc::new(p), bank(), 8000.0);
+    r.play();
+    let mut out = vec![0.0; 2 * 15000];
+    for block in out.chunks_mut(128) {
+        r.render(block);
+    }
+    let wrap = (bar * 8000.0).ceil() as usize;
+    assert!(out[..2 * wrap].iter().all(|s| *s == 0.0));
+    assert!(out[2 * wrap..].iter().any(|s| s.abs() > 1e-4));
+}
+
+#[test]
+fn a_range_ending_on_a_whole_frame_keeps_the_delayed_hit_in_its_tail() {
+    let mut p = Project { tempo: 140.0, ..Project::default() };
+    assert!(p.channels[2].settings.set("offset", 60.0));
+    p.patterns[0].notes.insert(p.channels[2].id, vec![Note { start: 372, len: 12, ..Note::default() }]);
+    p.clips.push(Clip { track: 0, start: 0, len: 768, offset: 0, source: ClipSource::Pattern { index: 0 }, muted: false, group: 0, audio: Default::default() });
+    // The first bar is exactly 75600 frames. Adding up blocks in ticks can fall just short.
+    let render = |end| render_span(Arc::new(p.clone()), bank(), 44100, PlayMode::Song, Some((0, end)), 0.5);
+    let (short, body) = render(384);
+    let (whole, _) = render(768);
+    assert_eq!(body, 75600);
+    assert!(short.channels[0][..body].iter().all(|s| *s == 0.0));
+    assert!(short.channels[0][body..].iter().any(|s| s.abs() > 1e-4));
+    assert!(short.channels[0] == whole.channels[0][..short.frames()], "the tail plays the same single hit as the longer range");
+
+    // Neither tick 372 nor its delayed onset at 385.44 lies in this window. In a live
+    // loop the missing membership check would schedule a new hit on every lap.
+    let range = Some((380, 384));
+    let p = Arc::new(p);
+    let (empty, _) = render_span(p.clone(), bank(), 44100, PlayMode::Song, range, 0.5);
+    assert_eq!(empty.peak(), 0.0);
+    let mut r = Renderer::new(p, bank(), 44100.0);
+    r.mode = PlayMode::Song;
+    r.set_loop(range);
+    r.seek(380.0);
+    r.play();
+    let mut out = vec![0.0; 2 * 4096];
+    for block in out.chunks_mut(256) {
+        r.render(block);
+    }
+    assert!(out.iter().all(|s| *s == 0.0));
+}
+
+#[test]
+fn stopping_a_pad_cancels_only_its_own_delayed_slide() {
+    use loopcraft_project::perform::{LaunchMode, Quantize};
+
+    // Both pads use one synth. The second holds A3 and slides to E4 after the beat.
+    // The first pad slides it on to A4 a little later, unless stopped at that beat.
+    let slide = |start, key| Note { start, key, len: 4, slide: true, ..Note::default() };
+    let pad =
+        |track| Clip { track, start: 0, len: PPQ, offset: 0, source: ClipSource::Pattern { index: track }, muted: false, group: 0, audio: Default::default() };
+    let mut p = project(vec![(tone(&[("offset", 100.0)]), vec![slide(92, 69)])]);
+    p.patterns.push(Default::default());
+    p.patterns[1].notes.insert(p.channels[0].id, vec![at(0, 8, 57), slide(80, 64)]);
+    p.clips = vec![pad(0), pad(1)];
+    for (mode, stop, expected) in [(LaunchMode::Trigger, false, 69), (LaunchMode::Trigger, true, 64), (LaunchMode::Loop, true, 64)] {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank(), SR as f32);
+        r.mode = PlayMode::Song;
+        r.perform(true, 0.0);
+        r.launch(0, Some(0), mode, Quantize::None);
+        r.launch(1, Some(1), LaunchMode::Trigger, Quantize::None);
+        r.play();
+        r.render(&mut [0.0; 256]);
+        if stop {
+            assert_eq!(r.launch(0, None, mode, Quantize::Beat), Some(f64::from(PPQ)));
+        }
+        let out = live(&mut r, 128, 0.9);
+        assert!(near(hz(&out, 0.2, 0.4), 57));
+        assert!(near(hz(&out, 0.7, 0.85), expected), "{mode:?}, stop {stop}");
+    }
+}
+
+#[test]
+fn a_slice_between_the_written_and_delayed_start_does_not_repeat_the_hit() {
+    let mut p = project(vec![(hat(false, &[("offset", 60.0)]), vec![at(4, 1, 60)])]);
+    let whole = Clip { track: 0, start: 0, len: 384, offset: 0, source: ClipSource::Pattern { index: 0 }, muted: false, group: 0, audio: Default::default() };
+    p.clips.push(whole.clone());
+    let hear = |p: &Project| render_offline(Arc::new(p.clone()), bank(), 8000, PlayMode::Song, 0.5);
+    let once = hear(&p);
+    assert!(energy(&once, 0.56, 0.6) > 0.0);
+    p.clips = vec![Clip { len: 100, ..whole.clone() }, Clip { start: 100, offset: 100, len: 284, ..whole }];
+    for resume in [false, true] {
+        p.play_cut_notes = resume;
+        assert!(hear(&p).channels == once.channels, "resume {resume}");
+    }
+    p.clips[0].muted = true;
+    assert!(hear(&p).channels == once.channels, "the right piece alone can resume the pending hit");
+    p.play_cut_notes = false;
+    assert!(hear(&p).channels == once.channels, "the hit has not started at the cut");
+    // At 120 BPM the hit written at 96 sounds at 107.52. A trim after it
+    // really does cut the note and must not restart it with the option off.
+    p.clips[1].start = 110;
+    p.clips[1].offset = 110;
+    assert_eq!(hear(&p).peak(), 0.0);
+}
+
+// At 140 BPM and 14336 Hz a tick takes exactly 64 frames. Compare both a range
+// export and a live seek with the same samples from uninterrupted playback.
+fn seek_range(p: &Project, from: Tick) -> AudioBuffer {
+    render_span(Arc::new(p.clone()), bank(), 14336, PlayMode::Song, Some((from, 480)), 0.0).0
+}
+
+fn check_seek(p: &Project, from: Tick, through: &AudioBuffer, looping: bool) {
+    let expected = &through.channels[0][(from - 368) as usize * 64..];
+    assert!(expected.iter().any(|s| s.abs() > 1e-4));
+    assert!(seek_range(p, from).channels[0] == expected);
+    let mut r = Renderer::new(Arc::new(p.clone()), bank(), 14336.0);
+    r.mode = PlayMode::Song;
+    if looping {
+        r.set_loop(Some((from, 480)));
+    }
+    r.seek(f64::from(from));
+    r.play();
+    let mut out = vec![0.0; 2 * expected.len()];
+    for block in out.chunks_mut(if looping { 2 * expected.len() } else { 2 * 64 }) {
+        r.render(block);
+    }
+    assert!(out.iter().step_by(2).eq(expected));
+}
+
+#[test]
+fn a_seek_recovers_a_delayed_hit_from_the_previous_pattern_placement() {
+    let mut p = Project { tempo: 140.0, ..Project::default() };
+    assert!(p.channels[2].settings.set("offset", 60.0));
+    p.patterns[0].notes.insert(p.channels[2].id, vec![Note { start: 372, len: 12, key: 60, ..Note::default() }]);
+    let clip =
+        |start| Clip { track: 0, start, len: 384, offset: 0, source: ClipSource::Pattern { index: 0 }, muted: false, group: 0, audio: Default::default() };
+    p.clips = vec![clip(0), clip(384)];
+    let through = seek_range(&p, 368);
+    // The first hit plays at tick 385.44.
+    for from in [384, 385] {
+        check_seek(&p, from, &through, false);
+    }
+    assert_eq!(seek_range(&p, 386).peak(), 0.0);
+    p.clips[0].muted = true;
+    assert_eq!(seek_range(&p, 384).peak(), 0.0);
+}
+
+#[test]
+fn seeking_into_a_slice_before_a_delayed_hit_keeps_its_full_gate_once() {
+    let mut p = Project { tempo: 140.0, ..Project::default() };
+    assert!(p.channels[2].settings.set("offset", 100.0));
+    p.patterns[0].notes.insert(p.channels[2].id, vec![Note { start: 372, len: 12, key: 60, ..Note::default() }]);
+    let piece =
+        |start, len| Clip { track: 0, start, len, offset: start, source: ClipSource::Pattern { index: 0 }, muted: false, group: 0, audio: Default::default() };
+    p.clips.push(piece(0, 480));
+    let through = seek_range(&p, 368);
+    // The hit at 394.4 sounds six ticks into a seek to 388.
+    assert_eq!(through.channels[0][20 * 64..].iter().position(|s| s.abs() > 1e-4).unwrap() / 64, 6);
+    for resume in [true, false] {
+        p.play_cut_notes = resume;
+        p.clips = vec![piece(384, 96)];
+        for adjacent in [false, true] {
+            if adjacent {
+                p.clips.push(piece(0, 384));
+            }
+            assert!(seek_range(&p, 368).channels == through.channels);
+            check_seek(&p, 388, &through, false);
+            assert_eq!(seek_range(&p, 396).peak(), 0.0, "no restart after the hit");
+        }
+    }
+    // A piece ending at 392 can pass on the hit from the left but cannot start one.
+    p.clips[0].len = 8;
+    assert!(seek_range(&p, 368).channels == through.channels);
+    check_seek(&p, 388, &through, true);
+    p.clips[1].muted = true;
+    assert_eq!(seek_range(&p, 388).peak(), 0.0);
+    p.clips[1].muted = false;
+    p.clips.push(piece(392, 88));
+    check_seek(&p, 388, &through, true);
+}
+
+#[test]
 fn timing_tuning_and_levels_reach_the_sound() {
     let kick = |set: &[(&str, f32)], swing: f32| {
         let mut p = project(vec![(Channel { settings: settings(set), volume: 1.0, ..Channel::default() }, vec![at(1, 1, 60)])]);

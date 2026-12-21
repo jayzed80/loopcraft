@@ -91,7 +91,14 @@ pub enum Snap {
     /// Each editor's own grid: steps in the piano roll, beats in the playlist.
     #[default]
     Auto,
+    SixthStep,
+    QuarterStep,
+    ThirdStep,
+    HalfStep,
     Step,
+    SixthBeat,
+    QuarterBeat,
+    ThirdBeat,
     HalfBeat,
     Beat,
     Bar,
@@ -102,7 +109,14 @@ impl Snap {
     pub fn label(self) -> &'static str {
         match self {
             Snap::Auto => "Line",
+            Snap::SixthStep => "1/6 step",
+            Snap::QuarterStep => "1/4 step",
+            Snap::ThirdStep => "1/3 step",
+            Snap::HalfStep => "1/2 step",
             Snap::Step => "Step",
+            Snap::SixthBeat => "1/6 beat",
+            Snap::QuarterBeat => "1/4 beat",
+            Snap::ThirdBeat => "1/3 beat",
             Snap::HalfBeat => "Half beat",
             Snap::Beat => "Beat",
             Snap::Bar => "Bar",
@@ -113,9 +127,17 @@ impl Snap {
     /// The ticks between its lines, where `auto` is the editor's own grid and `beat` and `bar` the
     /// signature's in force.
     pub fn cell(self, auto: u32, beat: u32, bar: u32) -> u32 {
+        let step = loopcraft_project::STEP;
         match self {
             Snap::Auto => auto,
-            Snap::Step => loopcraft_project::STEP,
+            Snap::SixthStep => (step / 6).max(1),
+            Snap::QuarterStep => (step / 4).max(1),
+            Snap::ThirdStep => (step / 3).max(1),
+            Snap::HalfStep => (step / 2).max(1),
+            Snap::Step => step,
+            Snap::SixthBeat => (beat / 6).max(1),
+            Snap::QuarterBeat => (beat / 4).max(1),
+            Snap::ThirdBeat => (beat / 3).max(1),
             Snap::HalfBeat => (beat / 2).max(1),
             Snap::Beat => beat,
             Snap::Bar => bar.max(1),
@@ -130,7 +152,14 @@ impl Snap {
             Snap::HalfBeat => Snap::Beat,
             Snap::Beat => Snap::Bar,
             Snap::Bar => Snap::None,
-            Snap::None => Snap::Auto,
+            Snap::None => Snap::SixthStep,
+            Snap::SixthStep => Snap::QuarterStep,
+            Snap::QuarterStep => Snap::ThirdStep,
+            Snap::ThirdStep => Snap::HalfStep,
+            Snap::HalfStep => Snap::SixthBeat,
+            Snap::SixthBeat => Snap::QuarterBeat,
+            Snap::QuarterBeat => Snap::ThirdBeat,
+            Snap::ThirdBeat => Snap::Auto,
         }
     }
 }
@@ -541,5 +570,34 @@ mod tests {
         // A file with a beat unit that is no note value plays in quarters.
         let odd: Project = serde_json::from_str(r#"{"beats_per_bar": 5, "beat_unit": 3}"#).unwrap();
         assert_eq!((odd.beat_ticks(), odd.bar_ticks(), Project::default().beat_unit), (96, 480, 4));
+    }
+
+    #[test]
+    fn fine_snap_subdivisions_scale_with_step_and_active_beat_length() {
+        let step = loopcraft_project::STEP;
+        // 4/4: beat = 96 ticks, bar = 384 ticks.
+        assert_eq!(Snap::SixthStep.cell(step, 96, 384), step / 6);
+        assert_eq!(Snap::QuarterStep.cell(step, 96, 384), step / 4);
+        assert_eq!(Snap::ThirdStep.cell(step, 96, 384), step / 3);
+        assert_eq!(Snap::HalfStep.cell(step, 96, 384), step / 2);
+        assert_eq!(Snap::SixthBeat.cell(step, 96, 384), 16);
+        assert_eq!(Snap::QuarterBeat.cell(step, 96, 384), 24);
+        assert_eq!(Snap::ThirdBeat.cell(step, 96, 384), 32);
+        // Non-quarter-note 6/8: beat = 48 ticks (eighth note), bar = 288 ticks.
+        assert_eq!(Snap::SixthBeat.cell(step, 48, 288), 8);
+        assert_eq!(Snap::QuarterBeat.cell(step, 48, 288), 12);
+        assert_eq!(Snap::ThirdBeat.cell(step, 48, 288), 16);
+        // Cycling covers every subdivision and returns to Auto without skipping any.
+        let mut cur = Snap::Auto;
+        let mut seen = Vec::new();
+        for _ in 0..13 {
+            seen.push(cur);
+            cur = cur.next();
+        }
+        assert_eq!(cur, Snap::Auto);
+        assert_eq!(seen[1], Snap::Step);
+        for expected in [Snap::SixthStep, Snap::QuarterStep, Snap::ThirdStep, Snap::HalfStep, Snap::SixthBeat, Snap::QuarterBeat, Snap::ThirdBeat] {
+            assert!(seen.contains(&expected), "missing {expected:?} in toolbar cycle");
+        }
     }
 }

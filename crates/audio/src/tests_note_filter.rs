@@ -565,7 +565,7 @@ fn which_channels_notes_may_wait_goes_down_the_layers_as_far_as_notes_do() {
 
 #[test]
 fn a_full_handoff_queue_lets_the_latest_go_for_an_earlier_one() {
-    let h = |at: u64| Handoff { voice: 1, channel: 0, slide: 0, at, shift: Some((0.0, 0.0)), glide: None, note: None };
+    let h = |at: u64| Handoff { voice: 1, channel: 0, slide: 0, slide_lane: 0, at, shift: Some((0.0, 0.0)), glide: None, note: None };
     let mut queue = Vec::with_capacity(2);
     for at in [30, 10] {
         queue_handoff(&mut queue, 2, h(at));

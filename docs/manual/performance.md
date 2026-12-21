@@ -62,7 +62,7 @@ reader hears each pad as its track, its clip, its column and its state, like "Dr
 ## With a MIDI controller
 
 Choose a channel in the **MIDI pads** list (off by default). Notes on that channel from any open MIDI
-input launch pads instead of playing the selected channel: note 36 (C2) is the first column of the
+input launch pads instead of playing the selected channel: note 36 (C3) is the first column of the
 first row, the next seven notes the columns after it, and each following row of eight notes the next
 track that has clips. A note that is let go lets go of its pad (which stops a gate clip). Notes on
 other channels play as they always do, and controller links keep moving their parameters while you

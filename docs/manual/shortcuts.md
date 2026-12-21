@@ -47,7 +47,8 @@ run only while the grid has the keyboard (see [the piano roll](piano-roll.md#fro
 - On macOS, <kbd>Ctrl</kbd> in these tables is <kbd>Cmd</kbd>.
 - While the typing keyboard is on, letter keys without a modifier play notes.
 - A window's own keys cannot be changed, and neither can the keys that move the keyboard among
-  the controls (<kbd>Tab</kbd>, <kbd>F10</kbd>, the arrows). Like the piano roll, the playlist has rebindable grid commands
+  the controls (<kbd>Tab</kbd>, <kbd>F10</kbd>, the arrows) or let go of them (<kbd>Escape</kbd>):
+  no command or script can have them. Like the piano roll, the playlist has rebindable grid commands
   (`playlist.cursor…`) for placing, moving, trimming and removing clips. Each grid has its own bindings.
 - Record is <kbd>Shift</kbd>+<kbd>R</kbd> and not <kbd>R</kbd> alone, which is a note of the
   typing keyboard. <kbd>Alt</kbd>+<kbd>T</kbd> is Add time marker, so it does not open the Tools

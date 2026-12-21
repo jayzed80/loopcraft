@@ -84,7 +84,16 @@ pub struct Picked {
     /// The point (automation clip, index) the open point menu is for.
     pub menu: Option<(usize, usize)>,
     /// The point the last click added: a double-click opens the editor and takes it back.
-    pub added: Option<(usize, usize)>,
+    pub added: Option<AddedPoint>,
+}
+
+/// The first click can resize the clip under the pointer. Keep its original
+/// bounds until the second click, and only cancel this particular edit.
+pub struct AddedPoint {
+    pub clip: usize,
+    pub rect: egui::Rect,
+    pub revision: u64,
+    pub drag: String,
 }
 
 /// Where a curve lies on screen.

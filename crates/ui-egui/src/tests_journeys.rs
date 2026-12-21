@@ -162,6 +162,11 @@ fn journey_1_a_first_beat_from_an_empty_project() {
     rig.drag(display, display - egui::vec2(0.0, 30.0));
     let faster = rig.app().session.project.tempo;
     assert!(faster > tempo + 5.0 && faster <= 999.0, "{tempo} -> {faster}");
+    // Its right-click menu plays at half speed, and the tempo stays as it is.
+    for on in [true, false] {
+        rig.pick(display, "transport.tempo.menu", "halfSpeed");
+        assert_eq!((rig.app().session.half_speed, rig.app().session.project.tempo), (on, faster));
+    }
 
     // A second pattern from the pattern selector's +, with a kick off the beat.
     rig.click("pattern.add");

@@ -85,6 +85,87 @@ fn a_launched_clip_loops_in_time() {
 }
 
 #[test]
+fn a_delayed_hit_follows_each_launched_pass_unless_the_lane_is_cut() {
+    let mut p = Project { tempo: 140.0, clips: vec![clip(0, 0, 0)], ..Project::default() };
+    assert!(p.channels[2].settings.set("offset", 60.0));
+    p.patterns[0].notes.insert(p.channels[2].id, vec![Note { start: 372, len: 12, ..Note::default() }]);
+    // A silent pad on the same lane to switch to.
+    p.patterns.push(Default::default());
+    p.clips.push(clip(0, BAR, 1));
+    let bar = (f64::from(SR) * 240.0 / 140.0).ceil() as usize;
+    let launch = |mode| {
+        let mut r = performing(p.clone());
+        r.launch(0, Some(0), mode, Quantize::None);
+        r.play();
+        r
+    };
+    for mode in [LaunchMode::Trigger, LaunchMode::Loop] {
+        let mut r = launch(mode);
+        let played = render(&mut r, 2 * bar + 3000);
+        assert!(played[..2 * bar].iter().all(|s| *s == 0.0));
+        assert!(played[2 * bar..4 * bar].iter().any(|s| s.abs() > 1e-4));
+        assert_eq!(played[4 * bar..].iter().any(|s| s.abs() > 1e-4), mode.loops());
+
+        let mut placed = p.clone();
+        if mode.loops() {
+            placed.clips.push(clip(0, BAR, 0));
+        }
+        let mut reference = Renderer::new(Arc::new(placed), Arc::new(SampleBank::new()), SR);
+        (reference.mode, reference.looping) = (PlayMode::Song, false);
+        reference.play();
+        same(&played, &render(&mut reference, played.len() / 2));
+    }
+
+    for (mode, next) in [(LaunchMode::Loop, None), (LaunchMode::Trigger, None), (LaunchMode::Trigger, Some(1))] {
+        let mut r = launch(mode);
+        let _ = render(&mut r, bar / 2);
+        assert_eq!(r.launch(0, next, mode, Quantize::Bar), Some(f64::from(BAR)));
+        assert!(render(&mut r, bar).iter().all(|s| *s == 0.0), "a stop or switch at the line cancels the pending hit: {mode:?}, {next:?}");
+    }
+
+    // The pass ends at 380, the switch is at 384, and the hit is due at 394.4.
+    p.clips[0].len = 380;
+    assert!(p.channels[2].settings.set("offset", 100.0));
+    for switch in [false, true] {
+        let mut r = performing(p.clone());
+        r.launch(0, Some(0), LaunchMode::Trigger, Quantize::None);
+        r.play();
+        let _ = render(&mut r, bar / 2);
+        if switch {
+            assert_eq!(r.launch(0, Some(1), LaunchMode::Trigger, Quantize::Bar), Some(f64::from(BAR)));
+        }
+        let heard = render(&mut r, bar).iter().any(|s| s.abs() > 1e-4);
+        assert_eq!(heard, !switch);
+    }
+}
+
+#[test]
+fn a_trimmed_pad_plays_only_delayed_hits_that_reach_its_pass() {
+    let mut p = Project { tempo: 140.0, clips: vec![Clip { offset: BAR, ..clip(0, 0, 0) }], ..Project::default() };
+    assert!(p.channels[2].settings.set("offset", 60.0));
+    p.patterns[0].notes.insert(p.channels[2].id, vec![Note { start: 372, len: 12, ..Note::default() }]);
+    for mode in [LaunchMode::Trigger, LaunchMode::Loop] {
+        for resume in [false, true] {
+            p.play_cut_notes = resume;
+            let launch = |len| {
+                let mut pad = p.clone();
+                pad.clips[0].len = len;
+                let mut r = performing(pad);
+                r.launch(0, Some(0), mode, Quantize::None);
+                r.play();
+                render(&mut r, 18000)
+            };
+            // Tick 385.44 is 1.44 ticks into the pass, about 154 frames.
+            let heard = launch(96);
+            let first = heard.iter().step_by(2).position(|s| s.abs() > 1e-4).unwrap();
+            assert!(first.abs_diff(154) < 4, "first hit at {first}");
+            assert_eq!(heard[2 * 10400..].iter().any(|s| s.abs() > 1e-4), mode.loops());
+            assert!(launch(1).iter().all(|s| *s == 0.0), "neither start belongs to a one-tick pass");
+        }
+    }
+}
+
+#[test]
 fn a_queued_switch_happens_exactly_at_the_bar_line() {
     let mut r = performing(song());
     let _ = r.take(true, Vec::with_capacity(MAX_PASSES));
