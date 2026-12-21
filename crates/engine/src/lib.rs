@@ -375,6 +375,8 @@ pub struct Session {
     /// A fingerprint of the recovery copy this session wrote or adopted, so it never removes
     /// another session's copy of the shared file.
     pub(crate) autosave_mark: Option<u64>,
+    /// A fingerprint of the recovery copy offered at start-up, the only one discarding it removes.
+    pub(crate) recovery_offered: Option<u64>,
     /// Notes cut or copied in the piano roll.
     pub(crate) clipboard: Vec<loopcraft_project::Note>,
     /// The steps of a channel rack row taken by `step.copyRow`.
@@ -445,6 +447,7 @@ impl Session {
             taps: Vec::new(),
             autosaved: None,
             autosave_mark: None,
+            recovery_offered: None,
             clipboard: Vec::new(),
             steps: Vec::new(),
             clips: arrange::Clipboard::default(),

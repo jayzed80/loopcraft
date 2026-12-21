@@ -14,8 +14,8 @@ use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
     no_history(cmd("file.recover", "Recover unsaved work", "", "", "", |s, _| recover(s, || {}))),
-    cmd("file.discardRecovery", "Discard recovered work", "", "", "", |_, _| {
-        clear();
+    cmd("file.discardRecovery", "Discard recovered work", "", "", "", |s, _| {
+        discard(s);
         Ok(Value::Null)
     }),
 ];
@@ -58,6 +58,7 @@ fn recover(s: &mut Session, after_read: impl FnOnce()) -> Result<Value> {
     let bytes = path().and_then(|p| crate::read_file(p).ok());
     let project: Project = bytes.as_deref().and_then(|b| serde_json::from_slice(b).ok()).ok_or_else(|| Error::NotFound("nothing to recover".into()))?;
     after_read();
+    s.recovery_offered = None;
     // The copy being recovered stays on disk, even when this session wrote it.
     s.autosaved = None;
     let warnings = s.replace_project(project, None);
@@ -82,6 +83,15 @@ pub fn clear() {
     if let Some(path) = path() {
         // Already gone is fine; anything else leaves a stale copy the next start will offer.
         let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Declines the recovery copy: the one [`Session::offer_recovery`] offered, not one another session
+/// published since. With no offer (a script), whatever copy is there.
+fn discard(s: &mut Session) {
+    match (s.recovery_offered.take(), path()) {
+        (Some(mark), Some(path)) => clear_if_mine(&path, mark, || {}),
+        _ => clear(),
     }
 }
 
@@ -128,9 +138,18 @@ struct Published<'a> {
 }
 
 impl Session {
+    /// The work left behind by a session that did not end cleanly, if any, remembered as the copy
+    /// `file.discardRecovery` may remove. Hosts call this to offer recovery at start-up.
+    pub fn offer_recovery(&mut self) -> Option<Project> {
+        let bytes = crate::read_file(path()?).ok()?;
+        let project = serde_json::from_slice(&bytes).ok()?;
+        self.recovery_offered = Some(fingerprint(&bytes));
+        Some(project)
+    }
+
     /// Removes this session's recovery copy, if it wrote or adopted one and the shared file still
-    /// holds it rather than another session's later copy.
-    pub(crate) fn clear_autosave(&mut self) {
+    /// holds it rather than another session's later copy (a new project, a save, a clean exit).
+    pub fn clear_autosave(&mut self) {
         self.clear_autosave_then(|| {});
     }
 
@@ -284,6 +303,29 @@ mod tests {
         a.execute("file.new", &json!({})).unwrap();
         assert_eq!(recovery().unwrap().tempo, 90.0, "recovering took another session's copy for its own");
         clear();
+
+        // A clean exit after a new project leaves the later copy of a session that crashed.
+        let (mut a, mut b) = (Session::default(), Session::default());
+        a.execute("transport.tempo", &json!({"bpm": 88})).unwrap();
+        assert!(a.autosave().unwrap());
+        b.execute("transport.tempo", &json!({"bpm": 87})).unwrap();
+        assert!(b.autosave().unwrap());
+        a.execute("file.new", &json!({})).unwrap();
+        a.clear_autosave();
+        let mut fresh = Session::default();
+        fresh.execute("file.recover", &json!({})).unwrap();
+        assert_eq!(fresh.project.tempo, 87.0, "a clean exit removed another session's copy");
+        // Discarding at start-up removes the copy offered, not one published while the prompt was up.
+        let mut c = Session::default();
+        assert_eq!(c.offer_recovery().unwrap().tempo, 87.0);
+        b.execute("transport.tempo", &json!({"bpm": 86})).unwrap();
+        assert!(b.autosave().unwrap());
+        c.execute("file.discardRecovery", &json!({})).unwrap();
+        assert_eq!(recovery().unwrap().tempo, 86.0, "discarding removed a copy it never offered");
+        let mut d = Session::default();
+        assert!(d.offer_recovery().is_some());
+        d.execute("file.discardRecovery", &json!({})).unwrap();
+        assert!(recovery().is_none(), "discarding left the copy it offered");
 
         std::fs::write(dir.join("autosave.loopproj"), b"{ damaged").unwrap();
         assert!(recovery().is_none(), "a damaged copy is ignored, not fatal");

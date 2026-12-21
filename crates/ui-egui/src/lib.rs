@@ -851,7 +851,7 @@ impl LoopcraftApp {
     /// recovery copy of this one. For hosts with a real user (not the snapshot harness).
     pub fn with_recovery(mut self) -> Self {
         self.recovery = true;
-        if loopcraft_engine::autosave::recovery().is_some() {
+        if self.session.offer_recovery().is_some() {
             self.confirm = Some(Confirm::Recover);
         }
         self
@@ -3479,9 +3479,9 @@ impl eframe::App for LoopcraftApp {
         if self.settings.persistent() {
             self.exec("options.set", json!({}));
         }
-        // A clean exit: whatever was unsaved was let go on purpose.
+        // A clean exit: whatever was unsaved was let go on purpose, but only this session's.
         if self.recovery {
-            loopcraft_engine::autosave::clear();
+            self.session.clear_autosave();
         }
     }
 
