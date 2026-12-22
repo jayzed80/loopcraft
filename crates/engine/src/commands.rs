@@ -795,7 +795,7 @@ fn channel_select(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn channel_step(s: &mut Session, p: &Value) -> Result<Value> {
-    let step = need(p, "step")?.clamp(0.0, 4096.0) as u32;
+    let step = crate::steps::step_param(p)?;
     let want = flag(p, "on")?;
     let notes = notes_mut(s, p)?;
     // The step is whatever note starts inside its cell, however late or at whatever pitch.

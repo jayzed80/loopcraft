@@ -214,12 +214,18 @@ pub fn in_cell(notes: &[Note], step: u32) -> Option<usize> {
     notes.iter().position(|n| cell(n) && is_step(n)).or_else(|| notes.iter().position(cell))
 }
 
-fn set(s: &mut Session, p: &Value) -> Result<Value> {
+/// The `step` parameter: a whole number from 0 to 4096. Any other names no cell, rather than the
+/// first, a nearby or the last one.
+pub(crate) fn step_param(p: &Value) -> Result<u32> {
     let step = need(p, "step")?;
     if !(0.0..=4096.0).contains(&step) || step.fract() != 0.0 {
         return Err(Error::BadParam(format!("'step' must be a whole number from 0 to 4096, not {step}")));
     }
-    let step = step as u32;
+    Ok(step as u32)
+}
+
+fn set(s: &mut Session, p: &Value) -> Result<Value> {
+    let step = step_param(p)?;
     let notes = notes_mut(s, p)?;
     let note = in_cell(notes, step).and_then(|at| notes.get_mut(at)).ok_or_else(|| Error::NotFound(format!("step {step} has no note")))?;
     set_f32(p, "velocity", &mut note.vel, 0.0, 1.0);
@@ -344,6 +350,20 @@ mod tests {
         }
         assert!(s.execute("step.set", &json!({"channel": 0})).is_err() && s.execute("step.set", &json!({"channel": 99, "step": 4})).is_err());
         assert_eq!(*before, *s.project, "a failed command changes nothing");
+    }
+
+    #[test]
+    fn toggle_refuses_a_step_that_names_no_cell() {
+        let mut s = Session::default();
+        run(&mut s, "channel.step", json!({"channel": 0, "step": 0, "on": true}));
+        run(&mut s, "channel.step", json!({"channel": 0, "step": 2, "on": true}));
+        let before = s.project.clone();
+        // Not the first step, a nearby one or the last one: a step that is no cell is refused.
+        for step in [json!(-1), json!(2.5), json!(4097), json!(1e9)] {
+            assert!(s.execute("channel.step", &json!({"channel": 0, "step": step})).is_err(), "{step}");
+        }
+        assert_eq!(*before, *s.project, "a failed command changes nothing");
+        assert_eq!(run(&mut s, "channel.step", json!({"channel": 0, "step": 4096.0, "on": true})), json!({"on": true}));
     }
 
     #[test]
