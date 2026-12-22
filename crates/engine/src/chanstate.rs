@@ -24,10 +24,11 @@ pub const COMMANDS: &[Command] = &[
 ];
 
 /// Gives `dst` the sound of `src`. `dst` stays the channel it is: its id (and so its notes), its
-/// mixer track, mute, solo, rack group and the channels layered under it.
+/// mixer track, mute, solo, rack group, the MIDI keyboard it receives notes from and the channels
+/// layered under it.
 fn adopt(dst: &mut Channel, src: Channel) {
     let layer = std::mem::take(&mut dst.settings.layer);
-    *dst = Channel { id: dst.id, insert: dst.insert, muted: dst.muted, solo: dst.solo, group: std::mem::take(&mut dst.group), ..src };
+    *dst = Channel { id: dst.id, insert: dst.insert, muted: dst.muted, solo: dst.solo, group: std::mem::take(&mut dst.group), input: dst.input.take(), ..src };
     dst.settings.layer = layer;
 }
 
@@ -140,6 +141,32 @@ mod tests {
         }
         assert!(s.execute("channel.loadState", &json!({"path": dir.join("none.loopchan").to_str().unwrap()})).is_err());
         assert!(s.execute("channel.loadState", &json!({})).is_err() && s.execute("channel.saveState", &json!({"channel": 999, "path": path})).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_channel_state_leaves_the_keyboard_a_channel_receives_notes_from() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-chanstate-input-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap();
+        run(&mut s, "channel.input", json!({"channel": 0, "port": "Keys A", "midiChannel": 1}));
+        run(&mut s, "channel.input", json!({"channel": 2, "port": "Pads B"}));
+        let (kick, clap) = (dir.join("kick.loopchan"), dir.join("clap.loopchan"));
+        run(&mut s, "channel.saveState", json!({"channel": 0, "path": kick.to_str().unwrap()}));
+        run(&mut s, "channel.saveState", json!({"channel": 1, "path": clap.to_str().unwrap()}));
+        let saved: Value = serde_json::from_slice(&std::fs::read(&kick).unwrap()).unwrap();
+        assert!(saved.get("input").is_none(), "the file holds the sound, not the keyboard: {saved}");
+        let pads = s.project.channels[2].input.clone();
+        run(&mut s, "channel.loadState", json!({"channel": 1, "path": kick.to_str().unwrap()}));
+        run(&mut s, "channel.loadState", json!({"channel": 2, "path": clap.to_str().unwrap()}));
+        assert_eq!(s.project.channels[1].input, None, "a channel unbound stays unbound");
+        assert_eq!(s.project.channels[2].input, pads, "a bound channel keeps its keyboard");
+        // A file that names a keyboard (as this build's earlier ones did) binds nothing.
+        let older = dir.join("older.loopchan");
+        std::fs::write(&older, r#"{"input": {"port": "Keys A"}, "plugin": {"kind": "pluck"}}"#).unwrap();
+        run(&mut s, "channel.loadState", json!({"channel": 2, "path": older.to_str().unwrap()}));
+        assert_eq!(s.project.channels[2].input, pads);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

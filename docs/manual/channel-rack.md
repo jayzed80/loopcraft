@@ -101,7 +101,7 @@ Right-click a channel's name.
 | Route to free mixer track | Gives the channel a mixer track nothing else uses |
 | Move up, Move down, Clone, Delete | Act on the channel, or on the selection |
 | Sort by name, Sort by mixer track | Reorders the whole rack: alphabetically (channels of the same name by mixer track), or by mixer track (channels on the same track keep their order). Only the rows move; each channel keeps its sound, notes and mixer track. One undo puts the old order back |
-| Save state…, Load state… | Writes the channel's sound to a `.loopchan` file, or takes one over: the instrument, the [channel settings](#channel-settings), level, pan, pitch, name and colour. The channel keeps its notes, its mixer track, its group and its layer |
+| Save state…, Load state… | Writes the channel's sound to a `.loopchan` file, or takes one over: the instrument, the [channel settings](#channel-settings), level, pan, pitch, name and colour. The channel keeps its notes, its mixer track, its group, its layer and the keyboard it receives notes from |
 
 ## Selecting several channels
 
