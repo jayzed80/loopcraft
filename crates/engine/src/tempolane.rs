@@ -54,6 +54,10 @@ fn ensure(s: &mut Session, reach: Tick) -> Result<()> {
 }
 
 fn tempo_change(s: &mut Session, p: &Value) -> Result<Value> {
+    // A value that is no number is a mistake, not a "left out": it would put the point elsewhere.
+    if let Some(key) = ["tick", "bpm"].into_iter().find(|key| p.get(key).is_some_and(|v| !v.is_null() && !v.is_number())) {
+        return Err(Error::BadParam(format!("'{key}' must be a number")));
+    }
     let at = tick(p, "tick").unwrap_or_else(|| playhead(s));
     ensure(s, at)?;
     // Edit what is heard. If every clip here is silent, keep the last one editable.
@@ -120,6 +124,20 @@ mod tests {
         let mut s = Session::default();
         run(&mut s, "playlist.editTempo", json!({}));
         assert_eq!((s.view.automation.clip, s.project.automation.len(), s.project.clips[0].len), (Some(0), 1, 4 * 384));
+    }
+
+    #[test]
+    fn a_tick_or_tempo_that_is_no_number_is_refused_not_taken_as_left_out() {
+        let mut s = Session::default();
+        run(&mut s, "playlist.tempoChange", json!({"tick": 384, "bpm": 100}));
+        for p in [json!({"tick": "768", "bpm": 75}), json!({"tick": 768, "bpm": "75"}), json!({"tick": [768]}), json!({"bpm": true})] {
+            let kept = s.project.clone();
+            assert!(matches!(s.execute("playlist.tempoChange", &p), Err(Error::BadParam(m)) if m.contains("must be a number")), "{p}");
+            assert!(std::sync::Arc::ptr_eq(&kept, &s.project), "{p} changed nothing");
+        }
+        // Left out, or null, they are still the playhead and the tempo there.
+        let out = run(&mut s, "playlist.tempoChange", json!({"tick": null, "bpm": null}));
+        assert_eq!((&out["tick"], out["bpm"].as_f64().map(f64::round)), (&json!(0), Some(130.0)));
     }
 
     #[test]
