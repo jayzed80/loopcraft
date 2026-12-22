@@ -610,15 +610,19 @@ fn transport_tempo(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn transport_mode(s: &mut Session, p: &Value) -> Result<Value> {
-    s.song_mode = match text(p, "mode") {
+    let song = match text(p, "mode") {
         Some("song") => true,
         Some("pattern") => false,
         None => !s.song_mode,
         Some(m) => return Err(Error::BadParam(format!("mode '{m}' is not song or pattern"))),
     };
-    // The playhead, and the start it remembers, mean something else in the other mode.
-    s.live.start = 0.0;
-    s.with_renderer(|r| r.seek(0.0));
+    // The playhead, and the start it remembers, mean something else in the other mode (and the
+    // same thing when the mode asked for is the one it is in).
+    if song != s.song_mode {
+        s.song_mode = song;
+        s.live.start = 0.0;
+        s.with_renderer(|r| r.seek(0.0));
+    }
     Ok(json!({"mode": if s.song_mode { "song" } else { "pattern" }}))
 }
 

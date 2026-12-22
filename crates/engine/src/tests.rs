@@ -463,6 +463,23 @@ fn transport_and_inspect() {
 }
 
 #[test]
+fn asking_for_the_mode_the_transport_is_in_keeps_the_song_position() {
+    let mut s = Session::default();
+    run(&mut s, "file.openDemo", json!({}));
+    let tick = |s: &Session| s.inspect()["transport"]["tick"].as_f64().unwrap();
+    run(&mut s, "transport.mode", json!({"mode": "song"}));
+    run(&mut s, "transport.seek", json!({"tick": 1536}));
+    assert_eq!(run(&mut s, "transport.mode", json!({"mode": "song"}))["mode"], "song");
+    assert_eq!((tick(&s), s.live.start), (1536.0, 1536.0));
+    // Another mode is another timeline: the position starts over.
+    run(&mut s, "transport.mode", json!({"mode": "pattern"}));
+    assert_eq!((tick(&s), s.live.start), (0.0, 0.0));
+    run(&mut s, "transport.seek", json!({"tick": 192}));
+    run(&mut s, "transport.mode", json!({"mode": "pattern"}));
+    assert_eq!((tick(&s), s.live.start), (192.0, 192.0));
+}
+
+#[test]
 fn pattern_reordering_keeps_clips_on_their_patterns() {
     let mut s = Session::default();
     run(&mut s, "file.openDemo", json!({}));
