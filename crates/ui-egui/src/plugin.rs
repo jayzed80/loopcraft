@@ -528,6 +528,8 @@ struct PresetSearch {
     view: f32,
     /// Each laid-out row's widget and its place among the matches.
     rows: Vec<(egui::Id, usize)>,
+    /// The preset whose row was drawn highlighted last frame: the only one Enter chooses.
+    shown: Option<usize>,
 }
 
 /// A SoundFont's own instruments, in the same order as the preset knob: a selector that shows
@@ -615,8 +617,10 @@ fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, t
         // The row the keys, a new search or the keyboard landing on a row put the list on is
         // brought into sight.
         let walked = matches!(key, Some(k) if k != Key::Enter) || opening || edit.changed() || row_gained;
+        // Enter chooses the row drawn highlighted. A highlight the wheel has just moved onto a row
+        // not drawn yet chooses nothing: that row is shown first.
         if key == Some(Key::Enter) {
-            picked = found.get(st.at).map(|(n, _)| *n);
+            picked = found.get(st.at).map(|(n, _)| *n).filter(|n| st.shown == Some(*n));
         }
         if found.is_empty() {
             ui.label(egui::RichText::new("No preset matches").font(font(12.0)).color(t::TEXT_DIM()));
@@ -638,7 +642,7 @@ fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, t
             };
             area = area.vertical_scroll_offset(top.max(0.0));
         }
-        let mut active = None;
+        let (mut active, mut shown) = (None, None);
         let mut laid = Vec::new();
         let rows = area.show_rows(ui, widgets::MENU_ROW_H, found.len(), |ui, range| {
             // The rows out of sight are registered where they would be, so a click by id on one
@@ -661,7 +665,7 @@ fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, t
                 });
                 if k == st.at {
                     ui.painter().rect_stroke(row.rect, 3.0, Stroke::new(1.0, t::ACCENT()), egui::StrokeKind::Inside);
-                    active = Some(row.id);
+                    (active, shown) = (Some(row.id), Some(n));
                     if from_row {
                         row.request_focus();
                     }
@@ -672,7 +676,7 @@ fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, t
                 laid.push((row.id, k));
             }
         });
-        (st.top, st.view, st.rows) = (rows.state.clamped_offset().y, rows.inner_rect.height(), laid);
+        (st.top, st.view, st.rows, st.shown) = (rows.state.clamped_offset().y, rows.inner_rect.height(), laid, shown);
         // Scrolled away (by the wheel, say), the highlight goes along to the nearest row wholly in
         // sight, so Enter never chooses a row that is out of sight; a row with the keyboard hands it on.
         if !walked && st.view > 0.0 {
@@ -1828,6 +1832,76 @@ mod tests {
         assert!(rig.app().out_of_sight(&row(59)), "the last row is not registered out of sight");
         rig.click(&row(59));
         assert_eq!(get(&rig), 59.0);
+    }
+
+    #[test]
+    fn a_jump_past_the_preset_lists_view_stays_there_and_enter_chooses_only_a_row_shown_highlighted() {
+        use egui::accesskit::Role;
+        use egui_kittest::kittest::{NodeT, Queryable};
+        use loopcraft_dsp::{Preset, SoundFont};
+        let mut session = loopcraft_engine::Session::default();
+        let presets = (0..60).map(|n| Preset { name: format!("Sound {n}"), bank: 0, program: n, regions: Vec::new() }).collect();
+        session.add_soundfont("long.sf2", SoundFont { name: "Long".into(), presets, ..SoundFont::default() });
+        session.execute("channel.add", &json!({"kind": "sound-font", "sample": "long.sf2"})).unwrap();
+        let (channel, id) = (session.channel, session.project.channels[session.channel].id);
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
+        rig.frames(3);
+        let list = format!("plugin.Channel({channel}).instrument");
+        let row = |n: usize| format!("{list}.{n}");
+        let get = |rig: &crate::rig::Rig| rig.app().session.project.channels[channel].plugin.get(soundfont::PRESET);
+        let seen =
+            |rig: &crate::rig::Rig, n: usize| rig.has(&row(n)) && !rig.app().out_of_sight(&row(n)) && rig.h.ctx.content_rect().contains_rect(rig.rect(&row(n)));
+        let number = |label: Option<String>| label.and_then(|l| l.rsplit(' ').next()?.parse::<usize>().ok());
+        let highlighted = |rig: &crate::rig::Rig| {
+            let rows = rig.h.query_all_by(|n| n.role() == Role::MenuItemRadio).map(|n| n.accesskit_node());
+            let rows: Vec<_> = rows.filter(|n| n.data().is_selected() == Some(true)).filter_map(|n| number(n.label())).collect();
+            rows.first().copied()
+        };
+        let on_row = |rig: &crate::rig::Rig| {
+            let node = rig.h.query_by(|n| n.is_focused() && n.role() == Role::MenuItemRadio)?;
+            number(node.accesskit_node().label())
+        };
+        // One wheel jump far past the view, from a row with the keyboard (Tab) or from the search
+        // field: the list stays where the jump took it, with the highlight on a row in sight.
+        for (tab, dy) in [(true, 10000.0), (false, 10000.0), (true, 500.0), (true, -500.0), (false, -500.0)] {
+            rig.run("channel.param", json!({"channel": channel, "param": "preset", "value": 30}));
+            rig.click(&list);
+            if tab {
+                rig.key("Tab");
+            }
+            assert!(seen(&rig, 30) && !seen(&rig, 0), "tab {tab}: the list did not open on 30");
+            rig.send("ui.scroll", json!({"id": row(30), "dy": dy}));
+            rig.frames(8);
+            assert!(!seen(&rig, 30), "tab {tab}, dy {dy}: the list went back to 30 after the jump");
+            let at = highlighted(&rig);
+            assert!(at.is_some_and(|n| seen(&rig, n)), "tab {tab}, dy {dy}: the highlight {at:?} is out of sight");
+            if tab {
+                assert_eq!(on_row(&rig), at, "tab {tab}, dy {dy}: the keyboard was left on another row than the highlight");
+            }
+            rig.key("Escape");
+        }
+        // Enter a frame or a few after the jump, before or after the row it highlights is drawn,
+        // chooses only a row the list has shown highlighted, or nothing yet.
+        for wait in 1..=4 {
+            rig.run("channel.param", json!({"channel": channel, "param": "preset", "value": 30}));
+            rig.click(&list);
+            let _ = rig.post("ui.scroll", json!({"id": row(30), "dy": 10000.0}));
+            let mut shown = Vec::new();
+            for _ in 0..wait {
+                rig.frames(1);
+                shown.extend(highlighted(&rig));
+            }
+            let _ = rig.post("ui.key", json!({"key": "Enter"}));
+            rig.frames(1);
+            shown.extend(highlighted(&rig));
+            rig.frames(23);
+            let chose = get(&rig) as usize;
+            assert!(chose == 30 || shown.contains(&chose), "after {wait} frames Enter chose {chose}, with {shown:?} shown highlighted");
+            if rig.has(&format!("{list}.search")) {
+                rig.key("Escape");
+            }
+        }
     }
 
     #[test]
