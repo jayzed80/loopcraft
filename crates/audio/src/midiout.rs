@@ -44,6 +44,8 @@ impl Outgoing {
 /// on goes out with the block its frame falls in, so one a stop cancels first is never sent.
 #[derive(Clone, Copy, Debug)]
 struct Held {
+    /// The performance lane that started it (0 for the song's own): a lane that stops ends it.
+    lane: usize,
     channel: u8,
     key: u8,
     vel: u8,
@@ -93,6 +95,9 @@ pub(crate) struct MidiOut {
     pub seen_at: f64,
     /// Frames of the last [`crate::Renderer::render`] call.
     pub call: usize,
+    /// The frame, from the start of the next render call, the last message handed over is due
+    /// at: nothing handed over after it goes before it ([`MidiOut::drain`]).
+    tail: u32,
 }
 
 impl MidiOut {
@@ -114,6 +119,7 @@ impl MidiOut {
             seen: 0,
             seen_at: f64::NEG_INFINITY,
             call: 0,
+            tail: 0,
         }
     }
 
@@ -149,7 +155,13 @@ impl MidiOut {
 
     /// A note the song starts at frame `at` of the block, held for `gate` frames: on MIDI channel
     /// `channel` (its place in the rack, round 16), velocity 0..1.
+    #[cfg(test)]
     pub fn note(&mut self, channel: usize, key: u8, vel: f32, at: usize, gate: f64) {
+        self.note_in(0, channel, key, vel, at, gate);
+    }
+
+    /// [`MidiOut::note`], started by performance lane `lane` (0 for the song's own).
+    pub fn note_in(&mut self, lane: usize, channel: usize, key: u8, vel: f32, at: usize, gate: f64) {
         if !self.notes || self.held.len() >= MAX_HELD {
             return;
         }
@@ -157,7 +169,7 @@ impl MidiOut {
         let vel = if vel.is_finite() { (vel * 127.0).round().clamp(1.0, 127.0) as u8 } else { 100 };
         let gate = if gate.is_finite() { gate.max(0.0) } else { f64::INFINITY };
         let on = at as f64;
-        let mut new = Held { channel, key, vel, on, off: on + gate, sent: false };
+        let mut new = Held { lane, channel, key, vel, on, off: on + gate, sent: false };
         // A gate that ends inside the frame the same key starts again in, or on the frame after it
         // (the next note's frame worked out from a playhead a hair short), is let go there, first.
         for held in self.held.iter_mut().filter(|h| h.channel == channel && h.key == key) {
@@ -177,6 +189,50 @@ impl MidiOut {
         if let Some(held) = sounding.min_by(|a, b| a.on.total_cmp(&b.on)) {
             held.off = at;
         }
+    }
+
+    /// Every note of rack channel `channel` that sounds at frame `at` is cut off there: a mono
+    /// voice went on, legato, to the next note, which ends the note it played.
+    pub fn cut_channel(&mut self, channel: usize, at: f64) {
+        let channel = (channel % 16) as u8;
+        for held in self.held.iter_mut().filter(|h| h.channel == channel && h.on < at && h.off > at) {
+            held.off = at;
+        }
+    }
+
+    /// Performance lane `lane` stops or switches at frame `at`: what it was still to start is
+    /// never sent, and (`active`, the lane played a clip there) what it sounds ends there, as its
+    /// voices and gates do. From then the notes are the song's own.
+    pub fn end_lane(&mut self, lane: usize, at: f64, active: bool) {
+        self.held.retain_mut(|held| {
+            if held.lane != lane {
+                return true;
+            }
+            if !held.sent && held.on >= at {
+                return false;
+            }
+            if active {
+                held.off = held.off.min(at);
+            }
+            held.lane = 0;
+            true
+        });
+    }
+
+    /// Hands what is noted to `send`, each as late as `late` frames, and clears the list. Never
+    /// one due before the last handed over: a look-ahead that shrinks between two calls (an
+    /// effect switched off) would otherwise send a note off or stop ahead of the note on or start
+    /// still waiting to go out. [`MidiOut::call`] is the frames of the render call the list is from.
+    pub fn drain(&mut self, late: u32, mut send: impl FnMut(&Outgoing)) {
+        let floor = self.tail;
+        let mut last = floor;
+        for o in &self.out {
+            let at = o.at.saturating_add(late).max(floor);
+            last = last.max(at);
+            send(&Outgoing { at, ..*o });
+        }
+        self.out.clear();
+        self.tail = last.saturating_sub(u32::try_from(self.call).unwrap_or(u32::MAX));
     }
 
     /// The notes that start inside a block of `frames` go out, and those that end inside it; the
@@ -388,6 +444,51 @@ mod tests {
         m.ended(8192);
         let sent: Vec<_> = m.out.iter().map(|o| (o.at, o.bytes[0])).collect();
         assert_eq!(sent, [(0, 0x90), (5512, 0x80), (5512, 0x90)]);
+    }
+
+    #[test]
+    fn a_shorter_look_ahead_never_sends_a_message_before_one_already_handed_over() {
+        // 48 kHz, 128-frame calls, 5 ms of look-ahead: the start and the note go out at 240.
+        let mut m = MidiOut::new(96);
+        (m.rendering, m.notes, m.sync, m.call) = (true, true, true, 128);
+        m.moved(0, 128, 0.0, 0.01, f64::INFINITY);
+        m.note(0, 60, 1.0, 0, f64::INFINITY);
+        m.ended(128);
+        let mut due = Vec::new();
+        m.drain(240, |o| due.push((o.at, o.bytes[0])));
+        assert_eq!(due[..2], [(240, 0xFA), (240, 0xF8)]);
+        // The look-ahead is switched off and the song stops before the next call: the note off and
+        // the stop are due no sooner than what went before, 240 frames from the first call's start.
+        let first = due.len();
+        m.rendering = false;
+        m.release(0.0);
+        m.rendering = true;
+        m.ended(128);
+        m.drain(0, |o| due.push((o.at + 128, o.bytes[0])));
+        let after: Vec<_> = due[first..].to_vec();
+        assert!(after.iter().any(|m| m.1 == 0x80) && after.iter().any(|m| m.1 == STOP), "{due:?}");
+        assert!(due.windows(2).all(|w| w[0].0 <= w[1].0), "out of order: {due:?}");
+        // Later calls go back to the look-ahead they have.
+        m.call = 128;
+        m.note(0, 62, 1.0, 100, 1.0);
+        m.ended(128);
+        m.ended(128);
+        let mut later = Vec::new();
+        m.drain(0, |o| later.push(o.at));
+        assert_eq!(later, [100, 101]);
+    }
+
+    #[test]
+    fn a_lane_that_stops_ends_its_notes_and_never_sends_those_still_to_start() {
+        let mut m = MidiOut::new(96);
+        (m.rendering, m.notes) = (true, true);
+        m.note_in(2, 0, 60, 1.0, 10, 1000.0);
+        m.note_in(2, 0, 62, 1.0, 600, 10.0);
+        m.note(0, 64, 1.0, 10, 1000.0);
+        m.end_lane(2, 300.0, true);
+        m.ended(2048);
+        let sent: Vec<_> = m.out.iter().map(|o| (o.at, o.bytes[0], o.bytes[1])).collect();
+        assert_eq!(sent, [(10, 0x90, 60), (10, 0x90, 64), (300, 0x80, 60), (1010, 0x80, 64)]);
     }
 
     #[test]

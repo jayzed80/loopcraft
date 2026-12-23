@@ -1186,8 +1186,7 @@ impl Renderer {
     pub fn drain_midi(&mut self, mut send: impl FnMut(&midiout::Outgoing)) {
         self.midi_out.drains = self.midi_out.drains.wrapping_add(1);
         let late = u32::try_from(self.latency()).unwrap_or(u32::MAX);
-        self.midi_out.out.iter().for_each(|o| send(&midiout::Outgoing { at: o.at.saturating_add(late), ..*o }));
-        self.midi_out.out.clear();
+        self.midi_out.drain(late, |o| send(o));
     }
 
     /// Hands over what the MIDI output is to send when no host drains it after each render (no
@@ -1564,15 +1563,20 @@ impl Renderer {
         // order the two were started.
         let other = v.hat().map(|open| !open);
         let hats = self.voices.iter_mut().filter(|o| o.channel == channel && other.is_some() && o.hat() == other);
-        let gates = &mut self.gates;
+        let (gates, midi) = (&mut self.gates, &mut self.midi_out);
+        // What is cut off ends on the MIDI output there too.
         match v.hat() {
             Some(false) => hats.filter(|open| open.delay <= delay).for_each(|open| {
                 open.fade_out(delay - open.delay);
+                if open.played.is_none() {
+                    midi.cut(open.channel, open.key, delay as f64);
+                }
                 cut_gate(gates, open);
             }),
             Some(true) => {
                 if let Some(at) = hats.map(|closed| closed.delay).filter(|at| *at > delay).min() {
                     v.fade_out(at - delay);
+                    midi.cut(channel, key, at as f64);
                 }
             }
             None => {}
@@ -1585,6 +1589,9 @@ impl Renderer {
             for o in self.voices.iter_mut().filter(|o| o.channel == channel && o.group() == group) {
                 if o.delay <= delay {
                     o.fade_out(delay - o.delay);
+                    if o.played.is_none() {
+                        self.midi_out.cut(o.channel, o.key, delay as f64);
+                    }
                     cut_gate(&mut self.gates, o);
                 } else {
                     next = Some(next.map_or(o.delay, |at| at.min(o.delay)));
@@ -1592,6 +1599,7 @@ impl Renderer {
             }
             if let Some(at) = next {
                 v.fade_out(at - delay);
+                self.midi_out.cut(channel, key, at as f64);
             }
         }
         v.lane = self.lane;
@@ -1767,7 +1775,7 @@ impl Renderer {
         let Some(ch) = channels.get(e.channel) else { return };
         // The song's notes go to the MIDI output too; one a player holds is theirs, not the song's.
         if played.is_none() {
-            self.midi_out.note(e.channel, e.key, e.vel, at, gate);
+            self.midi_out.note_in(self.note_lane, e.channel, e.key, e.vel, at, gate);
         }
         self.gate_seq = self.gate_seq.wrapping_add(1);
         let hosted = ch.plugin.kind == PluginKind::HostedInstrument;
@@ -1813,6 +1821,8 @@ impl Renderer {
             // The voice is held for the new note; its gate is handed over at its frame
             // ([`Renderer::take_or_restart`]), so a cut before then ends the note it plays.
             v.legato(at, gate, played);
+            // On the MIDI output the note it played ends where the new one starts.
+            self.midi_out.cut_channel(e.channel, at as f64);
             // Its glide and filter wait for its frame, after those due by then: of two at one frame the later wins.
             let glide = Some((f32::from(e.key) + e.fine, frames));
             // Should the voice end before then, the note starts one of its own there, cut off

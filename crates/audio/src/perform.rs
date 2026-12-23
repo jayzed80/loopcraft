@@ -164,6 +164,7 @@ impl Renderer {
         }
         // And so for the hosted instruments that play its notes, and the Envelope Controllers that hear them.
         let cut = frame as f64;
+        self.midi_out.end_lane(lane, cut, active);
         self.pending.retain_mut(|p| {
             if p.lane != lane {
                 return true;

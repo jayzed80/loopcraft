@@ -71,6 +71,11 @@ fn notes_and_clock_go_out_at_their_frame_not_the_blocks() {
 /// What a pattern of `notes` on one channel (set up by `set`) sends in its first beat, in one
 /// block, as (frame, message), and the MIDI channel.
 fn beat(notes: Vec<Note>, set: impl Fn(&mut Channel)) -> (Vec<(u32, Vec<u8>)>, u8) {
+    beat_with(SampleBank::new(), notes, set)
+}
+
+/// [`beat`], with the samples of `bank`.
+fn beat_with(bank: SampleBank, notes: Vec<Note>, set: impl Fn(&mut Channel)) -> (Vec<(u32, Vec<u8>)>, u8) {
     let mut p = Project { tempo: 120.0, ..Project::default() };
     p.patterns[0].notes.clear();
     let mut channel = Channel { plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() };
@@ -78,7 +83,7 @@ fn beat(notes: Vec<Note>, set: impl Fn(&mut Channel)) -> (Vec<(u32, Vec<u8>)>, u
     let ch = p.add_channel(channel).unwrap();
     let id = p.channels[ch].id;
     p.patterns[0].notes.insert(id, notes);
-    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), SR as f32);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(bank), SR as f32);
     r.set_midi_out(true, false);
     r.play();
     r.render(&mut vec![0.0; 2 * 96 * 250]);
@@ -101,6 +106,86 @@ fn a_key_struck_again_is_let_go_first_and_a_cut_note_ends_where_its_voice_does()
     let off = out.iter().find(|(_, m)| *m == vec![0x80 | ch, 60, 0]).map(|(at, _)| *at);
     let on = out.iter().find(|(_, m)| *m == vec![0x90 | ch, 64, 127]).map(|(at, _)| *at);
     assert!(off.is_some() && off == on, "{out:?}");
+}
+
+#[test]
+fn a_note_ends_where_a_legato_note_or_a_choke_ends_its_sound() {
+    use loopcraft_project::drum_pads as dp;
+    let note = |key, start, len| Note { key, start, len, vel: 1.0, ..Note::default() };
+    // Where the long note's off and the short note's on go out.
+    let ends = |(out, ch): (Vec<(u32, Vec<u8>)>, u8), long: u8, short: u8| {
+        let off = out.iter().find(|(_, m)| *m == vec![0x80 | ch, long, 0]).map(|(at, _)| *at);
+        let on = out.iter().find(|(_, m)| m[0] == 0x90 | ch && m[1] == short).map(|(at, _)| *at);
+        (off, on, out)
+    };
+    // Mono with a glide: the voice goes on, legato, to the note at tick 24 (frame 6000).
+    let (off, on, out) = ends(
+        beat(vec![note(60, 0, 96), note(64, 24, 24)], |c| {
+            c.settings.set("mono", 1.0);
+            c.settings.set("porta", 50.0);
+        }),
+        60,
+        64,
+    );
+    assert!(on == Some(6000) && off == on, "legato: {out:?}");
+    // The Drum Machine's closed hat cuts off its open hat.
+    let (off, on, out) = ends(beat(vec![note(63, 0, 96), note(62, 24, 24)], |c| c.plugin = Plugin::new(PluginKind::DrumMachine)), 63, 62);
+    assert!(on == Some(6000) && off == on, "hats: {out:?}");
+    // A Drum Pads hit cuts off the pads of its choke group.
+    let mut bank = SampleBank::new();
+    for pad in ["pad0", "pad1"] {
+        bank.insert(pad.into(), Arc::new(AudioBuffer { sample_rate: SR, channels: vec![vec![0.5; SR as usize * 2]] }));
+    }
+    let pads = |c: &mut Channel| {
+        let mut plugin = Plugin::new(PluginKind::DrumPads);
+        for pad in 0..2 {
+            assert!(plugin.set_pad(pad, &format!("pad{pad}")) && plugin.set(pad * dp::STRIDE + dp::CHOKE, 3.0));
+        }
+        c.plugin = plugin;
+    };
+    let (off, on, out) = ends(beat_with(bank, vec![note(60, 0, 96), note(61, 24, 24)], pads), 60, 61);
+    assert!(on == Some(6000) && off == on, "choke group: {out:?}");
+}
+
+#[test]
+fn a_gate_pad_let_go_ends_the_notes_its_lane_sounds() {
+    use loopcraft_project::perform::{LaunchMode, Quantize};
+    let mut p = Project { tempo: 120.0, ..Project::default() };
+    p.patterns[0].notes.clear();
+    let ch = p.add_channel(Channel::default()).unwrap();
+    let id = p.channels[ch].id;
+    // Held three beats (36,000 frames at 48 kHz).
+    p.patterns[0].notes.insert(id, vec![Note { key: 60, start: 0, len: 3 * loopcraft_project::PPQ, vel: 1.0, ..Note::default() }]);
+    let bar = 4 * loopcraft_project::PPQ;
+    p.clips = vec![loopcraft_project::Clip {
+        track: 0,
+        start: 0,
+        len: bar,
+        offset: 0,
+        source: ClipSource::Pattern { index: 0 },
+        muted: false,
+        group: 0,
+        audio: Default::default(),
+    }];
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), SR as f32);
+    r.mode = PlayMode::Song;
+    r.perform(true, 0.0);
+    r.set_midi_out(true, false);
+    r.launch(0, Some(0), LaunchMode::Gate, Quantize::None);
+    r.play();
+    let (mut out, mut done, mut block) = (Vec::new(), 0, vec![0.0; 2 * 256]);
+    while done < 40_000 {
+        if done == 12_032 {
+            r.release(0, 0);
+        }
+        r.render(&mut block);
+        r.drain_midi(|o| out.push((done + o.at as usize, o.message().to_vec())));
+        done += 256;
+    }
+    let ch = (ch % 16) as u8;
+    let off = out.iter().find(|(_, m)| *m == vec![0x80 | ch, 60, 0]).map(|(at, _)| *at);
+    assert!(out.iter().any(|(at, m)| *at == 0 && m[0] == 0x90 | ch), "{out:?}");
+    assert!(off.is_some_and(|at| (12_032..12_300).contains(&at)), "the note ended at {off:?}, not where the pad was let go: {out:?}");
 }
 
 #[test]
