@@ -539,7 +539,7 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
     } else if open.is_none()
         && let Some(from) = from.filter(|_| s.live.armed)
     {
-        s.last_drag = None;
+        (s.last_drag, s.typed_to) = (None, None);
         let song = flag(p, "song").unwrap_or(false).then(|| SongTake::new(&before, pattern, from));
         // A take over the song replaces notes only on the channels played: one that plays none
         // (recording audio or automation alone) leaves them as they are.

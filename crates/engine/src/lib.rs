@@ -367,7 +367,8 @@ pub struct Session {
     pub revision: u64,
     last_drag: Option<String>,
     /// The drag (as in `last_drag`) of a jump marker that was given a target during it: from then
-    /// on the jump keeps that target, even where it passes over it.
+    /// on the jump keeps that target, even where it passes over it or the drag comes back to where
+    /// it began. Any other edit clears it.
     pub(crate) typed_to: Option<String>,
     /// Clock readings of the current run of tempo taps.
     pub(crate) taps: Vec<f64>,
@@ -773,6 +774,11 @@ impl Session {
                     self.undo.push((before, cmd.label, self.track_edits != track_edits));
                     if self.undo.len() > UNDO_LIMIT {
                         self.undo.remove(0);
+                    }
+                    // Another edit ends the drag a jump's target was typed in. A drag that came
+                    // back to where it began, and so starts its step again, keeps it.
+                    if drag != self.typed_to {
+                        self.typed_to = None;
                     }
                     self.last_drag = drag;
                 } else if self.undo.last().is_some_and(|(began, ..)| **began == *self.project) {

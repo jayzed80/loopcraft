@@ -1037,7 +1037,7 @@ fn marker_set(s: &mut Session, p: &Value) -> Result<Value> {
         .unwrap_or_default();
     // A target typed earlier in this drag is kept, even where the jump passes over it.
     let drag = text(p, "drag").map(|d| format!("marker.set:{d}"));
-    let typed = drag.is_some() && s.typed_to == drag && s.last_drag == drag;
+    let typed = drag.is_some() && s.typed_to == drag;
     if typed {
         followers.retain(|&j| j != i);
     }
@@ -2674,6 +2674,13 @@ mod tests {
             at = run(&mut s, "marker.set", json!({"marker": at, "tick": tick, "drag": "across"}))["marker"].clone();
         }
         assert_eq!(jumps(&s), [(960, 96)]);
+        // A drag that comes back to where it began, and so drops its undo step, keeps its target.
+        run(&mut s, "marker.set", json!({"marker": 0, "tick": 384, "to": 384}));
+        let mut at = run(&mut s, "marker.set", json!({"marker": 0, "tick": 768, "to": 384, "drag": "back"}))["marker"].clone();
+        for tick in [384, 960] {
+            at = run(&mut s, "marker.set", json!({"marker": at, "tick": tick, "drag": "back"}))["marker"].clone();
+        }
+        assert_eq!(jumps(&s), [(960, 384)]);
         // With no target typed, a jump to itself follows itself through the whole drag.
         run(&mut s, "marker.set", json!({"marker": 0, "tick": 1152, "to": 1152}));
         let at = run(&mut s, "marker.set", json!({"marker": 0, "tick": 1344, "drag": "marker"}))["marker"].clone();

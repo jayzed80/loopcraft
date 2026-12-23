@@ -510,6 +510,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             // it counts as unsaved.
             s.dirty |= dirty || !Arc::ptr_eq(&before, &s.project);
             (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (before, selected, undo, redo, None, path);
+            s.typed_to = None;
             s.view.arrange.armed = armed;
             s.sync();
             return Err(failed(s, fault));
@@ -520,7 +521,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     if !script.each && s.path == path {
         // A script that only took the armed track elsewhere among tracks like it changed it too.
         let changed = !Arc::ptr_eq(&before, &s.project) && (*before != *s.project || s.view.arrange.armed != armed);
-        (s.undo, s.last_drag) = (undo, None);
+        (s.undo, s.last_drag, s.typed_to) = (undo, None, None);
         if changed {
             // Its undo or redo disarms if it put tracks elsewhere, its own undo or redo of a step
             // that did included.
