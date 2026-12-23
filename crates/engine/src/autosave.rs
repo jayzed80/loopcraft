@@ -97,11 +97,26 @@ fn discard(s: &mut Session) {
 
 /// Holds the lock that publishing and clearing the recovery copy at `path` take, so the check of
 /// whose copy it is and the removal that follows see the same copy. The system lets go of it when
-/// the process ends, however it ends. `None` where the folder's file system has no locks.
-fn lock(path: &std::path::Path) -> Option<std::fs::File> {
-    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.with_extension("lock")).ok()?;
-    file.lock().ok()?;
-    Some(file)
+/// the process ends, however it ends. `Ok(None)` where the folder's file system has no locks. Any
+/// other failure (out of lock records, say) is an error even where locks work: nothing is published
+/// past a removal under way.
+fn lock(path: &std::path::Path) -> std::io::Result<Option<std::fs::File>> {
+    #[cfg(test)]
+    if REFUSE_LOCK.get() {
+        return Err(std::io::Error::other("lock refused (test)"));
+    }
+    let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(path.with_extension("lock"))?;
+    match file.lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Makes [`lock`] fail as a lock can fail on a file system that has them (tests).
+    static REFUSE_LOCK: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Removes the recovery copy at `path` if it is the one fingerprinted `mark`. Nothing is moved, so
@@ -110,7 +125,7 @@ fn lock(path: &std::path::Path) -> Option<std::fs::File> {
 fn clear_if_mine(path: &std::path::Path, mark: u64, checked: impl FnOnce()) {
     // Without the lock another session could publish between the check and the removal: leave the
     // copy, as a start offering discarded work loses less than one missing work nobody discarded.
-    let Some(_lock) = lock(path) else { return };
+    let Ok(Some(_lock)) = lock(path) else { return };
     let mine = crate::read_file(path).ok().map(|b| fingerprint(&b)) == Some(mark);
     checked();
     if mine {
@@ -176,9 +191,10 @@ impl Session {
         let copy = Published { project: &self.project, recovery_copy: copy_id() };
         let json = serde_json::to_vec(&copy).map_err(|e| Error::Io(e.to_string()))?;
         {
-            // Not while another session checks whose copy is there. Without locks, publish anyway:
-            // a missing copy loses more than a stale one.
-            let _lock = lock(&path);
+            // Not while another session checks whose copy is there. Where the file system has no
+            // locks, publish anyway: a missing copy loses more than a stale one. A lock that fails
+            // where locks work publishes nothing: the next interval tries again.
+            let _lock = lock(&path).map_err(io)?;
             craft_atomic::atomic_write(&path, &json).map_err(io)?;
         }
         self.autosaved = Some(self.revision);
@@ -326,6 +342,23 @@ mod tests {
         assert!(d.offer_recovery().is_some());
         d.execute("file.discardRecovery", &json!({})).unwrap();
         assert!(recovery().is_none(), "discarding left the copy it offered");
+
+        // A session that fails to take the lock while another clears its own copy publishes
+        // nothing, so it never reports a copy that the removal under way then takes.
+        let (mut a, mut b) = (Session::default(), Session::default());
+        a.execute("transport.tempo", &json!({"bpm": 85})).unwrap();
+        assert!(a.autosave().unwrap());
+        b.execute("transport.tempo", &json!({"bpm": 84})).unwrap();
+        a.clear_autosave_then(|| {
+            REFUSE_LOCK.set(true);
+            let published = b.autosave();
+            REFUSE_LOCK.set(false);
+            assert!(published.is_err(), "published without the lock: {published:?}");
+        });
+        assert!(recovery().is_none());
+        assert!(b.autosave().unwrap(), "the next interval did not publish");
+        assert_eq!(recovery().unwrap().tempo, 84.0);
+        clear();
 
         std::fs::write(dir.join("autosave.loopproj"), b"{ damaged").unwrap();
         assert!(recovery().is_none(), "a damaged copy is ignored, not fatal");
