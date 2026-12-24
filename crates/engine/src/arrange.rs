@@ -2689,6 +2689,47 @@ mod tests {
     }
 
     #[test]
+    fn a_target_typed_in_a_drag_ends_with_a_failed_edit_an_undo_a_new_project_or_a_script() {
+        let jumps = |s: &Session| s.project.markers.iter().map(|m| (m.tick, m.to)).collect::<Vec<_>>();
+        let fresh = || {
+            let mut s = Session::default();
+            run(&mut s, "marker.add", json!({"tick": 384, "name": "loop", "kind": "jump", "to": 384}));
+            s
+        };
+        // A move that fails (a signature of no beats) types no target, though it named one.
+        let mut s = fresh();
+        assert!(s.execute("marker.set", &json!({"marker": 0, "kind": "signature", "numerator": 0, "to": 96, "drag": "d"})).is_err());
+        assert_eq!(jumps(&s), [(384, 384)]);
+        run(&mut s, "marker.set", json!({"marker": 0, "tick": 768, "drag": "d"}));
+        assert_eq!(jumps(&s), [(768, 768)], "after a failed edit");
+        // Undone, the move that typed it is gone, and its target with it.
+        let mut s = fresh();
+        run(&mut s, "marker.set", json!({"marker": 0, "tick": 768, "to": 96, "drag": "d"}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(jumps(&s), [(384, 384)]);
+        run(&mut s, "marker.set", json!({"marker": 0, "tick": 960, "drag": "d"}));
+        assert_eq!(jumps(&s), [(960, 960)], "after an undo");
+        // Another project opened takes the drag with the old one.
+        let saved = std::env::temp_dir().join(format!("loopcraft-typed-to-{}.loopproj", std::process::id()));
+        run(&mut fresh(), "file.save", json!({"path": saved.to_str().unwrap()}));
+        let mut s = fresh();
+        run(&mut s, "marker.set", json!({"marker": 0, "tick": 768, "to": 96, "drag": "d"}));
+        run(&mut s, "file.open", json!({"path": saved.to_str().unwrap()}));
+        assert_eq!(jumps(&s), [(384, 384)]);
+        run(&mut s, "marker.set", json!({"marker": 0, "tick": 960, "drag": "d"}));
+        assert_eq!(jumps(&s), [(960, 960)], "after another project was opened");
+        let _ = std::fs::remove_file(&saved);
+        // A script ends the drag, whether it is one undo step or one per command.
+        for undo in ["", "# undo: each\n"] {
+            let mut s = fresh();
+            run(&mut s, "marker.set", json!({"marker": 0, "tick": 96, "to": 96, "drag": "d"}));
+            run(&mut s, "script.run", json!({"text": format!("{undo}transport.seek {{\"tick\": 0}}")}));
+            run(&mut s, "marker.set", json!({"marker": 0, "tick": 960, "drag": "d"}));
+            assert_eq!(jumps(&s), [(960, 960)], "after a script {undo:?}");
+        }
+    }
+
+    #[test]
     fn a_marker_a_signature_settles_onto_answers_with_its_own_place() {
         let mut s = Session::default();
         run(&mut s, "marker.signature", json!({"tick": 384, "numerator": 1, "denominator": 4}));

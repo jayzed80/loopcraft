@@ -516,6 +516,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(failed(s, fault));
         }
     };
+    // A script ends any drag, whatever its undo steps: the target typed in one goes too.
+    s.typed_to = None;
     // One undo step for all the script did, unless it says otherwise, or it took the project to
     // another file (opened one, saved it under another name): what is undone stays with its file.
     if !script.each && s.path == path {

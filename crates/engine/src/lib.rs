@@ -679,6 +679,8 @@ impl Session {
             self.track_edits = self.track_edits.wrapping_add(1);
         }
         to.push((std::mem::replace(&mut self.project, p), label, moves_tracks));
+        // A target typed in a drag was of the step undone or redone: the next drag types its own.
+        self.typed_to = None;
         // The step may hold any number of mixer track moves (a script's), and tracks alike look the
         // same in either order: the tracks selected together may be others now.
         self.together.clear();
@@ -706,6 +708,7 @@ impl Session {
         prune(&mut self.project);
         self.undo.clear();
         self.redo.clear();
+        self.typed_to = None;
         self.path = path;
         self.dirty = false;
         self.controllers.forget();
@@ -739,12 +742,13 @@ impl Session {
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
         let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
-        let track_edits = self.track_edits;
+        let (track_edits, typed_to) = (self.track_edits, self.typed_to.clone());
         let result = (cmd.run)(self, params);
         if result.is_err() {
             // The selection and the armed track go back with the project: they may name what the
-            // command made or moved before it failed.
+            // command made or moved before it failed. So does a jump target typed in a drag.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (before, selected, armed);
+            self.typed_to = typed_to;
             return result;
         }
         // A parameter moved while automation is recorded writes its curve too: the whole pass is one step.
