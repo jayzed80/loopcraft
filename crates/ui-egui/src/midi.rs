@@ -63,7 +63,7 @@ impl MidiControl {
     /// other controller.
     pub fn bend(&self) -> Option<f32> {
         let raw = (self.value * 16383.0).round();
-        (self.cc == PITCH_BEND).then(|| (raw - 8192.0) / if raw < 8192.0 { 8192.0 } else { 8191.0 })
+        (self.cc == PITCH_BEND).then_some((raw - 8192.0) / if raw < 8192.0 { 8192.0 } else { 8191.0 })
     }
 
     /// Whether the sustain pedal (controller 64) went down; `None` for any other controller.

@@ -396,7 +396,10 @@ impl MidiOut {
             let status = if sixteenths == 0 {
                 START
             } else {
-                self.push(frame as f64 + frames, &[SONG_POSITION, (sixteenths & 0x7F) as u8, (sixteenths >> 7) as u8], SPARE);
+                // Only with room for the continue as well: a position alone would move a device and leave it standing.
+                if !self.push(frame as f64 + frames, &[SONG_POSITION, (sixteenths & 0x7F) as u8, (sixteenths >> 7) as u8], SPARE + 1) {
+                    return;
+                }
                 CONTINUE
             };
             if !self.push(frame as f64 + frames, &[status], SPARE) {
@@ -602,6 +605,22 @@ mod tests {
         m.ended(1000);
         let offs = m.out.iter().filter(|o| o.bytes[0] == 0x80).count();
         assert_eq!(offs, 20, "{} messages", m.out.len());
+    }
+
+    #[test]
+    fn a_song_position_is_never_sent_without_its_continue() {
+        // One ordinary slot left in the list: room for the position, not for the continue after it.
+        let mut m = MidiOut::new(96);
+        (m.rendering, m.sync) = (true, true);
+        while m.push(0.0, &[CLOCK], SPARE + 1) {}
+        assert_eq!(m.out.len(), MAX_OUTGOING - SPARE - 1);
+        m.moved(0, 100, 24.0, 0.1, f64::INFINITY);
+        assert!(m.out.iter().all(|o| o.bytes[0] == CLOCK), "{:?}", m.out.last());
+        // Drained, the next stretch sends both, for the sixteenth it reaches (tick 48, the second).
+        m.out.clear();
+        m.moved(100, 200, 34.0, 0.1, f64::INFINITY);
+        let sent: Vec<_> = m.out.iter().take(3).map(|o| (o.at, o.message().to_vec())).collect();
+        assert_eq!(sent, [(240, vec![SONG_POSITION, 2, 0]), (240, vec![CONTINUE]), (240, vec![CLOCK])]);
     }
 
     #[test]

@@ -113,24 +113,27 @@ const MAX_WAITING: usize = 4 * MAX_OUTGOING;
 /// come in the order the renderer noted them and go out in it. Each audio callback works out when
 /// its block is heard for itself, and a later block's may come out a little early: a message is
 /// due no sooner than the one before it, or a note off or stop could pass the note on or start it
-/// is for.
+/// is for. That holds for one port: what waits for a port closed since holds nothing up.
 #[derive(Default)]
 struct Waiting {
     held: std::collections::VecDeque<Timed>,
-    /// When the last message taken is due.
-    last: Option<Instant>,
+    /// When the last message taken is due, and the port it is for.
+    last: Option<(Instant, u64)>,
 }
 
 impl Waiting {
     fn take(&mut self, mut t: Timed) {
-        t.due = self.last.map_or(t.due, |last| last.max(t.due));
-        self.last = Some(t.due);
+        t.due = self.last.filter(|(_, port)| *port == t.port).map_or(t.due, |(last, _)| last.max(t.due));
+        self.last = Some((t.due, t.port));
         self.held.push_back(t);
     }
 
-    /// Sends what is due by `now`, in the order it came. Answers when the next one is due.
+    /// Sends what is due by `now`, in the order it came, and at once what is for a port before the
+    /// last one taken for: that port is closed, and [`send_to`] drops it. Answers when the next
+    /// one is due.
     fn send(&mut self, now: Instant, mut send: impl FnMut(&Timed)) -> Option<Instant> {
-        while let Some(t) = self.held.pop_front_if(|t| t.due <= now) {
+        let newest = self.last.map(|(_, port)| port);
+        while let Some(t) = self.held.pop_front_if(|t| t.due <= now || Some(t.port) != newest) {
             send(&t);
         }
         self.held.front().map(|t| t.due)
@@ -221,7 +224,9 @@ fn send(port: &Port, message: &[u8]) {
     send_to(port, None, message);
 }
 
-/// Sends `message` to the open port if it is port `number` (any, for `None`), and notes what it sounds.
+/// Sends `message` to the open port if it is port `number` (any, for `None`), and notes what it
+/// sounds. The end of a note the port does not sound is not sent: it is for a note of the port
+/// before, which was let go as that closed, and could cut off a key the device plays for another.
 fn send_to(port: &Port, number: Option<u64>, message: &[u8]) {
     let mut open = port.lock().unwrap_or_else(PoisonError::into_inner);
     let Some(open) = open.as_mut().filter(|open| number.is_none_or(|n| n == open.number)) else { return };
@@ -229,7 +234,11 @@ fn send_to(port: &Port, number: Option<u64>, message: &[u8]) {
         && matches!(status & 0xF0, 0x80 | 0x90)
         && let Some(count) = open.sounding.get_mut(usize::from(status & 0x0F)).and_then(|keys| keys.get_mut(usize::from(key & 0x7F)))
     {
-        *count = if status & 0xF0 == 0x90 && vel > 0 { count.saturating_add(1) } else { count.saturating_sub(1) };
+        let starts = status & 0xF0 == 0x90 && vel > 0;
+        if !starts && *count == 0 {
+            return;
+        }
+        *count = if starts { count.saturating_add(1) } else { count.saturating_sub(1) };
     }
     open.sink.send(message);
 }
@@ -419,6 +428,45 @@ mod tests {
         switch(&port, None);
         let offs = b.lock().unwrap().iter().filter(|m| **m == [0x82, 64, 0]).count();
         assert_eq!(offs, 2);
+    }
+
+    #[test]
+    fn the_end_of_a_note_of_the_port_before_is_not_sent_to_the_next() {
+        let (a, b) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
+        let port = Port::default();
+        switch(&port, Some(Box::new(Fake(a.clone()))));
+        send_to(&port, None, &[0x90, 60, 100]);
+        switch(&port, Some(Box::new(Fake(b.clone()))));
+        // The renderer ended the note before the switch, and the first callback after it hands the
+        // note off over: for the new port by then, by its number, or sent at once.
+        let number = port.lock().unwrap().as_ref().map(|open| open.number);
+        send_to(&port, number, &[0x80, 60, 0]);
+        send_to(&port, None, &[0x90, 60, 0]);
+        assert_eq!(*a.lock().unwrap(), [vec![0x90, 60, 100], vec![0x80, 60, 0]]);
+        assert!(b.lock().unwrap().is_empty());
+        // Its own notes still end there.
+        send_to(&port, number, &[0x90, 60, 100]);
+        send_to(&port, number, &[0x80, 60, 0]);
+        assert_eq!(*b.lock().unwrap(), [vec![0x90, 60, 100], vec![0x80, 60, 0]]);
+    }
+
+    #[test]
+    fn what_waits_for_a_closed_port_does_not_hold_up_the_next() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let timed = |due, message: [u8; 3], port| Timed { due, bytes: message, len: 3, port };
+        let mut waiting = Waiting::default();
+        waiting.take(timed(at(200), [0x90, 60, 100], 1));
+        let mut sent = Vec::new();
+        assert_eq!(waiting.send(at(0), |t| sent.push((t.port, t.bytes[1]))), Some(at(200)));
+        assert!(sent.is_empty(), "{sent:?}");
+        // Another port opens, and its first note is due before that: the old one is given up at
+        // once (counted out of the lane, and dropped as it is sent), the new one goes when it is due.
+        waiting.take(timed(at(10), [0x90, 64, 100], 2));
+        assert_eq!(waiting.send(at(5), |t| sent.push((t.port, t.bytes[1]))), Some(at(10)));
+        assert_eq!(sent, [(1, 60)]);
+        assert_eq!(waiting.send(at(10), |t| sent.push((t.port, t.bytes[1]))), None);
+        assert_eq!(sent, [(1, 60), (2, 64)]);
     }
 
     #[test]
