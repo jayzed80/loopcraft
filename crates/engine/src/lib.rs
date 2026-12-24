@@ -742,13 +742,12 @@ impl Session {
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
         let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
-        let (track_edits, typed_to) = (self.track_edits, self.typed_to.clone());
+        let track_edits = self.track_edits;
         let result = (cmd.run)(self, params);
         if result.is_err() {
             // The selection and the armed track go back with the project: they may name what the
-            // command made or moved before it failed. So does a jump target typed in a drag.
+            // command made or moved before it failed.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (before, selected, armed);
-            self.typed_to = typed_to;
             return result;
         }
         // A parameter moved while automation is recorded writes its curve too: the whole pass is one step.

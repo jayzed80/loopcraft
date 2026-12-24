@@ -1041,7 +1041,8 @@ fn marker_set(s: &mut Session, p: &Value) -> Result<Value> {
     if typed {
         followers.retain(|&j| j != i);
     }
-    s.typed_to = if typed || p.get("to").is_some() { drag } else { None };
+    // Kept once the move is made: a move that fails types nothing.
+    let typed_to = if typed || p.get("to").is_some() { drag } else { None };
     let project = s.edit();
     // The jumps that follow are marked (no tick is past `MAX_TICK`) so the sorts cannot lose them.
     for &j in &followers {
@@ -1070,6 +1071,7 @@ fn marker_set(s: &mut Session, p: &Value) -> Result<Value> {
     for jump in project.markers.iter_mut().filter(|m| m.to == FOLLOWING) {
         jump.to = now;
     }
+    s.typed_to = typed_to;
     Ok(json!({"marker": placed}))
 }
 
@@ -2719,6 +2721,12 @@ mod tests {
         run(&mut s, "marker.set", json!({"marker": 0, "tick": 960, "drag": "d"}));
         assert_eq!(jumps(&s), [(960, 960)], "after another project was opened");
         let _ = std::fs::remove_file(&saved);
+        // A script that fails ends the drag too.
+        let mut s = fresh();
+        run(&mut s, "marker.set", json!({"marker": 0, "tick": 96, "to": 96, "drag": "d"}));
+        assert!(s.execute("script.run", &json!({"text": "transport.seek {\"tick\": 0}\nmarker.set {\"marker\": 99, \"tick\": 5}"})).is_err());
+        run(&mut s, "marker.set", json!({"marker": 0, "tick": 960, "drag": "d"}));
+        assert_eq!(jumps(&s), [(960, 960)], "after a failed script");
         // A script ends the drag, whether it is one undo step or one per command.
         for undo in ["", "# undo: each\n"] {
             let mut s = fresh();
