@@ -109,22 +109,31 @@ fn taken() {
 /// Most messages handed to the lane and not yet sent ([`QUEUED`]); more are not let in ([`Ledger`]).
 const MAX_WAITING: usize = 4 * MAX_OUTGOING;
 
-/// What the lane holds until it is due: no more than [`MAX_WAITING`], as the lane lets in.
+/// What the lane holds until it is due: no more than [`MAX_WAITING`], as the lane lets in. Messages
+/// come in the order the renderer noted them and go out in it. Each audio callback works out when
+/// its block is heard for itself, and a later block's may come out a little early: a message is
+/// due no sooner than the one before it, or a note off or stop could pass the note on or start it
+/// is for.
 #[derive(Default)]
-struct Waiting(Vec<Timed>);
+struct Waiting {
+    held: std::collections::VecDeque<Timed>,
+    /// When the last message taken is due.
+    last: Option<Instant>,
+}
 
 impl Waiting {
-    fn take(&mut self, t: Timed) {
-        self.0.push(t);
+    fn take(&mut self, mut t: Timed) {
+        t.due = self.last.map_or(t.due, |last| last.max(t.due));
+        self.last = Some(t.due);
+        self.held.push_back(t);
     }
 
-    /// Sends what is due by `now`: in the order they are due, and those due at once in the order
-    /// they came. Answers when the next one is due.
+    /// Sends what is due by `now`, in the order it came. Answers when the next one is due.
     fn send(&mut self, now: Instant, mut send: impl FnMut(&Timed)) -> Option<Instant> {
-        self.0.sort_by_key(|t| t.due);
-        let due = self.0.partition_point(|t| t.due <= now);
-        self.0.drain(..due).for_each(|t| send(&t));
-        self.0.first().map(|t| t.due)
+        while let Some(t) = self.held.pop_front_if(|t| t.due <= now) {
+            send(&t);
+        }
+        self.held.front().map(|t| t.due)
     }
 }
 
@@ -364,6 +373,29 @@ mod tests {
         assert!(!ledger.admit(queued, cap, &[0xFC]));
         assert!(ledger.admit(queued, cap, &[0x80, 60, 0]));
         assert!(queued < cap);
+    }
+
+    #[test]
+    fn a_block_said_to_be_heard_early_sends_nothing_before_the_block_ahead_of_it() {
+        // 128-frame blocks at 48 kHz. The first is heard with 240 frames of look-ahead (5 ms), its
+        // note on and start due then; the look-ahead goes, and the second callback, 2.6 ms on (not
+        // 2.667), notes a note off and a stop due 112 frames (2.333 ms) into its block: at 4.933 ms.
+        let start = Instant::now();
+        let at = |ms: f64| start + Duration::from_secs_f64(ms / 1000.0);
+        let timed = |due, message: [u8; 3], len| Timed { due, bytes: message, len, port: 0 };
+        let mut waiting = Waiting::default();
+        waiting.take(timed(at(5.0), [0xFA, 0, 0], 1));
+        waiting.take(timed(at(5.0), [0x90, 60, 100], 3));
+        waiting.take(timed(at(2.6 + 112.0 / 48.0), [0x80, 60, 0], 3));
+        waiting.take(timed(at(2.6 + 112.0 / 48.0), [0xFC, 0, 0], 1));
+        let mut sent = Vec::new();
+        assert_eq!(waiting.send(at(4.95), |t| sent.push(t.bytes[0])), Some(at(5.0)));
+        assert!(sent.is_empty(), "{sent:x?}");
+        assert_eq!(waiting.send(at(5.0), |t| sent.push(t.bytes[0])), None);
+        assert_eq!(sent, [0xFA, 0x90, 0x80, 0xFC]);
+        // What comes later is due when it says.
+        waiting.take(timed(at(9.0), [0xF8, 0, 0], 1));
+        assert_eq!(waiting.send(at(8.9), |_| panic!("early")), Some(at(9.0)));
     }
 
     #[test]

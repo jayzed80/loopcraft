@@ -44,6 +44,8 @@ impl Outgoing {
 /// on goes out with the block its frame falls in, so one a stop cancels first is never sent.
 #[derive(Clone, Copy, Debug)]
 struct Held {
+    /// Which note it is, counted from 1: of two at one frame, the later ends the earlier.
+    seq: u64,
     /// The performance lane that started it (0 for the song's own): a lane that stops ends it.
     lane: usize,
     /// The [`loopcraft_project::Channel::id`] of the channel that plays it, wherever it moves in
@@ -63,6 +65,12 @@ impl Held {
     fn end(&self) -> f64 {
         (self.off - 1e-6).ceil().max(self.on.floor() + 1.0)
     }
+
+    /// Whether it sounds at frame `at`, for a note that cuts it off there: one that starts at that
+    /// frame does too, unless it is the `newest`, the one that cuts.
+    fn sounds(&self, at: f64, newest: u64) -> bool {
+        self.off > at && (self.on < at || (self.on == at && self.seq != newest))
+    }
 }
 
 /// The renderer's MIDI output: what is switched on, what sounds, and where the sync is.
@@ -74,6 +82,10 @@ pub(crate) struct MidiOut {
     pub sync: bool,
     pub out: Vec<Outgoing>,
     held: Vec<Held>,
+    /// The [`Held::seq`] of the note noted last, while it is started; 0 for one that is not sent.
+    newest: u64,
+    /// Notes counted so far.
+    count: u64,
     /// Frames into the render call the block being rendered starts at; 0 between calls.
     pub base: usize,
     /// A render call is under way.
@@ -110,6 +122,8 @@ impl MidiOut {
             sync: false,
             out: Vec::with_capacity(MAX_OUTGOING),
             held: Vec::with_capacity(MAX_HELD),
+            newest: 0,
+            count: 0,
             base: 0,
             rendering: false,
             rolling: false,
@@ -165,14 +179,17 @@ impl MidiOut {
 
     /// [`MidiOut::note`], started by performance lane `lane` (0 for the song's own).
     pub fn note_in(&mut self, lane: usize, channel: usize, id: u32, key: u8, vel: f32, at: usize, gate: f64) {
+        self.newest = 0;
         if !self.notes || self.held.len() >= MAX_HELD {
             return;
         }
+        self.count = self.count.wrapping_add(1).max(1);
+        self.newest = self.count;
         let (channel, key) = ((channel % 16) as u8, key.min(127));
         let vel = if vel.is_finite() { (vel * 127.0).round().clamp(1.0, 127.0) as u8 } else { 100 };
         let gate = if gate.is_finite() { gate.max(0.0) } else { f64::INFINITY };
         let on = at as f64;
-        let mut new = Held { lane, id, channel, key, vel, on, off: on + gate, sent: false };
+        let mut new = Held { seq: self.newest, lane, id, channel, key, vel, on, off: on + gate, sent: false };
         // A gate that ends inside the frame the same key starts again in, or on the frame after it
         // (the next note's frame worked out from a playhead a hair short), is let go there, first.
         for held in self.held.iter_mut().filter(|h| h.channel == channel && h.key == key) {
@@ -184,20 +201,40 @@ impl MidiOut {
         self.held.push(new);
     }
 
+    /// The note being started is not one of the song's (a player holds it): there is no newest.
+    pub fn not_sent(&mut self) {
+        self.newest = 0;
+    }
+
     /// The note of the channel with id `id` and `key` that sounds at frame `at` is cut off there:
     /// the renderer choked its voice (a cut group, the polyphony limit).
     pub fn cut(&mut self, id: u32, key: u8, at: f64) {
-        let sounding = self.held.iter_mut().filter(|h| h.id == id && h.key == key && h.on < at && h.off > at);
-        if let Some(held) = sounding.min_by(|a, b| a.on.total_cmp(&b.on)) {
-            held.off = at;
+        let newest = self.newest;
+        let sounding = self.held.iter().enumerate().filter(|(_, h)| h.id == id && h.key == key && h.sounds(at, newest));
+        if let Some((i, _)) = sounding.min_by(|(_, a), (_, b)| a.on.total_cmp(&b.on).then(a.seq.cmp(&b.seq))) {
+            self.end_at(i, at);
         }
     }
 
     /// Every note of the channel with id `id` that sounds at frame `at` is cut off there: a mono
     /// voice went on, legato, to the next note, which ends the note it played.
     pub fn cut_channel(&mut self, id: u32, at: f64) {
-        for held in self.held.iter_mut().filter(|h| h.id == id && h.on < at && h.off > at) {
+        let newest = self.newest;
+        for i in (0..self.held.len()).rev() {
+            if self.held.get(i).is_some_and(|h| h.id == id && h.sounds(at, newest)) {
+                self.end_at(i, at);
+            }
+        }
+    }
+
+    /// Held note `i` ends at frame `at`. One that starts at that very frame is never heard, and
+    /// never sent.
+    fn end_at(&mut self, i: usize, at: f64) {
+        let Some(held) = self.held.get_mut(i) else { return };
+        if held.sent || held.on < at {
             held.off = at;
+        } else {
+            self.held.swap_remove(i);
         }
     }
 
@@ -224,6 +261,8 @@ impl MidiOut {
     /// one due before the last handed over: a look-ahead that shrinks between two calls (an
     /// effect switched off) would otherwise send a note off or stop ahead of the note on or start
     /// still waiting to go out. [`MidiOut::call`] is the frames of the render call the list is from.
+    /// (This counts the calls as one after another. The times a device gives them are not exactly
+    /// so: who sends the messages at those times keeps them in the order they are handed over.)
     pub fn drain(&mut self, late: u32, mut send: impl FnMut(&Outgoing)) {
         let floor = self.tail;
         let mut last = floor;
@@ -479,6 +518,36 @@ mod tests {
         let mut later = Vec::new();
         m.drain(0, |o| later.push(o.at));
         assert_eq!(later, [100, 101]);
+    }
+
+    #[test]
+    fn a_note_cut_off_on_the_frame_it_starts_is_never_sent() {
+        // Two notes at one frame, the second ending the first there: legato on a mono channel, or
+        // a choke of its key (the same key struck twice too). Only the second goes out.
+        for key in [64, 60] {
+            for legato in [false, true] {
+                let mut m = MidiOut::new(96);
+                (m.rendering, m.notes) = (true, true);
+                m.note(0, 60, 1.0, 100, 1000.0);
+                m.note(0, key, 0.5, 100, 500.0);
+                if legato {
+                    m.cut_channel(0, 100.0)
+                } else {
+                    m.cut(0, 60, 100.0)
+                }
+                m.ended(2048);
+                let sent: Vec<_> = m.out.iter().map(|o| (o.at, o.bytes)).collect();
+                assert_eq!(sent, [(100, [0x90, key, 64]), (600, [0x80, key, 0])], "{key} {legato}");
+            }
+        }
+        // A key a player strikes over the song's note at its frame ends that note, and is not sent itself.
+        let mut m = MidiOut::new(96);
+        (m.rendering, m.notes) = (true, true);
+        m.note(0, 60, 1.0, 100, 1000.0);
+        m.not_sent();
+        m.cut_channel(0, 100.0);
+        m.ended(2048);
+        assert!(m.out.is_empty(), "{:?}", m.out);
     }
 
     #[test]

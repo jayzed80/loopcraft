@@ -1909,6 +1909,8 @@ impl Renderer {
         // The song's notes go to the MIDI output too; one a player holds is theirs, not the song's.
         if played.is_none() {
             self.midi_out.note_in(self.note_lane, e.channel, ch.id, e.key, e.vel, at, gate);
+        } else {
+            self.midi_out.not_sent();
         }
         self.gate_seq = self.gate_seq.wrapping_add(1);
         let hosted = ch.plugin.kind == PluginKind::HostedInstrument;

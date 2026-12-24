@@ -109,6 +109,36 @@ fn a_key_struck_again_is_let_go_first_and_a_cut_note_ends_where_its_voice_does()
 }
 
 #[test]
+fn of_two_notes_at_one_frame_that_share_a_voice_only_the_one_heard_goes_out() {
+    let note = |key, start, len| Note { key, start, len, vel: 1.0, ..Note::default() };
+    let ends = |out: &[(u32, Vec<u8>)], ch: u8| {
+        let mut left: Vec<u8> = Vec::new();
+        for (_, m) in out {
+            match m[0] {
+                on if on == 0x90 | ch => left.push(m[1]),
+                off if off == 0x80 | ch => left.retain(|key| *key != m[1]),
+                _ => {}
+            }
+        }
+        left
+    };
+    // Mono with portamento: the second takes the voice over on the first's own frame, and ends at tick 48.
+    let (out, ch) = beat(vec![note(60, 24, 72), note(67, 24, 24)], |c| {
+        c.settings.set("mono", 1.0);
+        c.settings.set("porta", 80.0);
+    });
+    let ons: Vec<_> = out.iter().filter(|(_, m)| m[0] == 0x90 | ch).map(|(_, m)| m[1]).collect();
+    assert_eq!((ons, ends(&out, ch)), (vec![67], vec![]), "{out:?}");
+    // One after the other the first still goes out, up to the second.
+    let (out, ch) = beat(vec![note(60, 0, 72), note(67, 24, 24)], |c| {
+        c.settings.set("mono", 1.0);
+        c.settings.set("porta", 80.0);
+    });
+    let ons: Vec<_> = out.iter().filter(|(_, m)| m[0] == 0x90 | ch).map(|(_, m)| m[1]).collect();
+    assert_eq!((ons, ends(&out, ch)), (vec![60, 67], vec![]), "{out:?}");
+}
+
+#[test]
 fn a_note_ends_where_a_legato_note_or_a_choke_ends_its_sound() {
     use loopcraft_project::drum_pads as dp;
     let note = |key, start, len| Note { key, start, len, vel: 1.0, ..Note::default() };
@@ -143,8 +173,12 @@ fn a_note_ends_where_a_legato_note_or_a_choke_ends_its_sound() {
         }
         c.plugin = plugin;
     };
-    let (off, on, out) = ends(beat_with(bank, vec![note(60, 0, 96), note(61, 24, 24)], pads), 60, 61);
+    let (off, on, out) = ends(beat_with(bank.clone(), vec![note(60, 0, 96), note(61, 24, 24)], pads), 60, 61);
     assert!(on == Some(6000) && off == on, "choke group: {out:?}");
+    // Struck together, the later hit chokes the earlier before it is heard: only the later goes out.
+    let (out, ch) = beat_with(bank, vec![note(60, 24, 48), note(61, 24, 24)], pads);
+    let sent: Vec<_> = out.iter().map(|(at, m)| (*at, m[0], m[1])).collect();
+    assert_eq!(sent, [(6000, 0x90 | ch, 61), (12000, 0x80 | ch, 61)], "choked at its own frame");
 }
 
 #[test]
