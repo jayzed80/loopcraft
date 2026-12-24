@@ -46,8 +46,9 @@ impl Outgoing {
 struct Held {
     /// The performance lane that started it (0 for the song's own): a lane that stops ends it.
     lane: usize,
-    /// The rack channel that plays it; `channel` is the MIDI channel it goes out on.
-    rack: usize,
+    /// The [`loopcraft_project::Channel::id`] of the channel that plays it, wherever it moves in
+    /// the rack; `channel` is the MIDI channel it goes out on.
+    id: u32,
     channel: u8,
     key: u8,
     vel: u8,
@@ -159,19 +160,19 @@ impl MidiOut {
     /// `channel` (its place in the rack, round 16), velocity 0..1.
     #[cfg(test)]
     pub fn note(&mut self, channel: usize, key: u8, vel: f32, at: usize, gate: f64) {
-        self.note_in(0, channel, key, vel, at, gate);
+        self.note_in(0, channel, channel as u32, key, vel, at, gate);
     }
 
     /// [`MidiOut::note`], started by performance lane `lane` (0 for the song's own).
-    pub fn note_in(&mut self, lane: usize, channel: usize, key: u8, vel: f32, at: usize, gate: f64) {
+    pub fn note_in(&mut self, lane: usize, channel: usize, id: u32, key: u8, vel: f32, at: usize, gate: f64) {
         if !self.notes || self.held.len() >= MAX_HELD {
             return;
         }
-        let (rack, channel, key) = (channel, (channel % 16) as u8, key.min(127));
+        let (channel, key) = ((channel % 16) as u8, key.min(127));
         let vel = if vel.is_finite() { (vel * 127.0).round().clamp(1.0, 127.0) as u8 } else { 100 };
         let gate = if gate.is_finite() { gate.max(0.0) } else { f64::INFINITY };
         let on = at as f64;
-        let mut new = Held { lane, rack, channel, key, vel, on, off: on + gate, sent: false };
+        let mut new = Held { lane, id, channel, key, vel, on, off: on + gate, sent: false };
         // A gate that ends inside the frame the same key starts again in, or on the frame after it
         // (the next note's frame worked out from a playhead a hair short), is let go there, first.
         for held in self.held.iter_mut().filter(|h| h.channel == channel && h.key == key) {
@@ -183,19 +184,19 @@ impl MidiOut {
         self.held.push(new);
     }
 
-    /// The note of rack channel `channel` and `key` that sounds at frame `at` is cut off there:
+    /// The note of the channel with id `id` and `key` that sounds at frame `at` is cut off there:
     /// the renderer choked its voice (a cut group, the polyphony limit).
-    pub fn cut(&mut self, channel: usize, key: u8, at: f64) {
-        let sounding = self.held.iter_mut().filter(|h| h.rack == channel && h.key == key && h.on < at && h.off > at);
+    pub fn cut(&mut self, id: u32, key: u8, at: f64) {
+        let sounding = self.held.iter_mut().filter(|h| h.id == id && h.key == key && h.on < at && h.off > at);
         if let Some(held) = sounding.min_by(|a, b| a.on.total_cmp(&b.on)) {
             held.off = at;
         }
     }
 
-    /// Every note of rack channel `channel` that sounds at frame `at` is cut off there: a mono
+    /// Every note of the channel with id `id` that sounds at frame `at` is cut off there: a mono
     /// voice went on, legato, to the next note, which ends the note it played.
-    pub fn cut_channel(&mut self, channel: usize, at: f64) {
-        for held in self.held.iter_mut().filter(|h| h.rack == channel && h.on < at && h.off > at) {
+    pub fn cut_channel(&mut self, id: u32, at: f64) {
+        for held in self.held.iter_mut().filter(|h| h.id == id && h.on < at && h.off > at) {
             held.off = at;
         }
     }
@@ -494,6 +495,20 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_finds_its_channel_by_identity_wherever_it_has_moved_in_the_rack() {
+        // Channel 7 plays at rack place 0, then moves; channel 9 now has place 0.
+        let mut m = MidiOut::new(96);
+        (m.rendering, m.notes) = (true, true);
+        m.note_in(0, 0, 7, 60, 1.0, 0, 1000.0);
+        m.cut(9, 60, 100.0);
+        m.cut_channel(9, 150.0);
+        m.cut(7, 60, 200.0);
+        m.ended(2048);
+        let offs: Vec<_> = m.out.iter().filter(|o| o.bytes[0] == 0x80).map(|o| (o.at, o.bytes[1])).collect();
+        assert_eq!(offs, [(200, 60)]);
+    }
+
+    #[test]
     fn clocks_leave_room_for_the_note_offs_of_the_notes_that_sound() {
         let mut m = MidiOut::new(96);
         (m.rendering, m.notes, m.sync) = (true, true, true);
@@ -512,8 +527,8 @@ mod tests {
     fn a_lane_that_stops_ends_its_notes_and_never_sends_those_still_to_start() {
         let mut m = MidiOut::new(96);
         (m.rendering, m.notes) = (true, true);
-        m.note_in(2, 0, 60, 1.0, 10, 1000.0);
-        m.note_in(2, 0, 62, 1.0, 600, 10.0);
+        m.note_in(2, 0, 0, 60, 1.0, 10, 1000.0);
+        m.note_in(2, 0, 0, 62, 1.0, 600, 10.0);
         m.note(0, 64, 1.0, 10, 1000.0);
         m.end_lane(2, 300.0, true);
         m.ended(2048);

@@ -431,10 +431,11 @@ fn take_over(gates: &mut [Gate], v: &mut Voice, at: usize, (gate, played, cue): 
 /// voice may have gone on, legato, from the key it started with: on its channel, the note that
 /// sounds there is the one it plays now.
 fn end_midi(midi: &mut midiout::MidiOut, channels: &[Channel], v: &Voice, at: f64) {
-    if channels.get(v.channel).is_some_and(|ch| ch.settings.mono()) {
-        midi.cut_channel(v.channel, at);
+    let Some(ch) = channels.get(v.channel) else { return };
+    if ch.settings.mono() {
+        midi.cut_channel(ch.id, at);
     } else {
-        midi.cut(v.channel, v.key, at);
+        midi.cut(ch.id, v.key, at);
     }
 }
 
@@ -1566,6 +1567,7 @@ impl Renderer {
         // Stretched copies go by what the project stores, never by automation.
         let stretched = copy.or_else(|| self.stretched.get(&self.project.channels.get(channel)?.plugin, &self.bank, sane_tempo(self.project.tempo)));
         let (ch, sr) = (channels.get(channel)?, self.sample_rate);
+        let id = ch.id;
         let started = Voice::start(channel, ch, &self.bank, stretched, sr, key, vel, pan, delay, gate, skip_secs, &mut self.spare);
         // Whatever the voice was, the word that it plays a clip was for it alone.
         self.spare.clip = false;
@@ -1580,14 +1582,14 @@ impl Renderer {
             Some(false) => hats.filter(|open| open.delay <= delay).for_each(|open| {
                 open.fade_out(delay - open.delay);
                 if open.played.is_none() {
-                    midi.cut(open.channel, open.key, delay as f64);
+                    midi.cut(id, open.key, delay as f64);
                 }
                 cut_gate(gates, open);
             }),
             Some(true) => {
                 if let Some(at) = hats.map(|closed| closed.delay).filter(|at| *at > delay).min() {
                     v.fade_out(at - delay);
-                    midi.cut(channel, key, at as f64);
+                    midi.cut(id, key, at as f64);
                 }
             }
             None => {}
@@ -1601,7 +1603,7 @@ impl Renderer {
                 if o.delay <= delay {
                     o.fade_out(delay - o.delay);
                     if o.played.is_none() {
-                        self.midi_out.cut(o.channel, o.key, delay as f64);
+                        self.midi_out.cut(id, o.key, delay as f64);
                     }
                     cut_gate(&mut self.gates, o);
                 } else {
@@ -1610,7 +1612,7 @@ impl Renderer {
             }
             if let Some(at) = next {
                 v.fade_out(at - delay);
-                self.midi_out.cut(channel, key, at as f64);
+                self.midi_out.cut(id, key, at as f64);
             }
         }
         v.lane = self.lane;
@@ -1786,7 +1788,7 @@ impl Renderer {
         let Some(ch) = channels.get(e.channel) else { return };
         // The song's notes go to the MIDI output too; one a player holds is theirs, not the song's.
         if played.is_none() {
-            self.midi_out.note_in(self.note_lane, e.channel, e.key, e.vel, at, gate);
+            self.midi_out.note_in(self.note_lane, e.channel, ch.id, e.key, e.vel, at, gate);
         }
         self.gate_seq = self.gate_seq.wrapping_add(1);
         let hosted = ch.plugin.kind == PluginKind::HostedInstrument;
@@ -1833,7 +1835,7 @@ impl Renderer {
             // ([`Renderer::take_or_restart`]), so a cut before then ends the note it plays.
             v.legato(at, gate, played);
             // On the MIDI output the note it played ends where the new one starts.
-            self.midi_out.cut_channel(e.channel, at as f64);
+            self.midi_out.cut_channel(ch.id, at as f64);
             // Its glide and filter wait for its frame, after those due by then: of two at one frame the later wins.
             let glide = Some((f32::from(e.key) + e.fine, frames));
             // Should the voice end before then, the note starts one of its own there, cut off
@@ -1841,7 +1843,7 @@ impl Renderer {
             let cut = v.cut_at();
             // A choke the voice already waits for ends the note it goes on to as well.
             if cut.is_finite() && played.is_none() {
-                self.midi_out.cut(e.channel, e.key, cut);
+                self.midi_out.cut(ch.id, e.key, cut);
             }
             let cut = if cut.is_finite() { self.elapsed + cut as u64 } else { u64::MAX };
             let again = Again { event: *e, channel: ch.id, gate, played, seed, cue: self.gate_seq, cut };
@@ -1906,7 +1908,7 @@ impl Renderer {
         let frames = f64::from(s.porta()) / 1000.0 * f64::from(self.sample_rate);
         // A waiting note that cuts it off ends its MIDI note there too.
         if let Some(cut) = cut.filter(|_| played.is_none()) {
-            self.midi_out.cut(e.channel, e.key, cut as f64);
+            self.midi_out.cut(ch.id, e.key, cut as f64);
         }
         if let Some(v) = self.spawn(channels, e.channel, e.key, e.vel, e.pan, at, gate, 0.0, None) {
             if e.fine != 0.0 {
