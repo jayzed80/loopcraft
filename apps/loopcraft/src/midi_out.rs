@@ -171,7 +171,7 @@ impl Sink for MidiOutputConnection {
 struct Open {
     sink: Box<dyn Sink>,
     number: u64,
-    sounding: [[u8; 128]; 16],
+    sounding: [[u16; 128]; 16],
 }
 
 /// The open port, shared with the sync thread and the lane; dropping the connection closes it.

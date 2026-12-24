@@ -427,6 +427,17 @@ fn take_over(gates: &mut [Gate], v: &mut Voice, at: usize, (gate, played, cue): 
     hand_gate(gates, v, at, cue);
 }
 
+/// The MIDI note voice `v` plays ends at block frame `at`, where the voice is choked. A mono
+/// voice may have gone on, legato, from the key it started with: on its channel, the note that
+/// sounds there is the one it plays now.
+fn end_midi(midi: &mut midiout::MidiOut, channels: &[Channel], v: &Voice, at: f64) {
+    if channels.get(v.channel).is_some_and(|ch| ch.settings.mono()) {
+        midi.cut_channel(v.channel, at);
+    } else {
+        midi.cut(v.channel, v.key, at);
+    }
+}
+
 /// At block frame `at`, held voice `v` goes on from the note it played to the note of
 /// [`Gate::seq`] `cue`: the gate of the one ends there, and the voice plays the other's. Until
 /// then a cut of the voice ends the gate it plays ([`cut_gate`]).
@@ -1828,6 +1839,10 @@ impl Renderer {
             // Should the voice end before then, the note starts one of its own there, cut off
             // where a note of another channel already cuts this one off ([`cut_taken`] for those after).
             let cut = v.cut_at();
+            // A choke the voice already waits for ends the note it goes on to as well.
+            if cut.is_finite() && played.is_none() {
+                self.midi_out.cut(e.channel, e.key, cut);
+            }
             let cut = if cut.is_finite() { self.elapsed + cut as u64 } else { u64::MAX };
             let again = Again { event: *e, channel: ch.id, gate, played, seed, cue: self.gate_seq, cut };
             let at = self.elapsed + at as u64;
@@ -1854,7 +1869,7 @@ impl Renderer {
             if (v.delay < at || v.started_before()) && channel::cuts(channels, e.channel, v.channel) {
                 v.choke(at);
                 if v.played.is_none() {
-                    self.midi_out.cut(v.channel, v.key, at as f64);
+                    end_midi(&mut self.midi_out, channels, v, at as f64);
                 }
                 cut_gate(&mut self.gates, v);
                 cut_taken(&mut self.handoffs, v.id, frame);
@@ -1867,7 +1882,7 @@ impl Renderer {
         for v in self.voices.iter_mut().filter(held).take(if max > 0 { over } else { 0 }) {
             v.choke(at);
             if v.played.is_none() {
-                self.midi_out.cut(v.channel, v.key, at as f64);
+                end_midi(&mut self.midi_out, channels, v, at as f64);
             }
             cut_gate(&mut self.gates, v);
             cut_taken(&mut self.handoffs, v.id, frame);

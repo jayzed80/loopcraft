@@ -148,6 +148,42 @@ fn a_note_ends_where_a_legato_note_or_a_choke_ends_its_sound() {
 }
 
 #[test]
+fn a_choke_after_a_legato_hand_off_ends_the_note_the_voice_plays_now() {
+    // Mono with a glide, 60 then 64 legato at tick 24; another channel's cut group chokes it at 48.
+    let mut p = Project { tempo: 120.0, ..Project::default() };
+    p.patterns[0].notes.clear();
+    let mut held = Channel { plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() };
+    for (k, v) in [("mono", 1.0), ("porta", 50.0), ("cut_by", 1.0)] {
+        held.settings.set(k, v);
+    }
+    let mut choker = Channel { plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() };
+    choker.settings.set("cut", 1.0);
+    let (a, b) = (p.add_channel(held).unwrap(), p.add_channel(choker).unwrap());
+    let (ida, idb) = (p.channels[a].id, p.channels[b].id);
+    let note = |key, start, len| Note { key, start, len, vel: 1.0, ..Note::default() };
+    p.patterns[0].notes.insert(ida, vec![note(60, 0, 96), note(64, 24, 72)]);
+    p.patterns[0].notes.insert(idb, vec![note(72, 48, 24)]);
+    // In one block the choke is known as the first note starts; in small ones only as it comes.
+    let p = Arc::new(p);
+    for block in [96 * 250, 256] {
+        let mut r = Renderer::new(p.clone(), Arc::new(SampleBank::new()), SR as f32);
+        r.set_midi_out(true, false);
+        r.play();
+        let (mut out, mut done, mut buf) = (Vec::new(), 0, vec![0.0; 2 * block]);
+        while done < 96 * 250 {
+            r.render(&mut buf);
+            r.drain_midi(|o| out.push((done + o.at as usize, o.message().to_vec())));
+            done += block;
+        }
+        let ch = (a % 16) as u8;
+        let off = out.iter().find(|(_, m)| *m == vec![0x80 | ch, 64, 0]).map(|(at, _)| *at);
+        // (To the frame, as the other note starts there: a playhead added up in small blocks can be a frame short.)
+        let on = out.iter().find(|(_, m)| m[0] & 0xF0 == 0x90 && m[1] == 72).map(|(at, _)| *at);
+        assert!(off.is_some() && off == on && off.is_some_and(|at| at.abs_diff(48 * 250) <= 1), "blocks of {block}: {out:?}");
+    }
+}
+
+#[test]
 fn a_gate_pad_let_go_ends_the_notes_its_lane_sounds() {
     use loopcraft_project::perform::{LaunchMode, Quantize};
     let mut p = Project { tempo: 120.0, ..Project::default() };

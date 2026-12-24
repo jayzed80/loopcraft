@@ -46,6 +46,8 @@ impl Outgoing {
 struct Held {
     /// The performance lane that started it (0 for the song's own): a lane that stops ends it.
     lane: usize,
+    /// The rack channel that plays it; `channel` is the MIDI channel it goes out on.
+    rack: usize,
     channel: u8,
     key: u8,
     vel: u8,
@@ -165,11 +167,11 @@ impl MidiOut {
         if !self.notes || self.held.len() >= MAX_HELD {
             return;
         }
-        let (channel, key) = ((channel % 16) as u8, key.min(127));
+        let (rack, channel, key) = (channel, (channel % 16) as u8, key.min(127));
         let vel = if vel.is_finite() { (vel * 127.0).round().clamp(1.0, 127.0) as u8 } else { 100 };
         let gate = if gate.is_finite() { gate.max(0.0) } else { f64::INFINITY };
         let on = at as f64;
-        let mut new = Held { lane, channel, key, vel, on, off: on + gate, sent: false };
+        let mut new = Held { lane, rack, channel, key, vel, on, off: on + gate, sent: false };
         // A gate that ends inside the frame the same key starts again in, or on the frame after it
         // (the next note's frame worked out from a playhead a hair short), is let go there, first.
         for held in self.held.iter_mut().filter(|h| h.channel == channel && h.key == key) {
@@ -184,8 +186,7 @@ impl MidiOut {
     /// The note of rack channel `channel` and `key` that sounds at frame `at` is cut off there:
     /// the renderer choked its voice (a cut group, the polyphony limit).
     pub fn cut(&mut self, channel: usize, key: u8, at: f64) {
-        let channel = (channel % 16) as u8;
-        let sounding = self.held.iter_mut().filter(|h| h.channel == channel && h.key == key && h.on < at && h.off > at);
+        let sounding = self.held.iter_mut().filter(|h| h.rack == channel && h.key == key && h.on < at && h.off > at);
         if let Some(held) = sounding.min_by(|a, b| a.on.total_cmp(&b.on)) {
             held.off = at;
         }
@@ -194,8 +195,7 @@ impl MidiOut {
     /// Every note of rack channel `channel` that sounds at frame `at` is cut off there: a mono
     /// voice went on, legato, to the next note, which ends the note it played.
     pub fn cut_channel(&mut self, channel: usize, at: f64) {
-        let channel = (channel % 16) as u8;
-        for held in self.held.iter_mut().filter(|h| h.channel == channel && h.on < at && h.off > at) {
+        for held in self.held.iter_mut().filter(|h| h.rack == channel && h.on < at && h.off > at) {
             held.off = at;
         }
     }
@@ -356,8 +356,10 @@ impl MidiOut {
         }
         let every = self.ppq / 24.0;
         let mut due = from + (every - self.since).max(0.0);
+        // Room stays for the note offs of the notes that sound, as for a note on.
+        let sent = self.held.iter().filter(|h| h.sent).count();
         while due < ticks - 1e-9 {
-            self.push(frame as f64 + due / tps, &[CLOCK], SPARE);
+            self.push(frame as f64 + due / tps, &[CLOCK], SPARE + sent);
             due += every;
         }
         self.since = every - (due - ticks);
@@ -476,6 +478,34 @@ mod tests {
         let mut later = Vec::new();
         m.drain(0, |o| later.push(o.at));
         assert_eq!(later, [100, 101]);
+    }
+
+    #[test]
+    fn a_legato_cut_ends_only_its_own_rack_channels_notes() {
+        // Rack channels 0 and 16 share MIDI channel 1: a legato on 0 leaves 16's note sounding.
+        let mut m = MidiOut::new(96);
+        (m.rendering, m.notes) = (true, true);
+        m.note(0, 60, 1.0, 0, 1000.0);
+        m.note(16, 64, 1.0, 0, 1000.0);
+        m.cut_channel(0, 200.0);
+        m.ended(2048);
+        let offs: Vec<_> = m.out.iter().filter(|o| o.bytes[0] == 0x80).map(|o| (o.at, o.bytes[1])).collect();
+        assert_eq!(offs, [(200, 60), (1000, 64)]);
+    }
+
+    #[test]
+    fn clocks_leave_room_for_the_note_offs_of_the_notes_that_sound() {
+        let mut m = MidiOut::new(96);
+        (m.rendering, m.notes, m.sync) = (true, true, true);
+        for key in 0..20 {
+            m.note(0, key, 1.0, 0, 100.0);
+        }
+        m.ended(1);
+        // Far more clocks than the list holds, in the same call.
+        m.moved(1, 1_000_000, 0.0, 0.01, f64::INFINITY);
+        m.ended(1000);
+        let offs = m.out.iter().filter(|o| o.bytes[0] == 0x80).count();
+        assert_eq!(offs, 20, "{} messages", m.out.len());
     }
 
     #[test]
