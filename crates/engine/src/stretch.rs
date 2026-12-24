@@ -22,11 +22,19 @@ pub const COMMANDS: &[Command] = &[
 /// step), and whether one is running.
 #[derive(Default)]
 pub(crate) struct Restretch {
+    hosts_ready: Option<Arc<dyn Fn() + Send + Sync>>,
     wanted: Option<(Arc<Project>, Arc<SampleBank>)>,
     busy: bool,
     /// What was made for a project the renderer no longer played when it was ready ([`commit`]):
     /// the next is made from it, so that nothing is stretched or loaded twice.
     spare: Option<Spare>,
+}
+
+impl Session {
+    /// Wakes the interface after the renderer receives the results of loading hosted plugins.
+    pub fn set_hosts_ready_waker(&mut self, wake: impl Fn() + Send + Sync + 'static) {
+        self.restretch.lock().unwrap_or_else(PoisonError::into_inner).hosts_ready = Some(Arc::new(wake));
+    }
 }
 
 /// What [`make`] made, at `rate`, and never handed over.
@@ -110,6 +118,7 @@ fn make(renderer: &Mutex<Renderer>, project: &Arc<Project>, bank: &Arc<SampleBan
 /// what the renderer has no longer ([`Renderer::current`]). Then nothing of it is played; what the
 /// renderer plays now is made instead, from it, when that asks for anything.
 fn commit(queue: &Mutex<Restretch>, renderer: &Mutex<Renderer>, made: Made) {
+    let hosts_changed = made.staged.is_some();
     let _replaced = {
         let mut r = renderer.lock().unwrap_or_else(PoisonError::into_inner);
         let superseded = r.sample_rate() != made.rate || !Arc::ptr_eq(&r.project(), &made.project) || !Arc::ptr_eq(&r.bank(), &made.bank);
@@ -130,6 +139,12 @@ fn commit(queue: &Mutex<Restretch>, renderer: &Mutex<Renderer>, made: Made) {
         // when they are new).
         (r.set_stretched(made.stretched), r.set_impulses(made.responses), unstaged, loopcraft_audio::hosted::set_live(&r.hosts()))
     };
+    if hosts_changed {
+        let wake = queue.lock().unwrap_or_else(PoisonError::into_inner).hosts_ready.clone();
+        if let Some(wake) = wake {
+            wake();
+        }
+    }
 }
 
 /// The slowest tempo a sample is given: the slowest a project plays at.
@@ -342,6 +357,21 @@ mod tests {
         let mut p = Project::default();
         p.channels[0].plugin = loopcraft_project::Plugin::of_hosted(loopcraft_project::Hosted { id: "synth".into(), uid, ..Default::default() }, true);
         Arc::new(p)
+    }
+
+    #[test]
+    fn an_idle_interface_is_woken_after_a_hosted_failure_is_published() {
+        let mut session = Session::default();
+        let project = with_plugin(12);
+        let renderer = session.renderer.clone();
+        let (send, receive) = std::sync::mpsc::channel();
+        session.set_hosts_ready_waker(move || send.send(renderer.try_lock().unwrap().hosts().failure(12).is_some()).unwrap());
+        session.renderer.lock().unwrap().set_project(project.clone());
+        let made = make(&session.renderer, &project, &session.bank(), None);
+        assert!(session.with_renderer(|r| r.hosts()).failure(12).is_none());
+        assert!(receive.try_recv().is_err());
+        commit(&session.restretch, &session.renderer, made);
+        assert_eq!(receive.try_recv(), Ok(true));
     }
 
     #[test]

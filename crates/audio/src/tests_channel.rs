@@ -75,11 +75,15 @@ fn the_arpeggiator_walks_the_chord_in_its_direction_at_its_rate() {
 }
 
 #[test]
+fn a_key_let_go_leaves_the_arpeggio() {
+    let chord = [Tone { held: f64::from(STEP), ..Tone::of(60) }, Tone::of(64)];
+    let played = expanded_tones(&[channel(&[("arp", 1.0)])], &note(60, 4.0 * f64::from(STEP)), &chord);
+    assert_eq!(played.iter().map(|e| e.key).collect::<Vec<_>>(), [60, 64, 64, 64], "the held key goes on alone");
+}
+
+#[test]
 fn each_arpeggiated_tone_keeps_its_own_notes_filter_through_octaves_and_echoes() {
-    let chord = [
-        Tone { key: 60, cutoff: -0.5, resonance: 0.25, release: 0.0, porta: false },
-        Tone { key: 64, cutoff: 0.5, resonance: -0.25, release: 0.0, porta: true },
-    ];
+    let chord = [Tone { cutoff: -0.5, resonance: 0.25, ..Tone::of(60) }, Tone { cutoff: 0.5, resonance: -0.25, porta: true, ..Tone::of(64) }];
     let set = [("arp", 1.0), ("arp_range", 2.0), ("echoes", 1.0)];
     let bar = Played { cutoff: -0.5, resonance: 0.25, ..note(60, 4.0 * f64::from(STEP)) };
     let played: Vec<(u8, f32, f32, bool)> = expanded_tones(&[channel(&set)], &bar, &chord).iter().map(|e| (e.key, e.cutoff, e.resonance, e.porta)).collect();
@@ -157,6 +161,165 @@ fn a_layer_forwards_the_note_to_its_children_once() {
     let chain: Vec<Channel> =
         (1..=40).map(|id| Channel { id, settings: ChannelSettings { layer: vec![id + 1], ..Default::default() }, ..Channel::default() }).collect();
     assert_eq!(play(&chain, 60).len(), 8);
+}
+
+#[test]
+fn a_layer_that_cannot_play_the_note_keeps_no_room_from_the_others() {
+    // Eight layers out of the chord's range, each with as many echoes as there are: their first
+    // strikes alone would take more than a note's events.
+    let mut channels: Vec<Channel> = (1..=10).map(|id| Channel { id, ..channel(if id > 2 { &[("echoes", 16.0), ("key_low", 72.0)] } else { &[] }) }).collect();
+    channels[0].settings.layer = (2..=10).collect();
+    let notes = [at(0, 1, 60), at(0, 1, 64)];
+    let (mut chord, mut out, mut played) = (Vec::with_capacity(16), Vec::with_capacity(MAX_EVENTS), Vec::new());
+    for n in &notes {
+        out.clear();
+        channel::written(
+            &channels,
+            0,
+            (notes.iter(), n),
+            0.0,
+            &mut chord,
+            |m| Tone::of(m.key),
+            |index, instrument, chord, len, room| {
+                channel::own_within(instrument, index, &note(n.key, f64::from(n.len)), chord, len, &mut out, room);
+            },
+        );
+        played.extend(out.iter().map(|e| (e.channel, e.key)));
+    }
+    assert_eq!(played, [(0, 60), (1, 60), (0, 64), (1, 64)], "written");
+    let live = expanded(&channels, &note(60, 24.0), &[]).iter().map(|e| (e.channel, e.key)).collect::<Vec<_>>();
+    assert_eq!(live, [(0, 60), (1, 60)], "live");
+}
+
+#[test]
+fn a_key_written_many_times_over_leaves_room_in_the_chord_for_the_others() {
+    // Sixteen copies of one key and another key, struck together: two keys, both arpeggiated.
+    let channels = [channel(&[("arp", 1.0)])];
+    let mut notes = vec![at(0, 1, 60); 16];
+    notes.push(at(0, 1, 64));
+    let mut chord = Vec::with_capacity(16);
+    let mut keys = Vec::new();
+    channel::written(
+        &channels,
+        0,
+        (notes.iter(), &notes[0]),
+        0.0,
+        &mut chord,
+        |m| Tone::of(m.key),
+        |_, _, chord, _, _| {
+            keys = chord.iter().map(|t| t.key).collect();
+        },
+    );
+    assert_eq!(keys, [60, 64]);
+    assert!(chord.capacity() == 16, "nothing is allocated");
+}
+
+#[test]
+fn a_key_written_again_in_a_full_chord_keeps_the_longer_hold() {
+    // Sixteen keys a step long, and the first of them again, held eight times as long: the
+    // arpeggio lasts as long as that longer one.
+    let channels = [channel(&[("arp", 1.0)])];
+    let mut notes: Vec<Note> = (60..76).map(|key| at(0, 1, key)).collect();
+    notes.push(at(0, 8, 60));
+    let mut chord = Vec::with_capacity(16);
+    let mut held = Vec::new();
+    channel::written(
+        &channels,
+        0,
+        (notes.iter(), &notes[0]),
+        0.0,
+        &mut chord,
+        |m| Tone::of(m.key),
+        |_, _, chord, _, _| {
+            held = chord.iter().map(|t| (t.key, t.held)).collect();
+        },
+    );
+    assert_eq!(held.len(), 16);
+    assert!(held.iter().any(|&(key, h)| key == 60 && h >= f64::from(8 * STEP) - 1.0), "{held:?}");
+}
+
+#[test]
+fn echoes_pitched_past_the_last_key_keep_no_room_from_the_other_layers() {
+    // Eight layers after the first with as many echoes as there are, each an octave pair higher:
+    // of the 17 a strike could be, only the note and two echoes land on a key (60, 84, 108; 64,
+    // 88, 112). The 26 events each key makes fit, so the parent and first layer play both keys.
+    let mut channels: Vec<Channel> =
+        (1..=10).map(|id| Channel { id, ..channel(if id > 2 { &[("echoes", 16.0), ("echo_pitch", 24.0)] } else { &[] }) }).collect();
+    channels[0].settings.layer = (2..=10).collect();
+    let notes = [at(0, 1, 60), at(0, 1, 64)];
+    let starts = |events: &[(usize, u8)], key: u8| [0, 1].map(|ch| events.contains(&(ch, key)));
+    // Written, from the start of the note and from a tick into it (a clip sliced through it).
+    for into in [0.0, 1.0] {
+        let (mut chord, mut out) = (Vec::with_capacity(16), Vec::with_capacity(MAX_EVENTS));
+        for n in &notes {
+            out.clear();
+            channel::written(
+                &channels,
+                0,
+                (notes.iter(), n),
+                into,
+                &mut chord,
+                |m| Tone::of(m.key),
+                |index, instrument, chord, len, room| {
+                    channel::own_within(instrument, index, &note(n.key, len), chord, len, &mut out, room);
+                },
+            );
+            let played: Vec<_> = out.iter().map(|e| (e.channel, e.key)).collect();
+            assert_eq!(played.len(), 26, "into {into}, key {}: {played:?}", n.key);
+            assert_eq!(starts(&played, n.key), [true, true], "into {into}: the parent or first layer lost {}", n.key);
+        }
+    }
+    // Played live.
+    for key in [60, 64] {
+        let live: Vec<_> = expanded(&channels, &note(key, 24.0), &[]).iter().map(|e| (e.channel, e.key)).collect();
+        assert_eq!((live.len(), starts(&live, key)), (26, [true, true]), "live {key}: {live:?}");
+    }
+}
+
+#[test]
+fn arpeggiating_layers_keep_room_only_for_the_echoes_that_can_land_on_a_key() {
+    // An Arp-off parent and first layer, then eight layers that arpeggiate with as many echoes as
+    // there are, each an octave pair higher: from any first key at most six of a strike's 17 land
+    // on a key, so the eight keep room for 48 events and the parent and first layer still play.
+    let mut channels: Vec<Channel> =
+        (1..=10).map(|id| Channel { id, ..channel(if id > 2 { &[("arp", 1.0), ("echoes", 16.0), ("echo_pitch", 24.0)] } else { &[] }) }).collect();
+    channels[0].settings.layer = (2..=10).collect();
+    let notes = [at(0, 1, 60)];
+    let n = &notes[0];
+    let starts = |events: &[(usize, u8)]| (0..10).map(|ch| events.contains(&(ch, 60))).collect::<Vec<_>>();
+    // Written, from the start of the note and from a tick into it (a clip sliced through it).
+    for into in [0.0, 1.0] {
+        let (mut chord, mut out) = (Vec::with_capacity(16), Vec::with_capacity(MAX_EVENTS));
+        channel::written(
+            &channels,
+            0,
+            (notes.iter(), n),
+            into,
+            &mut chord,
+            |m| Tone::of(m.key),
+            |index, instrument, chord, len, room| {
+                channel::own_within(instrument, index, &note(n.key, len), chord, len, &mut out, room);
+            },
+        );
+        let played: Vec<_> = out.iter().map(|e| (e.channel, e.key)).collect();
+        assert_eq!(starts(&played), [true; 10], "into {into}: {played:?}");
+    }
+    // Played live.
+    let live: Vec<_> = expanded(&channels, &note(60, 24.0), &[]).iter().map(|e| (e.channel, e.key)).collect();
+    assert_eq!(starts(&live), [true; 10], "live: {live:?}");
+}
+
+#[test]
+fn a_notes_chord_is_looked_up_among_the_notes_that_start_with_it() {
+    let notes = vec![at(4, 1, 67), at(0, 1, 60), at(4, 1, 64), at(2, 1, 62), at(4, 2, 60)];
+    let p = project(vec![(tone(&[]), notes.clone())]);
+    let id = p.channels[0].id;
+    let onsets = channel::Onsets::of(&p);
+    let with = |notes: &[Note], n: &Note| onsets.with(0, id, notes, n).map(|m| (m.start, m.key)).collect::<Vec<_>>();
+    assert_eq!(with(&notes, &notes[2]), [(4 * STEP, 67), (4 * STEP, 64), (4 * STEP, 60)], "in the order written");
+    assert_eq!(with(&notes, &notes[1]), [(0, 60)]);
+    // Notes it was not made from are looked through whole.
+    assert_eq!(with(&notes[..2], &notes[0]).len(), 2);
 }
 
 #[test]

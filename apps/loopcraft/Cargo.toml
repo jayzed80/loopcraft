@@ -9,6 +9,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+# `automation`: the control channel's flags, token and server (`craft::automation::{args, server}`).
+# `dialogs`: the platform file service the app's host picks files through.
+craft = { workspace = true, features = ["automation", "dialogs"] }
 loopcraft-dsp = { workspace = true }
 loopcraft-engine = { workspace = true }
 loopcraft-midi = { workspace = true }
@@ -17,8 +20,6 @@ loopcraft-audio = { workspace = true }
 loopcraft-audiofile = { workspace = true }
 loopcraft-ui-egui = { workspace = true }
 loopcraft-plugins = { workspace = true }
-# Who draws the window frame on Linux and the BSDs: the suite's shared rule.
-craft-window = { workspace = true }
 # Nightly-v1 startup protocol and profile isolation fencing.
 craft-nightly = { workspace = true }
 egui = { workspace = true }
@@ -27,7 +28,6 @@ egui = { workspace = true }
 # `clipboard`: copy and paste reach other apps (without it egui-winit keeps a clipboard of its own).
 eframe = { workspace = true, features = ["accesskit", "clipboard", "default_fonts", "wgpu", "links", "wayland", "x11"] }
 serde_json = { workspace = true }
-rfd = { workspace = true }
 cpal = { workspace = true }
 # The app window's handle, which plugin editor windows belong to.
 raw-window-handle = "0.6"
@@ -36,11 +36,6 @@ log = { workspace = true }
 # MIDI ports. The library has no FreeBSD backend, so that build goes without them.
 [target.'cfg(not(target_os = "freebsd"))'.dependencies]
 midir = { workspace = true }
-
-# The system's contrast theme, text size and animation effects (UI.ViewManagement), which
-# interface scale, high contrast and reduce motion follow. Already in the tree through midir.
-[target.'cfg(windows)'.dependencies]
-windows = { version = "0.101", features = ["UI_ViewManagement"] }
 
 [build-dependencies]
 # Icon + VERSIONINFO for loopcraft.exe; build.rs only uses it when targeting Windows.

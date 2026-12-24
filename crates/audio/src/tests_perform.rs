@@ -214,6 +214,22 @@ fn a_clip_launched_to_play_once_plays_once() {
 }
 
 #[test]
+fn a_gate_clip_let_go_keeps_the_clip_its_track_waits_for() {
+    let mut r = performing(song());
+    r.launch(0, Some(0), LaunchMode::Gate, Quantize::Bar);
+    r.play();
+    render(&mut r, BAR_FRAMES * 4 / 3 / BLOCK * BLOCK);
+    // B is launched on the gate clip's track while its pad is held, then the gate pad is let go.
+    assert_eq!(r.launch(0, Some(1), LaunchMode::Loop, Quantize::Bar), Some(f64::from(2 * BAR)));
+    r.release(0, 0);
+    render(&mut r, BLOCK);
+    let lane = r.lanes()[0];
+    assert!(lane.playing.is_none() && lane.queued.is_some_and(|q| q.clip == Some(1)), "the gate clip stops at once, B still waits: {lane:?}");
+    render(&mut r, BAR_FRAMES);
+    assert_eq!(r.lanes()[0].playing.map(|p| (p.clip, p.origin)), Some((1, f64::from(2 * BAR))));
+}
+
+#[test]
 fn performance_mode_off_plays_the_song_as_it_did() {
     // Lanes launched while not performing play nothing: the render is the song's to the bit.
     let (project, bank) = busy();

@@ -5,7 +5,7 @@ use loopcraft_project::{ClipSource, Project, Target, Tick};
 use serde_json::{Value, json};
 
 use crate::arrange::playhead;
-use crate::commands::{Command, automation_add, cmd, insert_point, num, tick, toggle};
+use crate::commands::{Command, automation_add, cmd, insert_point, maybe_num, maybe_tick, toggle};
 use crate::{Error, Result, Session};
 
 pub use crate::midiio::tempo_at;
@@ -54,7 +54,7 @@ fn ensure(s: &mut Session, reach: Tick) -> Result<()> {
 }
 
 fn tempo_change(s: &mut Session, p: &Value) -> Result<Value> {
-    let at = tick(p, "tick").unwrap_or_else(|| playhead(s));
+    let (at, bpm) = (maybe_tick(p, "tick")?.unwrap_or_else(|| playhead(s)), maybe_num(p, "bpm")?);
     ensure(s, at)?;
     // Edit what is heard. If every clip here is silent, keep the last one editable.
     let lies = if let Some((clip, _)) = loopcraft_audio::tempo_clip_at(&s.project, f64::from(at))
@@ -67,7 +67,7 @@ fn tempo_change(s: &mut Session, p: &Value) -> Result<Value> {
     let Some((start, _, offset, automation)) = lies else {
         return Err(Error::BadParam(format!("no tempo clip lies at tick {at}: lengthen the tempo clip in the playlist, or add the change under it")));
     };
-    let bpm = num(p, "bpm").unwrap_or_else(|| tempo_at(&s.project, f64::from(at)));
+    let bpm = bpm.unwrap_or_else(|| tempo_at(&s.project, f64::from(at)));
     let scale = s.project.automation_scale(&Target::Tempo).ok_or_else(|| Error::NotFound("the tempo".into()))?;
     // This tick already plays. Keep the placement covering it, even when the
     // new point lands inside the extra step after a final jump.
@@ -114,6 +114,17 @@ mod tests {
         let kept = s.project.clone();
         assert!(matches!(s.execute("playlist.tempoChange", &json!({"tick": 9000})), Err(Error::BadParam(_))));
         assert!(std::sync::Arc::ptr_eq(&kept, &s.project));
+        // A tick or tempo given as anything but a number is refused, not taken as left out.
+        for p in [
+            json!({"tick": "768", "bpm": 75}),
+            json!({"tick": 768, "bpm": "75"}),
+            json!({"tick": [768]}),
+            json!({"tick": null, "bpm": 75}),
+            json!({"tick": 768, "bpm": null}),
+        ] {
+            assert!(matches!(s.execute("playlist.tempoChange", &p), Err(Error::BadParam(_))), "{p}");
+            assert!(std::sync::Arc::ptr_eq(&kept, &s.project), "{p}");
+        }
         // The editor opens on that clip; in a project without one it makes it first.
         run(&mut s, "playlist.editTempo", json!({}));
         assert_eq!(s.view.automation.clip, Some(0));

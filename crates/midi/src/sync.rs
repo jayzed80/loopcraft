@@ -36,7 +36,7 @@ const STEADY: f64 = 0.1;
 
 impl Follower {
     /// A clock that arrived at `micros`. Once a quarter note answers the tempo, in beats a minute
-    /// rounded to hundredths, when it moved by more than [`STEADY`] since it was last answered.
+    /// rounded to hundredths, when it moved by more than `STEADY` since it was last answered.
     pub fn clock(&mut self, micros: u64) -> Option<f64> {
         if self.stamps.back().is_some_and(|&last| micros < last || micros - last > GONE) {
             (self.stamps, self.since) = (VecDeque::new(), 0);

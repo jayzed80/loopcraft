@@ -1,5 +1,6 @@
-//! Track heights in points, and the browser's favourite items and tags.
+//! Track heights in points, the browser's favourite items and tags, and sample revisions.
 
+use loopcraft_dsp::AudioBuffer;
 use loopcraft_project::{TRACK_H, Track};
 use serde_json::json;
 
@@ -60,4 +61,19 @@ fn favourite_items_and_tags_are_kept_in_the_library_and_read_again_on_a_new_star
         assert!(s.execute("browser.tag", &bad).is_err(), "{bad}");
     }
     assert!(!s.can_undo(), "starring and tagging are not edits");
+}
+
+/// Guards the peaks of a sample replaced under the same name and length: the sample's revision
+/// moves, so the waveform drawn from it is made again.
+#[test]
+fn a_sample_replaced_under_its_name_has_a_new_revision() {
+    let mut s = Session::default();
+    let tone = |level: f32| AudioBuffer { sample_rate: 8000, channels: vec![vec![level; 800]] };
+    assert_eq!(s.sample_revision("kick"), 0);
+    s.add_sample("kick", tone(0.5));
+    let first = s.sample_revision("kick");
+    s.add_sample("hat", tone(0.5));
+    assert_eq!(s.sample_revision("kick"), first, "another sample leaves it alone");
+    s.add_sample("kick", tone(0.25));
+    assert!(s.sample_revision("kick") != first && first != 0);
 }

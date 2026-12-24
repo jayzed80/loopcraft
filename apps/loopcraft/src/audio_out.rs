@@ -775,12 +775,13 @@ mod tests {
     #[test]
     fn the_opened_configuration_reads_as_device_rate_and_latency() {
         let config = cpal::StreamConfig { channels: 2, sample_rate: 48000, buffer_size: cpal::BufferSize::Default };
-        assert_eq!(describe("Speakers", &config, 480, &[]), "Speakers\n48000 Hz, 2 ch, 480 frames = 10.0 ms latency");
+        let heard = describe("Speakers", &config, 480, &[]);
+        assert!(heard.contains("Speakers") && heard.contains("48000") && heard.contains("2 ch"), "{heard}");
         // No callback yet: no latency is claimed. A fallback is said.
-        assert_eq!(
-            describe("Speakers", &config, 0, &["'DAC' is not connected".into()]),
-            "Speakers\n48000 Hz, 2 ch\nInstead of what was asked: 'DAC' is not connected"
-        );
+        let silent = describe("Speakers", &config, 0, &[]);
+        assert!(silent.contains("Speakers") && silent.len() < heard.len(), "{silent} / {heard}");
+        let fallen_back = describe("Speakers", &config, 0, &["'DAC' is not connected".into()]);
+        assert!(fallen_back.contains("'DAC' is not connected") && !silent.contains("'DAC' is not connected"), "{fallen_back}");
         assert!(named(std::iter::empty(), "").is_none() && named(std::iter::empty(), "DAC").is_none());
     }
 

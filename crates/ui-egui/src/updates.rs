@@ -1,239 +1,103 @@
-//! Native release checks and verified installation through craft-update's platform helpers.
-use craft_update::pins::{Choice, Pins};
-use craft_update::{App, Http, Paths, Platform, Release, Stop, self_update};
-use std::sync::mpsc::{Receiver, TryRecvError, channel};
+//! Release checks, the update prompt and the verified installation, through craft-update's
+//! `Updater`: the app keeps only the wiring (when it may install, what a close means).
+use craft::ui::dialog::DialogHost;
+use craft::update::stack_dialogs::{CheckChoice, UpdateCheckDialog};
+use craft::update::updater::{Action, Status, Updater, download_action};
+use craft::update::{App, self_update};
 
+/// The app as the updater and the launcher know it.
 pub const APP: App = App::new("loopcraft", "LoopCraft", "Music production", "storytold/loopcraft");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// A pinned, nightly, or unknown launcher choice must never be replaced by a stable update.
-fn stable_choice() -> Result<(), String> {
-    if Pins::load_default().choice(APP.id) == Choice::Stable {
-        Ok(())
-    } else {
-        Err("ArtCraft Launcher manages this app's version. Change its version there.".into())
-    }
-}
-
-enum Reply {
-    Checked(Result<Option<Release>, String>, bool),
-    Installed(Result<self_update::Restart, String>),
-}
-#[derive(Default)]
+/// The app's update flow: the framework updater, and whether its check dialog is due.
 pub struct Updates {
-    open: bool,
-    read_outcome_requested: bool,
-    message: String,
-    release: Option<Release>,
-    installable: bool,
-    worker: Option<Receiver<Reply>>,
-    installing: bool,
-    restart: Option<self_update::Restart>,
+    updater: Updater,
+    /// A requested check or the last update's outcome waits for the check dialog to open.
+    show_check: bool,
 }
+
+impl Default for Updates {
+    fn default() -> Self {
+        Updates { updater: Updater::new(&APP, VERSION), show_check: false }
+    }
+}
+
+impl crate::LoopcraftApp {
+    /// Attach a host's updater before the first check. A live check, prompt or installation
+    /// keeps its own updater until the user is done with it.
+    pub fn attach_updater(&mut self, updater: Updater) -> Result<(), String> {
+        let active = &self.updates.updater;
+        if active.is_installing() || active.prompt_open() || *active.status() != Status::Idle || self.dialogs.is_open::<UpdateCheckDialog>() {
+            return Err("an update is already in progress".into());
+        }
+        self.updates.updater = updater;
+        Ok(())
+    }
+}
+
 impl Updates {
-    /// Read the previous update result when the first desktop frame can show it.
+    /// Reads what the last update came to, once per launch; a result to report opens the check
+    /// dialog on the next pass.
     pub fn startup(&mut self) {
-        self.read_outcome_requested = true;
+        self.updater.read_last_update();
+        self.show_check |= *self.updater.status() != Status::Idle;
     }
 
-    /// Whether editing and control commands are paused for replacement of application files.
-    pub fn installing(&self) -> bool {
-        self.installing
+    /// Help ▸ Check for Updates: starts a requested check, sharing a check already running, and
+    /// shows its outcome in the check dialog.
+    pub fn check_now(&mut self) {
+        self.updater.check_now();
+        self.show_check = true;
     }
 
-    /// A prepared restart may close through the platform quit handler.
-    pub fn ready(&self) -> bool {
-        self.restart.is_some()
+    /// Picks up a finished check or installation; once per frame, before [`Updates::run`].
+    pub fn tick(&mut self, ctx: &egui::Context) {
+        self.updater.tick(ctx);
     }
 
-    /// Start a manual check off the UI thread; repeated requests share the running check.
-    pub fn check(&mut self, ctx: &egui::Context) {
-        self.check_using(ctx, || {
-            let result = stable_choice()
-                .and_then(|()| Http::new(concat!("LoopCraft/", env!("CARGO_PKG_VERSION"))))
-                .and_then(|http| craft_update::check_for_update(&APP, &http, VERSION));
-            let installable = result
-                .as_ref()
-                .ok()
-                .and_then(|release| release.as_ref())
-                .is_some_and(|release| self_update::is_self_updating(&APP) && self_update::release_installs(&APP, release));
-            (result, installable)
-        });
-    }
-
-    fn check_using(&mut self, ctx: &egui::Context, check: impl FnOnce() -> (Result<Option<Release>, String>, bool) + Send + 'static) {
-        self.open = true;
-        if self.worker.is_some() {
-            return;
+    /// Runs the update flow for one pass, before `dialogs.run`: the prompt and the check dialog go
+    /// through `dialogs`, and what the app should do comes back. `can_start` is false while the app
+    /// holds unsaved work, a render or playback, so nothing installs and the prompt asks to save first.
+    /// The check dialog's answer is taken once, so a second pass in the frame applies nothing again.
+    pub fn run(&mut self, dialogs: &mut DialogHost, can_start: bool) -> Action {
+        let mut action = self.updater.run(dialogs, can_start);
+        // A check can finish before this first pass. Its release prompt already owns the answer
+        // and needs an empty modal slot, just as when the result arrives a pass later.
+        if std::mem::take(&mut self.show_check) && !self.updater.prompt_open() && !dialogs.is_open::<UpdateCheckDialog>() {
+            dialogs.open(UpdateCheckDialog::new(VERSION));
         }
-        self.message = "Checking for updates…".into();
-        self.release = None;
-        self.installable = false;
-        let (tx, rx) = channel();
-        self.worker = Some(rx);
-        let ctx = ctx.clone();
-        let result = std::thread::Builder::new().name("release-check".into()).spawn(move || {
-            let (result, installable) = check();
-            let _ = tx.send(Reply::Checked(result, installable));
-            ctx.request_repaint();
-        });
-        if let Err(error) = result {
-            self.worker = None;
-            self.message = error.to_string();
+        if let Some(check) = dialogs.get_mut::<UpdateCheckDialog>() {
+            check.set_status(self.updater.status().clone());
+            check.set_installing(self.updater.is_installing());
+            check.set_message(self.updater.status_message());
         }
-    }
-    fn install(&mut self, ctx: &egui::Context, release: Release) {
-        self.install_using(ctx, move || {
-            let install = self_update::current(&APP).ok_or("This installation is managed externally. Update it with its package manager or open Releases.")?;
-            let platform = Platform::current().ok_or("No installer is available for this platform.")?;
-            let http = Http::new(concat!("LoopCraft/", env!("CARGO_PKG_VERSION")))?;
-            let paths = Paths::for_app(&APP)?;
-            self_update::prepare_update(&APP, &install, &release, platform, &http, &paths, &Stop::default(), &mut |_| {}, &stable_choice, Some(VERSION))
-        });
-    }
-
-    fn install_using(&mut self, ctx: &egui::Context, install: impl FnOnce() -> Result<self_update::Restart, String> + Send + 'static) {
-        self.installing = true;
-        self.message = "Downloading and verifying the update…".into();
-        let (tx, rx) = channel();
-        self.worker = Some(rx);
-        let ctx = ctx.clone();
-        let result = std::thread::Builder::new().name("release-install".into()).spawn(move || {
-            let result = install();
-            let _ = tx.send(Reply::Installed(result));
-            ctx.request_repaint();
-        });
-        if let Err(error) = result {
-            self.worker = None;
-            self.installing = false;
-            self.message = error.to_string();
-        }
-    }
-    /// Returns true while installing: the caller pauses editing and starting work until restart.
-    pub fn show(&mut self, ctx: &egui::Context, safe_to_install: bool) -> bool {
-        if std::mem::take(&mut self.read_outcome_requested)
-            && let Ok(paths) = Paths::for_app(&APP)
-        {
-            self.apply_outcome(self_update::take_outcome(&paths, VERSION));
-        }
-        let reply = self.worker.as_ref().map(Receiver::try_recv);
-        match reply {
-            Some(Ok(Reply::Checked(result, installable))) => {
-                self.installable = installable;
-                self.worker = None;
-                self.checked(result);
-            }
-            Some(Ok(Reply::Installed(result))) => {
-                self.worker = None;
-                match result {
-                    Ok(restart) => {
-                        self.restart = Some(restart);
-                        self.message = "Update ready. Restarting…".into();
-                    }
-                    Err(error) => {
-                        self.installing = false;
-                        self.message = error;
-                    }
+        if let Some(choice) = dialogs.take::<UpdateCheckDialog>() {
+            match choice.ok().unwrap_or(CheckChoice::Close) {
+                CheckChoice::CheckNow | CheckChoice::CheckAgain => self.check_now(),
+                CheckChoice::RestartToUpdate => self.updater.restart_to_update(),
+                CheckChoice::Update => {
+                    self.updater.request_install(can_start);
                 }
-            }
-            Some(Err(TryRecvError::Disconnected)) => {
-                self.worker = None;
-                self.installing = false;
-                self.message = "The update worker stopped unexpectedly. Try checking again.".into();
-            }
-            _ => {}
-        }
-        if self.restart.is_some() {
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        } else if self.installing && ctx.input(|i| i.viewport().close_requested()) {
-            // The platform helper may be replacing files. Keep this process alive until it finishes.
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
-        if self.worker.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(100));
-        }
-        if self.open {
-            let mut open = true;
-            let mut install = false;
-            let mut again = false;
-            egui::Window::new("Check for Updates")
-                .open(&mut open)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-                .default_width(440.0)
-                .max_width((ctx.content_rect().width() - 32.0).max(160.0))
-                .show(ctx, |ui| {
-                    ui.label(format!("LoopCraft {VERSION}"));
-                    ui.label(&self.message);
-                    if !safe_to_install && self.release.is_some() {
-                        ui.label("Save your work and stop running tasks before installing an update.");
+                CheckChoice::Download => {
+                    if let Some(release) = self.updater.available() {
+                        action = download_action(&APP, release);
                     }
-                    if self.release.is_some() && !self.installable {
-                        ui.label("Use Releases or your package manager to update this installation.");
-                    }
-                    ui.horizontal(|ui| {
-                        if let Some(release) = &self.release {
-                            ui.hyperlink_to("Releases", &release.html_url);
-                            install = ui
-                                .add_enabled(
-                                    safe_to_install && self.installable && self.worker.is_none() && self.restart.is_none(),
-                                    egui::Button::new("Update and restart"),
-                                )
-                                .clicked();
-                        } else {
-                            ui.hyperlink_to("Releases", APP.releases_url());
-                        }
-                        again = ui.add_enabled(self.worker.is_none() && !self.installing, egui::Button::new("Check again")).clicked();
-                    });
-                });
-            self.open = open || self.installing;
-            if install && let Some(release) = self.release.clone() {
-                self.install(ctx, release);
-            }
-            if again {
-                self.check(ctx);
+                    self.updater.dismiss_status();
+                }
+                _ => self.updater.dismiss_status(),
             }
         }
-        self.installing
-    }
-    fn apply_outcome(&mut self, outcome: Option<self_update::Outcome>) {
-        match outcome {
-            Some(self_update::Outcome::Installed(version)) => {
-                self.open = true;
-                self.message = format!("Updated to {version}.");
-            }
-            Some(self_update::Outcome::Failed(error)) => {
-                self.open = true;
-                self.message = format!("The update failed: {error}");
-            }
-            None => {}
-        }
+        action
     }
 
-    fn checked(&mut self, result: Result<Option<Release>, String>) {
-        match result {
-            Ok(Some(release)) => {
-                self.message = format!("{} is available.", release.version_label());
-                self.release = Some(release);
-            }
-            Ok(None) => {
-                self.message = "You're up to date.".into();
-                self.release = None;
-            }
-            Err(error) => {
-                self.message = format!("Couldn't check for updates: {error}");
-                self.release = None;
-            }
-        }
+    /// Whether files are being replaced: the window holds its close until it finishes.
+    pub fn is_installing(&self) -> bool {
+        self.updater.is_installing()
     }
-    /// Start the prepared helper only after the app's normal exit path has accepted closing.
-    pub fn finish(&mut self) {
-        if let Some(restart) = self.restart.take()
-            && let Err(error) = restart.start()
-        {
-            eprintln!("Couldn't restart after updating: {error}");
-        }
+
+    /// Starts the helper of a ready update once the exit is certain (`on_exit`).
+    pub fn start_pending_update(&mut self) {
+        self.updater.start_pending_update();
     }
 }
 
@@ -246,53 +110,60 @@ pub fn finish_helper() -> Option<Result<(), String>> {
 mod tests {
     use super::*;
 
-    fn draw(updates: &mut Updates, safe: bool, close: bool) -> egui::FullOutput {
-        let ctx = egui::Context::default();
-        let mut input = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640.0, 400.0))), ..Default::default() };
-        if close {
-            input.viewports.entry(egui::ViewportId::ROOT).or_default().events.push(egui::ViewportEvent::Close);
-        }
-        let mut output = ctx.run_ui(input, |ui| {
-            updates.show(ui.ctx(), safe);
-        });
-        output.textures_delta.clear();
-        output
+    #[test]
+    fn an_immediate_offer_is_not_blocked_by_the_check_dialog() {
+        use craft::update::Release;
+        use craft::update::updater::ScreenCheck;
+
+        let check = ScreenCheck::available(Release { tag: "v99.0.0".into(), ..Release::default() }, true);
+        let pins = std::env::temp_dir().join(format!("loopcraft-no-pins-{}", std::process::id())).join("versions.json");
+        let mut updates = Updates { updater: Updater::scripted_for_tests(&APP, VERSION, check).with_pins_path(pins), show_check: false };
+        let mut dialogs = DialogHost::new();
+        updates.check_now();
+        updates.tick(&egui::Context::default());
+        updates.run(&mut dialogs, false);
+        assert!(updates.updater.prompt_open());
+        assert!(!dialogs.is_open::<UpdateCheckDialog>());
+        assert!(updates.updater.request_install(false));
+        assert!(!updates.is_installing(), "unsaved work prevents the install");
+        assert!(updates.updater.status_message().is_some(), "the prompt explains why");
+        assert!(updates.updater.request_install(true));
+        updates.tick(&egui::Context::default());
+        assert!(updates.is_installing(), "the test installer holds the approved operation open");
     }
 
     #[test]
     fn a_launcher_pin_stops_the_real_check_before_network_access() {
         const CHILD: &str = "CRAFT_UPDATE_PIN_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
-            assert!(stable_choice().is_err());
             let mut updates = Updates::default();
-            updates.check(&egui::Context::default());
-            let reply =
-                updates.worker.as_ref().expect("check worker").recv_timeout(std::time::Duration::from_secs(5)).expect("pin check finishes without network");
-            let (tx, rx) = channel();
-            tx.send(reply).expect("receiver");
-            updates.worker = Some(rx);
-            draw(&mut updates, true, false);
-            assert!(updates.message.contains("ArtCraft Launcher"));
-            assert!(updates.release.is_none());
-            assert!(!updates.installable);
+            updates.check_now();
+            // The pin is read before any thread asks the network: the managed answer is there at once.
+            assert!(updates.updater.managed().is_some(), "the launcher's pin is read");
+            assert_eq!(updates.updater.status(), &Status::Managed, "a pinned app reports the launcher's choice and starts no check");
+            assert!(!updates.is_installing());
+            assert!(updates.updater.available().is_none());
             assert!(finish_helper().is_none());
             #[cfg(target_os = "linux")]
             {
                 // This child has an isolated XDG data folder; never consume a user's update record.
-                let paths = Paths::for_app(&APP).expect("isolated app folders");
+                let paths = craft::update::Paths::for_app(&APP).expect("isolated app folders");
                 std::fs::create_dir_all(paths.logs()).expect("test logs");
                 let failure = paths.logs().join("self-update-error.txt");
                 std::fs::write(&failure, "test installer failure").expect("test failure record");
                 let mut restarted = Updates::default();
                 restarted.startup();
-                draw(&mut restarted, true, false);
-                assert!(restarted.open);
-                assert!(restarted.message.contains("test installer failure"));
+                assert!(
+                    matches!(restarted.updater.status(), Status::InstallFailed(reason) if reason.contains("test installer failure")),
+                    "{:?}",
+                    restarted.updater.status()
+                );
+                assert!(restarted.show_check, "the failure opens the check dialog");
                 assert!(!failure.exists(), "the helper result is consumed exactly once");
-                restarted.open = false;
-                restarted.startup();
-                draw(&mut restarted, true, false);
-                assert!(!restarted.open, "the old failure must not reappear on the next start");
+                let mut next = Updates::default();
+                next.startup();
+                assert_eq!(next.updater.status(), &Status::Idle, "the old failure must not reappear on the next start");
+                assert!(!next.show_check);
             }
 
             return;
@@ -305,111 +176,11 @@ mod tests {
         let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args(["--exact", "updates::tests::a_launcher_pin_stops_the_real_check_before_network_access"])
             .env(CHILD, "1")
-            .env(craft_update::pins::PATH_ENV, &path)
+            .env(craft::update::pins::PATH_ENV, &path)
             .env("XDG_DATA_HOME", dir.join("data"))
             .status()
             .expect("isolated pin test");
         std::fs::remove_dir_all(dir).expect("remove test folder");
         assert!(status.success());
-    }
-    #[test]
-    fn available_release_is_shown_but_never_installed_without_confirmation() {
-        let release = Release { tag: "v99.0.0".into(), html_url: APP.releases_url(), ..Release::default() };
-        let (tx, rx) = channel();
-        tx.send(Reply::Checked(Ok(Some(release)), false)).expect("receiver is alive");
-        let mut updates = Updates { open: true, worker: Some(rx), ..Updates::default() };
-        let output = draw(&mut updates, false, false);
-        assert!(updates.message.contains("99.0.0"));
-        assert!(!output.shapes.is_empty(), "the result window must be rendered");
-        assert!(updates.worker.is_none());
-        assert!(!updates.installing);
-        assert!(!updates.installable, "externally managed installs must only offer Releases");
-        updates.installable = true;
-        draw(&mut updates, true, false);
-        assert!(!updates.installing, "an available update alone must never install");
-    }
-
-    #[test]
-    fn checks_run_off_thread_and_repeated_requests_share_the_worker() {
-        let ctx = egui::Context::default();
-        let (started, wait) = channel();
-        let mut updates = Updates::default();
-        updates.check_using(&ctx, move || {
-            wait.recv().expect("release test worker");
-            (Ok(None), false)
-        });
-        assert!(updates.worker.is_some());
-        updates.check_using(&ctx, || panic!("must not start a second check"));
-        draw(&mut updates, false, false);
-        started.send(()).expect("worker waiting");
-        let reply = updates.worker.as_ref().expect("worker").recv_timeout(std::time::Duration::from_secs(5)).expect("worker finishes");
-        let (tx, rx) = channel();
-        tx.send(reply).expect("receiver");
-        updates.worker = Some(rx);
-        draw(&mut updates, true, false);
-        assert_eq!(updates.message, "You're up to date.");
-        assert!(updates.worker.is_none());
-    }
-
-    #[test]
-    fn an_install_failure_unlocks_editing_and_close_is_cancelled_until_it_finishes() {
-        let ctx = egui::Context::default();
-        let (finish, wait) = channel();
-        let mut updates = Updates { open: true, ..Updates::default() };
-        updates.install_using(&ctx, move || {
-            wait.recv().expect("release test worker");
-            Err("signature verification failed".into())
-        });
-        assert!(updates.installing);
-        let output = draw(&mut updates, false, true);
-        assert!(output.viewport_output.values().any(|v| v.commands.contains(&egui::ViewportCommand::CancelClose)));
-        finish.send(()).expect("worker waiting");
-        let reply = updates.worker.as_ref().expect("worker").recv_timeout(std::time::Duration::from_secs(5)).expect("worker finishes");
-        let (tx, rx) = channel();
-        tx.send(reply).expect("receiver");
-        updates.worker = Some(rx);
-        draw(&mut updates, false, false);
-        assert!(!updates.installing);
-        assert!(updates.worker.is_none());
-        assert!(updates.restart.is_none(), "failed verification must never schedule a restart");
-        assert!(updates.message.contains("signature verification failed"));
-        updates.finish();
-        updates.apply_outcome(None);
-    }
-    #[test]
-    fn a_failed_helper_is_reported_when_the_old_app_restarts() {
-        let mut updates = Updates::default();
-        updates.apply_outcome(Some(self_update::Outcome::Failed("installer refused the update".into())));
-        assert!(updates.open);
-        assert!(updates.message.contains("installer refused the update"));
-        assert!(updates.worker.is_none());
-        assert!(!updates.installing);
-    }
-
-    #[test]
-    fn a_successful_restart_reports_the_installed_version() {
-        let mut updates = Updates::default();
-        let version = craft_update::version::parse("1.2.3").expect("valid test version");
-        updates.apply_outcome(Some(self_update::Outcome::Installed(version)));
-        assert!(updates.open);
-        assert!(updates.message.contains("1.2.3"));
-    }
-
-    #[test]
-    fn a_manual_check_reports_success_and_failure() {
-        let mut updates = Updates::default();
-        updates.checked(Ok(None));
-        assert_eq!(updates.message, "You're up to date.");
-        updates.checked(Err("network unavailable".into()));
-        assert!(updates.message.contains("network unavailable"));
-        assert!(updates.release.is_none());
-    }
-    #[test]
-    fn a_dropped_worker_reports_failure_and_unblocks_the_app() {
-        let (tx, rx) = channel();
-        drop(tx);
-        let mut updates = Updates { worker: Some(rx), installing: true, ..Updates::default() };
-        assert!(!updates.show(&egui::Context::default(), false));
-        assert!(updates.message.contains("stopped unexpectedly"));
     }
 }

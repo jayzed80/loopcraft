@@ -63,7 +63,7 @@ fn given(p: &Value) -> bool {
 
 /// The clips a command works on: those it is given, else those under the cursor (maybe none).
 fn chosen(s: &Session, p: &Value, at: (Tick, usize)) -> Result<Vec<usize>> {
-    if given(p) { clip_list(s, p) } else { Ok(under(s, at, in_sight(p))) }
+    if given(p) { clip_list(s, p) } else { Ok(under(s, at, in_sight(p)?)) }
 }
 
 /// A grid step in ticks: the one asked for, else a beat.
@@ -73,7 +73,7 @@ fn step(s: &Session, p: &Value, at: Tick) -> Tick {
 
 fn place(s: &mut Session, p: &Value) -> Result<Value> {
     let at = cursor(s, p)?;
-    let here = under(s, at, in_sight(p));
+    let here = under(s, at, in_sight(p)?);
     if !here.is_empty() {
         return Ok(json!({"clips": here}));
     }
@@ -92,7 +92,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     if clips.is_empty() {
         return Ok(json!({"removed": 0}));
     }
-    sub(s, "playlist.removeClips", &json!({"clips": clips, "inSight": in_sight(p)}))
+    sub(s, "playlist.removeClips", &json!({"clips": clips, "inSight": in_sight(p)?}))
 }
 
 /// Moves the clips `steps` grid steps along and `tracks` tracks over, and the cursor with them.
@@ -101,7 +101,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
 fn nudge(s: &mut Session, p: &Value, steps: i64, tracks: i64) -> Result<Value> {
     let (at, track) = cursor(s, p)?;
     let clips = chosen(s, p, (at, track))?;
-    let tracks = if tracks != 0 && in_sight(p) {
+    let tracks = if tracks != 0 && in_sight(p)? {
         let mut next = track as i64 + tracks;
         while (0..s.project.tracks.len() as i64).contains(&next) && s.project.group_of(next as usize).is_some_and(|g| g.folded) {
             next += tracks;
@@ -114,7 +114,7 @@ fn nudge(s: &mut Session, p: &Value, steps: i64, tracks: i64) -> Result<Value> {
     let (dstart, dtrack) = if clips.is_empty() {
         (by, tracks)
     } else {
-        let moved = sub(s, "playlist.moveClips", &json!({"clips": clips, "dstart": by, "dtrack": tracks, "inSight": in_sight(p)}))?;
+        let moved = sub(s, "playlist.moveClips", &json!({"clips": clips, "dstart": by, "dtrack": tracks, "inSight": in_sight(p)?}))?;
         (moved["dstart"].as_i64().unwrap_or(0), moved["dtrack"].as_i64().unwrap_or(0))
     };
     let last = s.project.tracks.len().saturating_sub(1) as i64;

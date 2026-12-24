@@ -15,14 +15,15 @@ use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, no_history, num, path_of};
 use crate::jobs::{self, Part, RenderJob, Source};
+use crate::unpack::Unpack;
 use crate::{Error, Result, Session};
 
 /// The parameters of every export command: `path` and the fields of [`RenderOptions`].
-pub(crate) const EXPORT_PARAMS: &str = "path (a folder when split), format? (wav|flac|mp3|ogg|midi), mode? (song|pattern|loop), sample_rate? (MP3 32000|44100|48000), \
+pub(crate) const EXPORT_PARAMS: &str = "path (a folder when split), format? (wav|flac|mp3|ogg|midi; file.export goes by the extension of path without it), mode? (song|pattern|loop), sample_rate? (MP3 32000|44100|48000), \
      bits? (16|24|32; FLAC 16|24), bitrate? (MP3 kbit/s: 128|160|192|256|320 and the format's others; Ogg Vorbis 64–500, about), dither? (at 16 bits), tail_mode? (cut|leave|wrap), tail? (seconds), normalize? (peak in dBFS, -60–0), channels? (WAV: stereo|mono|left|right), split? (single|tracks|channels|lanes), \
      include_master? (include the full mix with mixer tracks, default true), master_fx? (false bypasses the master effects), \
      insert_fx? (false bypasses the effects of every insert but the master), \
-     expand? (MIDI: true writes what is heard), one_track? (MIDI: true writes one track for all channels), background? (true answers at once with {job}: see job.list)";
+     expand? (MIDI: true writes what is heard), one_track? (MIDI: true writes one track for all channels), background? (audio only: true answers at once with {job}: see job.list)";
 
 pub const COMMANDS: &[Command] = &[
     cmd("file.exportFlac", "FLAC file…", "File/Export/FLAC file…", "", EXPORT_PARAMS, |s, p| export(s, p, Format::Flac, Split::Single)),
@@ -37,7 +38,7 @@ const PROJECT_ENTRY: &str = "project.loopproj";
 /// Where a package keeps its samples. Only entries below it are ever unpacked.
 const SAMPLES: &str = "samples/";
 // A stored entry can take as much memory as the package while its checksum is checked.
-const MAX_PACKAGE_BYTES: u64 = 256 << 20;
+pub(crate) const MAX_PACKAGE_BYTES: u64 = 256 << 20;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -51,6 +52,21 @@ pub enum Format {
     Ogg,
     /// The notes rather than the sound: of the options only `mode` applies.
     Midi,
+}
+
+impl Format {
+    /// The format whose extension the file name `path` ends in.
+    fn named_by(path: &str) -> Option<Self> {
+        let extension = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
+        Some(match extension.as_str() {
+            "wav" => Format::Wav,
+            "flac" => Format::Flac,
+            "mp3" => Format::Mp3,
+            "ogg" => Format::Ogg,
+            "mid" | "midi" => Format::Midi,
+            _ => return None,
+        })
+    }
 }
 
 /// What of the project is exported.
@@ -189,12 +205,12 @@ impl RenderOptions {
         self.tail = num(p, "tail").map_or(self.tail, |t| t.clamp(0.0, 60.0) as f32);
         self.bits = num(p, "bits").map_or(self.bits, |b| b as u8);
         self.bitrate = num(p, "bitrate").map_or(self.bitrate, |b| b as u32);
-        self.dither = flag(p, "dither").unwrap_or(self.dither);
+        self.dither = flag(p, "dither")?.unwrap_or(self.dither);
         self.include_master = choice(p, "include_master", self.include_master)?;
-        self.master_fx = flag(p, "master_fx").unwrap_or(self.master_fx);
-        self.insert_fx = flag(p, "insert_fx").unwrap_or(self.insert_fx);
-        self.expand = flag(p, "expand").unwrap_or(self.expand);
-        self.one_track = flag(p, "one_track").unwrap_or(self.one_track);
+        self.master_fx = flag(p, "master_fx")?.unwrap_or(self.master_fx);
+        self.insert_fx = flag(p, "insert_fx")?.unwrap_or(self.insert_fx);
+        self.expand = flag(p, "expand")?.unwrap_or(self.expand);
+        self.one_track = flag(p, "one_track")?.unwrap_or(self.one_track);
         if let Some(v) = p.get("normalize").filter(|v| !v.is_null()) {
             let peak = v.as_f64().filter(|db| (-60.0..=0.0).contains(db));
             self.normalize = Some(peak.ok_or_else(|| Error::BadParam(format!("'normalize' must be -60 to 0 dBFS, not {v}")))? as f32);
@@ -312,6 +328,14 @@ pub(crate) fn check_length(s: &Session, secs: f64, rate: u32) -> Result<()> {
     )))
 }
 
+/// `file.export`: without a `format`, a single file is what its extension says, and WAV when that
+/// says nothing. The path of a split export is a folder, so its name decides nothing.
+pub(crate) fn export_as_named(s: &mut Session, p: &Value) -> Result<Value> {
+    let single = choice(p, "split", Split::Single)? == Split::Single;
+    let format = Format::named_by(path_of(p)?).filter(|_| single).unwrap_or_default();
+    export(s, p, format, Split::Single)
+}
+
 /// Every export of sound or notes; `format` and `split` are what the command exports when its
 /// parameters do not say. Split, `path` is a folder that gets one file per mixer insert or channel
 /// that sounds ([`Split`]), so effects and levels are as heard.
@@ -319,10 +343,16 @@ pub(crate) fn export(s: &mut Session, p: &Value, format: Format, split: Split) -
     let path = path_of(p)?;
     let o = RenderOptions { format, split, ..RenderOptions::default() }.with(p)?;
     if o.format == Format::Midi {
+        if flag(p, "background")? == Some(true) {
+            return Err(Error::BadParam("background export requires an audio format".into()));
+        }
         let mode = if o.mode == Range::Auto { Value::Null } else { json!(o.mode) };
         // (A file's `split` is of mixer tracks and channels; a MIDI file's own is `file.exportMidi`'s.)
         let split = if o.one_track { "single" } else { "byChannel" };
-        return crate::midiio::export_midi(s, &json!({"path": path, "mode": mode, "expand": o.expand, "split": split}));
+        let notes = json!({"path": path, "mode": mode, "expand": o.expand, "split": split});
+        // Without a `format` the name is replaced, as by audio; asking for MIDI writes through a link.
+        let publish: crate::midiio::Publish = if p["format"].is_null() { jobs::replace_name } else { craft_atomic::atomic_write };
+        return crate::midiio::export_midi_with(s, &notes, publish);
     }
     let (mode, span) = o.span(s)?;
     if o.split == Split::Lanes && !matches!(mode, PlayMode::Song) {
@@ -399,21 +429,30 @@ fn stems(project: &Project, o: &RenderOptions, path: &str) -> Vec<Part> {
         .iter()
         .enumerate()
         .filter(|(i, _)| sounding[*i])
-        .map(|(i, insert)| {
-            let name = match (insert.name.is_empty(), i) {
-                (false, _) => insert.name.clone(),
-                (true, 0) => "Master".into(),
-                (true, _) => format!("Insert {i}"),
-            };
-            Part { file: file(i, &name), insert: Some(i), ..Part::default() }
-        })
+        .map(|(i, _)| Part { file: file(i, &insert_name(project, i)), insert: Some(i), ..Part::default() })
         .collect()
+}
+
+/// What mixer track `i` is called: its name, else `Master` or `Insert <i>`.
+pub(crate) fn insert_name(project: &Project, i: usize) -> String {
+    match project.mixer.get(i) {
+        Some(insert) if !insert.name.is_empty() => insert.name.clone(),
+        _ if i == 0 => "Master".into(),
+        _ => format!("Insert {i}"),
+    }
 }
 
 /// The path of every file a plugin plays: a sampler's sample, a SoundFont, each pad of a kit, a
 /// convolution reverb's impulse response.
 fn samplers(project: &mut Project) -> impl Iterator<Item = &mut String> {
     project.plugins_mut().flat_map(Plugin::files_mut)
+}
+
+/// Points at `target` each sample that named the member `name` in the packaged project. It goes by
+/// what the samples were, not what they are now: with a relative package path, a sample already
+/// pointed at its unpacked file can read like a later member's name.
+fn point<'a>(samples: impl Iterator<Item = &'a mut String>, packaged: &[String], name: &str, target: &str) {
+    samples.zip(packaged).filter(|(_, was)| *was == name).for_each(|(sample, _)| *sample = target.to_owned());
 }
 
 fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
@@ -499,7 +538,7 @@ fn read_package(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
+pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let path = path_of(p)?;
     let io = |e: &dyn std::fmt::Display| Error::Io(format!("{path}: {e}"));
     let bytes = read_package(Path::new(path), limit).map_err(|e| io(&e))?;
@@ -508,30 +547,41 @@ fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     let mut project: Project = serde_json::from_slice(&json).map_err(|e| io(&format_args!("the packaged project is damaged: {e}")))?;
     drop(json);
     let stem = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("package");
-    let folder = Path::new(path).with_file_name(format!("{stem}_unpacked"));
+    let mut unpack: Option<Unpack> = None;
     let mut unpacked = 0;
     let names: Vec<String> = archive.names().iter().filter(|name| name.starts_with(SAMPLES)).cloned().collect();
-    for name in names {
+    let packaged: Vec<String> = samplers(&mut project).map(|sample| sample.clone()).collect();
+    let written = names.iter().try_for_each(|name| -> Result<()> {
         // Only unpack samples the project uses.
-        let target = folder.join(&name);
-        let mut users = samplers(&mut project).filter(|sample| **sample == name).peekable();
-        if users.peek().is_none() {
-            continue;
+        if !packaged.contains(name) {
+            return Ok(());
         }
-        let data = archive.read(&name).map_err(|e| io(&e))?.unwrap_or_default();
-        target
-            .parent()
-            .map_or(Ok(()), std::fs::create_dir_all)
-            .and_then(|()| std::fs::write(&target, data))
-            .map_err(|e| io(&format_args!("cannot unpack {name}: {e}")))?;
-        users.for_each(|sample| *sample = target.to_string_lossy().into_owned());
+        let data = archive.read(name).map_err(|e| io(&e))?.unwrap_or_default();
+        let into = match &mut unpack {
+            Some(into) => into,
+            None => unpack.insert(Unpack::new(Path::new(path), stem).map_err(|e| io(&format_args!("cannot make a folder to unpack into: {e}")))?),
+        };
+        let target = into.write(name, &data).map_err(|e| io(&format_args!("cannot unpack {name}: {e}")))?;
+        point(samplers(&mut project), &packaged, name, &target.to_string_lossy());
         unpacked += 1;
+        Ok(())
+    });
+    let written = written.and_then(|()| unpack.as_ref().map_or(Ok(()), |into| into.check().map_err(|e| io(&e))));
+    if let Err(e) = written {
+        // Nothing is removed: what is in the new folder is this open's or was put there since, and
+        // only the user can tell which.
+        return Err(match &unpack {
+            Some(into) => Error::Io(format!("{e}; what it unpacked is left in {}", into.folder().display())),
+            None => e,
+        });
     }
+    // Only a folder this open made: with no sample to unpack it makes none.
+    let folder = unpack.as_ref().map(|into| into.folder().to_string_lossy().into_owned());
     drop(archive);
     drop(bytes);
     // Save asks for a place: the package itself is not a project file to overwrite.
     let warnings = s.replace_project(project, None);
-    Ok(json!({"folder": folder.to_string_lossy(), "samples": unpacked, "warnings": warnings}))
+    Ok(json!({"folder": folder, "samples": unpacked, "warnings": warnings}))
 }
 
 #[cfg(test)]
@@ -619,6 +669,17 @@ mod tests {
         assert_eq!(without_paths(&t.project), without_paths(&before));
         let (original, reopened) = (render(&s), render(&t));
         assert!(original.peak() > 0.1 && original == reopened, "the audio is identical");
+        // File ▸ Open takes the package too, over another project: untitled, and the same audio plays.
+        let mut u = Session::default();
+        run(&mut u, "channel.step", json!({"step": 3}));
+        run(&mut u, "file.open", json!({"path": zip_path}));
+        assert!(u.path.is_none() && !u.dirty && !u.can_undo() && render(&u) == original);
+        // A project saved under a `.zip` name is no package: it reopens as the project it is.
+        let named = dir.join("named.zip");
+        run(&mut u, "file.saveAs", json!({"path": named.to_str().unwrap()}));
+        let mut v = Session::default();
+        run(&mut v, "file.open", json!({"path": named.to_str().unwrap()}));
+        assert!(*v.project == *u.project && v.path.as_deref() == named.to_str());
 
         // A sample that can't be found is reported and left out; the rest still exports.
         let missing = dir.join("missing.wav");
@@ -755,6 +816,129 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A package at `path` whose project plays each of `samples`, with its bytes.
+    fn package_of(path: &Path, samples: &[(&str, &[u8])]) {
+        let mut project = Project::default();
+        for (name, _) in samples {
+            project.add_channel(Channel { plugin: Plugin { sample: (*name).into(), ..Plugin::new(PluginKind::Sampler) }, ..Channel::default() }).unwrap();
+        }
+        let json = serde_json::to_vec(&project).unwrap();
+        let entries: Vec<(&str, &[u8])> = std::iter::once((PROJECT_ENTRY, json.as_slice())).chain(samples.iter().copied()).collect();
+        std::fs::write(path, zip::write(&entries).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn an_open_unpacks_into_a_new_folder_and_leaves_what_was_there() {
+        let dir = temp("unpack-fresh");
+        let path = dir.join("song.zip");
+        let (a, b) = (encode_wav(&tone(220.0), WavFormat::Pcm16), encode_wav(&tone(330.0), WavFormat::Pcm16));
+        package_of(&path, &[("samples/a.wav", a.as_slice()), ("samples/b.wav", b.as_slice())]);
+        // A folder by that name, with a file the user keeps where a.wav would go and, on Unix, a
+        // link to a file outside it where b.wav would go.
+        let samples = dir.join("song_unpacked/samples");
+        std::fs::create_dir_all(&samples).unwrap();
+        std::fs::write(samples.join("a.wav"), b"the user's own").unwrap();
+        let outside = dir.join("outside.wav");
+        std::fs::write(&outside, b"outside").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, samples.join("b.wav")).unwrap();
+        let open = || run(&mut Session::default(), "file.openZip", json!({"path": path}));
+        for n in [2, 3] {
+            let opened = open();
+            let folder = dir.join(format!("song_unpacked_{n}"));
+            assert!(opened["folder"] == folder.to_str().unwrap() && opened["samples"] == 2, "{opened}");
+            assert_eq!((std::fs::read(folder.join("samples/a.wav")).unwrap(), std::fs::read(folder.join("samples/b.wav")).unwrap()), (a.clone(), b.clone()));
+        }
+        assert_eq!(std::fs::read(samples.join("a.wav")).unwrap(), b"the user's own");
+        assert_eq!(std::fs::read(&outside).unwrap(), b"outside");
+        // A link in the folder's place is a name taken too: nothing is written through it.
+        #[cfg(unix)]
+        {
+            let elsewhere = dir.join("elsewhere");
+            std::fs::create_dir(&elsewhere).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, dir.join("song_unpacked_4")).unwrap();
+            assert_eq!(open()["folder"], dir.join("song_unpacked_5").to_str().unwrap());
+            assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_sample_is_pointed_at_by_what_it_named_in_the_package() {
+        // Unpacked beside a relative package, the first sample's new path is also a later member's name.
+        let packaged = ["samples/a.wav", "samples/song_unpacked/samples/a.wav"].map(String::from);
+        let mut samples = packaged.to_vec();
+        point(samples.iter_mut(), &packaged, "samples/a.wav", "samples/song_unpacked/samples/a.wav");
+        point(samples.iter_mut(), &packaged, "samples/song_unpacked/samples/a.wav", "samples/song_unpacked/samples/song_unpacked/samples/a.wav");
+        assert_eq!(samples, ["samples/song_unpacked/samples/a.wav", "samples/song_unpacked/samples/song_unpacked/samples/a.wav"]);
+    }
+
+    #[test]
+    fn a_package_with_no_sample_to_unpack_names_no_folder() {
+        let dir = temp("no-samples");
+        let mut s = Session::default();
+        run(&mut s, "file.exportZip", json!({"path": dir.join("song.zip").to_str().unwrap()}));
+        // A folder by the name an open would use, made by something else.
+        std::fs::create_dir(dir.join("song_unpacked")).unwrap();
+        let mut t = Session::default();
+        let opened = run(&mut t, "file.openZip", json!({"path": dir.join("song.zip").to_str().unwrap()}));
+        assert!(opened["folder"].is_null() && opened["samples"] == 0, "{opened}");
+        assert!(!dir.join("song_unpacked_2").exists(), "no folder is made");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_open_that_fails_after_writing_a_sample_leaves_it_and_names_its_folder() {
+        let dir = temp("unpack-partial");
+        let path = dir.join("song.zip");
+        // A valid package whose second sample can't be written: no file system takes a name that long.
+        let long = format!("samples/{}.wav", "x".repeat(300));
+        package_of(&path, &[("samples/a.wav", &b"first"[..]), (long.as_str(), &b"second"[..])]);
+        let mut s = Session::default();
+        run(&mut s, "channel.step", json!({"step": 3}));
+        let before = s.project.clone();
+        let error = s.execute("file.openZip", &json!({"path": path})).unwrap_err().to_string();
+        let folder = dir.join("song_unpacked");
+        assert!(error.contains(&format!("cannot unpack {long}")) && error.ends_with(&format!("what it unpacked is left in {}", folder.display())), "{error}");
+        assert!(*s.project == *before);
+        // The first sample stays where it was unpacked.
+        assert_eq!(std::fs::read(folder.join("samples/a.wav")).unwrap(), b"first");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// A sample whose whole path the system could not open again is not unpacked: the open fails
+    /// and keeps the open project.
+    #[cfg(unix)]
+    #[test]
+    fn a_sample_too_deep_to_load_again_fails_the_open_and_keeps_the_project() {
+        let dir = temp("unpack-deep");
+        let path = dir.join("song.zip");
+        let deep = format!("samples/{}x.wav", format!("{}/", "d".repeat(200)).repeat(25));
+        package_of(&path, &[("samples/a.wav", &b"first"[..]), (deep.as_str(), &b"deep"[..])]);
+        let mut s = Session::default();
+        run(&mut s, "channel.step", json!({"step": 3}));
+        let before = s.project.clone();
+        let error = s.execute("file.openZip", &json!({"path": path})).unwrap_err().to_string();
+        assert!(error.contains("longer than") && error.contains("what it unpacked is left in"), "{error}");
+        assert!(*s.project == *before);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn samples_whose_names_differ_only_by_case_each_open_with_their_own_bytes() {
+        let dir = temp("unpack-case");
+        let path = dir.join("song.zip");
+        package_of(&path, &[("samples/Kick.wav", &b"upper"[..]), ("samples/kick.wav", &b"lower"[..])]);
+        let mut s = Session::default();
+        let opened = run(&mut s, "file.openZip", json!({"path": path}));
+        assert_eq!(opened["samples"], 2, "{opened}");
+        let paths: Vec<String> = s.project.channels.iter().map(|c| c.plugin.sample.clone()).filter(|p| !p.is_empty()).collect();
+        // Two names a case-insensitive file system tells apart, each with the bytes packaged under its name.
+        assert_ne!(paths[0].to_lowercase(), paths[1].to_lowercase());
+        assert_eq!(paths.iter().map(|p| std::fs::read(p).unwrap()).collect::<Vec<_>>(), [b"upper".to_vec(), b"lower".to_vec()]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn malformed_and_hostile_packages_are_errors_and_write_nothing() {
         let dir = temp("hostile").join("inner");
@@ -764,7 +948,19 @@ mod tests {
             p.add_channel(Channel { plugin: Plugin { sample: sample.to_string(), ..Plugin::new(PluginKind::Sampler) }, ..Channel::default() }).unwrap();
             serde_json::to_vec(&p).unwrap()
         };
-        let package = |sample: &str| zip::write(&[(PROJECT_ENTRY, project(sample)), (sample, encode_wav(&tone(220.0), WavFormat::Pcm16))]).unwrap();
+        // The writer refuses names that leave their folder, so a hostile entry is written under a
+        // placeholder of the same length and renamed in the local header and the directory.
+        let package = |sample: &str| {
+            let placeholder = "Q".repeat(sample.len());
+            let mut bytes = zip::write(&[(PROJECT_ENTRY, project(sample)), (placeholder.as_str(), encode_wav(&tone(220.0), WavFormat::Pcm16))]).unwrap();
+            let (from, to) = (placeholder.as_bytes(), sample.as_bytes());
+            let mut at = 0;
+            while let Some(found) = bytes[at..].windows(from.len()).position(|w| w == from) {
+                bytes[at + found..at + found + from.len()].copy_from_slice(to);
+                at += found + from.len();
+            }
+            bytes
+        };
         let open = |s: &mut Session, name: &str, bytes: &[u8]| {
             let path = dir.join(name);
             std::fs::write(&path, bytes).unwrap();
@@ -804,6 +1000,9 @@ mod tests {
         }
         assert!(s.execute("file.openZip", &json!({"path": dir.join("nowhere.zip").to_str().unwrap()})).is_err());
         assert!(s.execute("file.openZip", &json!({})).is_err());
+        // File ▸ Open reports a package without a project the same way and keeps the open one.
+        assert!(s.execute("file.open", &json!({"path": dir.join("no project.zip").to_str().unwrap()})).is_err());
+        assert!(*s.project == *before && s.can_undo());
         // Nothing was unpacked, inside or outside the folder.
         let files = |d: &Path| std::fs::read_dir(d).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect::<Vec<_>>();
         assert!(files(&dir).iter().all(|f| f.ends_with(".zip")), "{:?}", files(&dir));
@@ -921,6 +1120,85 @@ mod tests {
     }
 
     #[test]
+    fn a_file_exported_without_a_format_is_what_its_name_says() {
+        let (mut s, dir) = demo();
+        let options = json!({"mode": "pattern", "sample_rate": 32000, "tail_mode": "cut"});
+        let mut start_of = |name: &str, extra: Value| {
+            export(&mut s, "file.export", &dir.join(name), &[options.clone(), extra]);
+            std::fs::read(dir.join(name)).unwrap()[..4].to_vec()
+        };
+        let mp3 = start_of("named.mp3", json!({"format": "mp3"}));
+        assert_ne!(mp3, b"RIFF");
+        for (name, start) in [
+            ("a.wav", b"RIFF".as_slice()),
+            ("a.flac", b"fLaC"),
+            ("a.mp3", &mp3),
+            ("A.MP3", &mp3),
+            ("a.ogg", b"OggS"),
+            ("a.mid", b"MThd"),
+            ("a.midi", b"MThd"),
+            ("a.take2", b"RIFF"),
+            ("mp3", b"RIFF"),
+        ] {
+            assert_eq!(start_of(name, json!({})), start, "{name}");
+            assert_eq!(start_of(name, json!({"format": null, "split": null})), start, "{name}, with nulls");
+        }
+        assert_eq!(start_of("b.mp3", json!({"format": "wav"})), b"RIFF", "a format given wins over the name");
+        // A split export's path is a folder, whatever it is called.
+        let stems = export(&mut s, "file.export", &dir.join("stems.mp3"), &[options, json!({"split": "channels"})]);
+        let files = stems["files"].as_array().unwrap();
+        assert!(!files.is_empty() && files.iter().all(|f| f.as_str().unwrap().ends_with(".wav")), "{stems}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_midi_export_replaces_the_file_whole() {
+        let (mut s, dir) = demo();
+        let (path, kept) = (dir.join("song.mid"), dir.join("kept.mid"));
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::hard_link(&path, &kept).unwrap();
+        s.execute("file.export", &json!({"path": path})).unwrap();
+        // A new file took the name: a write that failed would have left the old one.
+        assert_eq!(std::fs::read(&kept).unwrap(), b"old");
+        assert_eq!(&std::fs::read(&path).unwrap()[..4], b"MThd");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Without a `format` a link at a `.mid` name is replaced, as by the WAV written there before,
+    /// and the file behind it kept. Asking for MIDI still writes through the link.
+    #[cfg(unix)]
+    #[test]
+    fn a_midi_export_without_a_format_does_not_write_through_a_link() {
+        let (mut s, dir) = demo();
+        let (link, behind) = (dir.join("song.mid"), dir.join("behind.mid"));
+        std::fs::write(&behind, b"old").unwrap();
+        std::os::unix::fs::symlink(&behind, &link).unwrap();
+        s.execute("file.export", &json!({"path": link})).unwrap();
+        assert!(std::fs::read(&behind).unwrap() == b"old", "the file behind the link was written");
+        assert!(!link.symlink_metadata().unwrap().is_symlink());
+        assert_eq!(&std::fs::read(&link).unwrap()[..4], b"MThd");
+
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&behind, &link).unwrap();
+        s.execute("file.export", &json!({"path": link, "format": "midi"})).unwrap();
+        assert_eq!(&std::fs::read(&behind).unwrap()[..4], b"MThd");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2, "no staging file is left");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn invalid_midi_background_leaves_no_export() {
+        let (mut s, dir) = demo();
+        let path = dir.join("song.mid");
+        for background in [json!("yes"), json!(true), json!(1)] {
+            let result = s.execute("file.export", &json!({"format": "midi", "path": path, "background": background}));
+            assert!(matches!(result, Err(Error::BadParam(_))), "{background}: {result:?}");
+            assert!(!path.exists());
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn ranges_and_tail_modes_set_the_length() {
         let (mut s, dir) = demo();
         let rate = 8000.0;
@@ -951,6 +1229,211 @@ mod tests {
         let (region, region_audio) = export("loop.wav", json!({"mode": "loop", "tail_mode": "cut"}));
         assert!(region == frames(bar) && region_audio.peak() > 0.05, "{region}");
         assert_eq!(export("pattern.wav", json!({"mode": "pattern", "tail_mode": "cut"})).0, frames(pattern));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An installed instrument or effect under `name` that no build of the tests loads.
+    fn installed(name: &str, uid: u64, instrument: bool) -> Plugin {
+        let hosted = loopcraft_project::Hosted {
+            format: loopcraft_project::Format::Vst3,
+            path: "x.vst3".into(),
+            id: name.into(),
+            name: name.into(),
+            uid,
+            ..Default::default()
+        };
+        Plugin::of_hosted(hosted, instrument)
+    }
+
+    /// Adds the channel "Lead", played by an installed instrument that does not load. With
+    /// `notes`, it plays every note any channel of the demo plays, so it sounds in the loop.
+    fn lead(s: &mut Session, notes: bool) -> usize {
+        let project = s.edit();
+        let ch = project.add_channel(Channel { name: "Lead".into(), plugin: installed("Surge XT", 901, true), ..Channel::default() }).unwrap();
+        let id = project.channels[ch].id;
+        for pattern in project.patterns.iter_mut().filter(|_| notes) {
+            let all: Vec<_> = pattern.notes.values().flatten().cloned().collect();
+            pattern.notes.insert(id, all);
+        }
+        ch
+    }
+
+    /// Adds the installed effect `name` (which does not load) to mixer track 1: its slot.
+    fn reverb(s: &mut Session, uid: u64, enabled: bool) -> usize {
+        let effects = &mut s.edit().mixer[1].effects;
+        effects.push(loopcraft_project::EffectSlot { plugin: installed("Big Verb", uid, false), enabled, ..Default::default() });
+        effects.len() - 1
+    }
+
+    /// The loop of the demo, cut at its end: what the warnings of these tests are of.
+    fn loop_export(s: &mut Session, path: &Path, extra: Value) -> Vec<String> {
+        let out = export(s, "file.export", path, &[json!({"mode": "loop", "sample_rate": 8000, "tail_mode": "cut"}), extra]);
+        out["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect()
+    }
+
+    /// The reason a plugin did not load ends the warning, whatever loader the tests have set.
+    fn says_why(warning: &str) -> bool {
+        warning.ends_with(" installed plugins)") || warning.ends_with("no plugin Surge XT)") || warning.ends_with("no plugin Big Verb)")
+    }
+
+    #[test]
+    fn mixer_track_render_reports_a_bypassed_effect_after_placement() {
+        let (mut s, dir) = demo();
+        s.path = Some(dir.join("song.loopproj").to_string_lossy().into_owned());
+        reverb(&mut s, 902, true);
+        s.jobs.sliced = true;
+        run(&mut s, "mixer.renderTracks", json!({"inserts": [1], "background": true}));
+        while s.jobs.busy() {
+            s.advance_jobs(1 << 20);
+        }
+        let result = s.jobs.finished.last().unwrap().result.as_ref().unwrap();
+        assert_eq!(result["placed"].as_array().unwrap().len(), 1);
+        let warning = result["warnings"][0].as_str().unwrap();
+        assert!(warning.contains("Big Verb") && warning.contains("passes through") && says_why(warning), "{warning}");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn an_export_names_the_installed_plugins_that_did_not_load() {
+        let (mut s, dir) = demo();
+        let ch = lead(&mut s, true);
+        let slot = reverb(&mut s, 902, true);
+        // Whole mix, and stems of every channel: each plugin is named once, with its place and what it costs.
+        for (name, extra) in [("mix.wav", json!({})), ("stems", json!({"split": "channels"}))] {
+            let warnings = loop_export(&mut s, &dir.join(name), extra);
+            assert_eq!(warnings.len(), 2, "{warnings:?}");
+            assert!(
+                warnings[0].contains("Lead") && warnings[0].contains("Surge XT") && warnings[0].contains("silent") && says_why(&warnings[0]),
+                "{warnings:?}"
+            );
+            assert!(
+                warnings[1].contains(&s.project.mixer[1].name)
+                    && warnings[1].contains("Big Verb")
+                    && warnings[1].contains("passes through")
+                    && says_why(&warnings[1]),
+                "{warnings:?}"
+            );
+        }
+        // A muted channel is not heard, so its plugin is not worth a warning.
+        run(&mut s, "channel.set", json!({"channel": ch, "muted": true}));
+        assert_eq!(loop_export(&mut s, &dir.join("muted.wav"), json!({})).len(), 1);
+        // Nor is an effect that is switched off.
+        run(&mut s, "mixer.effect", json!({"insert": 1, "slot": slot, "enabled": false}));
+        assert!(loop_export(&mut s, &dir.join("off.wav"), json!({})).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_instrument_that_is_not_heard_in_the_export_is_not_blamed() {
+        let (mut s, dir) = demo();
+        // No notes in the loop: the instrument would have played nothing.
+        lead(&mut s, false);
+        assert!(loop_export(&mut s, &dir.join("quiet.wav"), json!({})).is_empty());
+        // Notes in the loop, routed through a muted mixer track: nothing of it reaches the file.
+        let (mut s, _) = demo();
+        let ch = lead(&mut s, true);
+        let track = s.project.mixer.len() - 1;
+        s.edit().channels[ch].insert = track;
+        run(&mut s, "mixer.set", json!({"insert": track, "muted": true}));
+        assert!(loop_export(&mut s, &dir.join("muted.wav"), json!({})).is_empty());
+        // The same track unmuted: now it would have been heard.
+        run(&mut s, "mixer.set", json!({"insert": track, "muted": false}));
+        assert_eq!(loop_export(&mut s, &dir.join("heard.wav"), json!({})).len(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_instrument_is_blamed_where_a_send_opens_under_its_held_note() {
+        let dir = temp("held");
+        // One note held four bars by an installed instrument that does not load, on mixer track 1,
+        // whose only way out is its send to track 2, shut as the note starts. With `opens`, a curve
+        // turns the send up from the second bar, while the note is still held.
+        let warnings = |opens: bool| {
+            let mut s = Session::default();
+            let bar = s.project.bar_ticks();
+            let project = s.edit();
+            let ch = project.add_channel(Channel { name: "Pad".into(), plugin: installed("Surge XT", 901, true), insert: 1, ..Channel::default() }).unwrap();
+            let id = project.channels[ch].id;
+            project.patterns[0].notes.insert(id, vec![loopcraft_project::Note { key: 60, start: 0, len: bar * 4, ..Default::default() }]);
+            project.mixer[1].to_master = false;
+            project.mixer[1].sends = vec![loopcraft_project::Send { to: 2, level: 0.0, sidechain: false }];
+            run(&mut s, "playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0, "len": bar * 4}));
+            if opens {
+                run(&mut s, "automation.add", json!({"target": {"type": "send-level", "insert": 1, "to": 2}, "points": [[0, 1.0]]}));
+                let automation = s.project.automation.len() - 1;
+                run(&mut s, "playlist.addClip", json!({"automation": automation, "track": 1, "start": bar, "len": bar * 2}));
+            }
+            let name = dir.join(if opens { "opens.wav" } else { "shut.wav" });
+            let out = export(&mut s, "file.export", &name, &[json!({"mode": "song", "sample_rate": 8000, "tail_mode": "cut"})]);
+            out["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        let opened = warnings(true);
+        assert!(opened.len() == 1 && opened[0].contains("Pad") && opened[0].contains("Surge XT"), "{opened:?}");
+        // The send never opens: nothing of the instrument would have been heard.
+        assert!(warnings(false).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_instrument_whose_notes_lie_outside_the_export_is_not_blamed() {
+        let dir = temp("outside");
+        // An installed instrument that does not load plays half a bar at the start of bars 1 and
+        // 4 of the song. What is exported is the loop over bar `at` (counting from 1) alone.
+        let warnings = |at: u32| {
+            let mut s = Session::default();
+            let bar = s.project.bar_ticks();
+            let project = s.edit();
+            let ch = project.add_channel(Channel { name: "Pad".into(), plugin: installed("Surge XT", 901, true), ..Channel::default() }).unwrap();
+            let id = project.channels[ch].id;
+            project.patterns[0].notes.insert(id, vec![loopcraft_project::Note { key: 60, start: 0, len: bar / 2, ..Default::default() }]);
+            for start in [0, bar * 3] {
+                run(&mut s, "playlist.addClip", json!({"pattern": 0, "track": 0, "start": start, "len": bar}));
+            }
+            run(&mut s, "transport.loop", json!({"start": bar * (at - 1), "end": bar * at}));
+            let out = export(&mut s, "file.export", &dir.join(format!("bar{at}.wav")), &[json!({"mode": "loop", "sample_rate": 8000, "tail_mode": "cut"})]);
+            out["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap().to_string()).collect::<Vec<_>>()
+        };
+        // Bars 2 and 3 lie between the notes: the instrument would have played nothing there.
+        assert_eq!(warnings(2), Vec::<String>::new());
+        assert_eq!(warnings(3), Vec::<String>::new());
+        // Bars 1 and 4 have them.
+        for at in [1, 4] {
+            let heard = warnings(at);
+            assert!(heard.len() == 1 && heard[0].contains("Pad") && heard[0].contains("Surge XT"), "bar {at}: {heard:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn an_effect_is_blamed_as_automation_switches_it_in_the_export() {
+        let (mut s, dir) = demo();
+        let bar = s.project.bar_ticks();
+        // A curve on an effect's switch, on a playlist track of its own, from `start` for three bars.
+        let switch = |s: &mut Session, slot: usize, on: f32, start: u32| {
+            run(s, "automation.add", json!({"target": {"type": "effect-enabled", "insert": 1, "slot": slot}, "points": [[0, on]]}));
+            let (automation, track) = (s.project.automation.len() - 1, s.project.tracks.len() - 1);
+            run(s, "playlist.addClip", json!({"automation": automation, "track": track, "start": start, "len": bar * 3}));
+        };
+        // Saved off, switched on for the second half of the loop: it is missed there.
+        let slot = reverb(&mut s, 902, false);
+        switch(&mut s, slot, 1.0, bar + bar / 2);
+        let warnings = loop_export(&mut s, &dir.join("on.wav"), json!({}));
+        assert!(warnings.len() == 1 && warnings[0].contains("Big Verb"), "{warnings:?}");
+        // Saved on, switched off all through the loop: it was never wanted.
+        let (mut s, _) = demo();
+        let slot = reverb(&mut s, 902, true);
+        switch(&mut s, slot, 0.0, 0);
+        assert!(loop_export(&mut s, &dir.join("off.wav"), json!({})).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn two_copies_of_one_installed_effect_are_each_named() {
+        let (mut s, dir) = demo();
+        reverb(&mut s, 902, true);
+        reverb(&mut s, 903, true);
+        let warnings = loop_export(&mut s, &dir.join("two.wav"), json!({}));
+        assert!(warnings.len() == 2 && warnings[0] != warnings[1] && warnings.iter().all(|w| w.contains("Big Verb")), "{warnings:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

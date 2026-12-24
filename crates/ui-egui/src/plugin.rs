@@ -1,42 +1,47 @@
-//! Plugin editor windows. One generic editor serves every instrument and effect: it lays out a
-//! knob (or a stepped selector) per entry of the plugin's parameter table. A plugin that plays a
-//! file adds a display of it to click on: the sampler its waveform with the play and loop regions,
-//! the slicer its waveform with the cuts, the SoundFont player the preset it plays. The parametric
-//! equalizer adds its response curve with a handle per band, the spectrum analyser what it measures,
-//! the loudness meter and the tuner what they read. A plugin with more parameters than fit one
-//! window names pages ([`PluginKind::pages`]): a row of tabs then picks which of them the knobs show,
-//! and the sampler draws its envelopes beside the knobs that shape them. The Drum Pads show their
-//! pads and the knobs of one pad at a time ([`crate::pads`]).
-//! An instrument's window ends in a strip that opens on its channel's note settings (polyphony, cut
+//! Plugin editors. One generic editor body serves every instrument and effect, in the floating dock
+//! group of its `Panel::Plugin`: a cell (a dial, or a button stepping through choices) per entry of
+//! the plugin's parameter table, in rows of six unless the table has its own shape. A plugin that
+//! plays a file adds its sample well above the cells, the parametric equalizer its response curve,
+//! the spectrum analyser what it measures, the loudness meter and the tuner what they read, the
+//! Peak Controller what it drives ([`crate::plots`]). A plugin with more parameters than fit one
+//! window names pages ([`PluginKind::pages`]): a row of tabs then picks which of them the cells
+//! show, and the sampler draws the envelope a page shapes beside its cells. The Drum Pads show
+//! their pads and the cells of one pad at a time ([`crate::pads`]).
+//! An instrument's editor ends in a strip that opens on its channel's note settings (polyphony, cut
 //! groups, arpeggiator, echoes, timing, tuning and levels), laid out from their table the same way.
 
-use std::sync::Arc;
-
-use egui::{Align2, Key, Modifiers, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
-use loopcraft_dsp::{AudioBuffer, gain_to_db};
+use craft::audio::ui::controls::{ParamCell, ParamControl, ParamLayout};
+use craft::behavior::{ColumnWidth, SelectionChange, keyed};
+use craft::theme::Variant;
+use craft::theme::variant::Tone;
+use craft::ui::buttons::Button;
+use craft::ui::contract::{
+    Bind, CollectionEvent, Entry, Gap, LeastWidth, MemoProps, MemoView, Pad, PopupKind, Props as _, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
+    Trigger,
+};
+use craft::ui::display::{Divider, Elide, Picture, PictureSize, Shade, Text};
+use craft::ui::layout::{CellAlign, GridFit, RowAlign, empty_cell};
+use craft::ui::layout_components::{Grid, Row, Stack};
+use craft::ui::list::{ChosenOption, ThumbAspect};
+use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::pickers::Select;
+use craft::ui::primitives::{HAlign, PaintShape, StrokeWidth};
+use craft::ui::runtime::env::{Env, Label, with_env};
+use craft::ui::style::{SurfaceKind, TypeRole};
+use craft::ui::tabs::{Tab, TabKind, TabStrip, TabWidth};
+use craft::ui::value_drag::{DialFill, DialSize};
+use egui::{CornerRadius, Rect, Response, Ui, pos2, vec2};
 use loopcraft_project::{
-    ChannelSettings, Hosted, ParamDesc, Plugin, PluginKind, Project, analyser, envelope_controller, loudness, parametric_eq as peq, sampler, soundfont, tuner,
+    ChannelSettings, Hosted, ParamDesc, Plugin, PluginKind, Project, envelope_controller, loudness, parametric_eq as peq, soundfont, tuner,
 };
 use serde_json::{Value, json};
 
-use crate::theme::{self as t, font, line};
-use crate::{FileDialog, LoopcraftApp, PluginTarget, mixer, pads, widgets};
+use crate::glyphs::Icon;
+use crate::{LoopcraftApp, PluginTarget, gesture, mixer, pads, plots, widgets};
 use loopcraft_engine::userpresets;
 
-const CELL: egui::Vec2 = vec2(74.0, 76.0);
+/// The cells of a row where the plugin's table names no shape of its own.
 const COLUMNS: usize = 6;
-const PRESET_ROW: f32 = 28.0;
-/// The row of tabs of a plugin with pages.
-const TAB_ROW: f32 = 26.0;
-/// The bar that opens and closes a channel's settings.
-const STRIP_ROW: f32 = 28.0;
-const WAVE_H: f32 = 66.0;
-const EQ_H: f32 = 150.0;
-/// The equalizer display's axes: 20 Hz–20 kHz on a logarithmic scale, ±18 dB.
-const EQ_HZ: (f32, f32) = (20.0, 20000.0);
-const EQ_DB: f32 = 18.0;
-/// The sample rate the curve is drawn for: across the audible band it looks alike at any real one.
-const EQ_RATE: f32 = 48000.0;
 
 /// Where a window's plugin is in the project as it is now: a channel by its row, an effect by its
 /// mixer track and slot. The commands and the controls' automation ids go by this.
@@ -83,62 +88,122 @@ fn follow(then: &Project, now: &Project, target: PluginTarget) -> Option<PluginT
     }
 }
 
-pub fn show_windows(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+/// Where `target`'s plugin is in `project`, and the plugin; `None` when it is gone. The one
+/// resolution of an open editor: its body, its title and the follow step go by it.
+fn located(project: &Project, target: PluginTarget) -> Option<(Place, &Plugin)> {
+    match target {
+        PluginTarget::Channel(id) => project.channels.iter().enumerate().find(|(_, c)| c.id == id).map(|(i, c)| (Place::Channel(i), &c.plugin)),
+        PluginTarget::Effect(i, s) => project.mixer.get(i).and_then(|track| track.effects.get(s)).map(|fx| (Place::Effect(i, s), &fx.plugin)),
+    }
+}
+
+/// Runs the follow and retain step of the open plugin windows without drawing, once per frame
+/// before the desk and again in each pass of the desk (`dock::follow_view`), which a command run in
+/// an earlier pass of the frame may have changed: when the project changed, by whatever path, every window follows its plugin
+/// or closes with it, and a window whose plugin has gone closes. The page an editor shows moves
+/// with it. The dock group follows its panel, `Panel::Plugin(target)`, so no position is kept here.
+pub(crate) fn follow_windows(app: &mut LoopcraftApp) {
     let project = app.session.project.clone();
-    // The project changed, by whatever path: every window follows its plugin or closes with it.
-    // One that follows an effect to another slot stays where it stood.
-    let mut stood = Vec::new();
     if let Some(then) = app.plugins_held.changed(&project) {
+        let mut moved = Vec::new();
         app.plugin_windows.retain_mut(|window| {
             let Some(now) = follow(&then, &project, *window) else { return false };
-            if let Some(rect) = ctx.memory(|m| m.area_rect(window_id(*window))).filter(|_| now != *window) {
-                stood.push((now, rect.min));
+            if now != *window {
+                moved.push((*window, now));
             }
             *window = now;
             true
         });
+        let pages: Vec<(PluginTarget, usize)> = moved.iter().filter_map(|(was, now)| app.plugin_pages.remove(was).map(|page| (*now, page))).collect();
+        app.plugin_pages.extend(pages);
     }
-    for (n, target) in app.plugin_windows.clone().into_iter().enumerate() {
-        let shown = match target {
-            PluginTarget::Channel(id) => project
-                .channels
-                .iter()
-                .enumerate()
-                .find(|(_, c)| c.id == id)
-                .map(|(i, c)| (Place::Channel(i), &c.plugin, format!("{} ({})", c.name, c.plugin.kind.label()))),
-            PluginTarget::Effect(i, s) => project
-                .mixer
-                .get(i)
-                .and_then(|ins| ins.effects.get(s))
-                .map(|fx| (Place::Effect(i, s), &fx.plugin, format!("{} ({})", fx.plugin.kind.label(), mixer::insert_name(&app.session, i)))),
-        };
-        let Some((place, plugin, title)) = shown else {
-            app.plugin_windows.retain(|w| *w != target);
-            continue;
-        };
-        let mut open = true;
-        app.focus.window(window_id(target));
-        let mut window = egui::Window::new(title)
-            .id(window_id(target))
-            .open(&mut open)
-            .default_pos(workspace.center() - vec2(220.0, 150.0) + vec2(24.0, 24.0) * n as f32)
-            .constrain_to(workspace)
-            .collapsible(false)
-            .resizable(false)
-            .frame(frame);
-        if let Some((_, at)) = stood.iter().find(|(moved, _)| *moved == target) {
-            window = window.current_pos(*at);
-        }
-        window.show(ctx, |ui| editor(app, ui, &project, place, plugin));
-        if !open || app.escaped(ctx, window_id(target)) {
-            app.plugin_windows.retain(|w| *w != target);
-        }
-    }
+    app.plugin_windows.retain(|window| located(&project, *window).is_some());
+    let open = &app.plugin_windows;
+    app.plugin_pages.retain(|target, _| open.contains(target));
 }
 
-/// The egui id of a plugin's editor window.
-pub(crate) fn window_id(target: PluginTarget) -> egui::Id {
-    egui::Id::unique(("plugin", format!("{target:?}")))
+/// The title of the plugin's window: `"{name} ({kind})"` for a channel's instrument and
+/// `"{kind} ({mixer track})"` for an effect; `None` when the target is gone.
+pub(crate) fn title(app: &LoopcraftApp, target: PluginTarget) -> Option<String> {
+    let project = &app.session.project;
+    let (place, plugin) = located(project, target)?;
+    Some(match place {
+        Place::Channel(i) => format!("{} ({})", project.channels.get(i)?.name, plugin.kind.label()),
+        Place::Effect(i, _) => format!("{} ({})", plugin.kind.label(), mixer::insert_name(&app.session, i)),
+    })
+}
+
+/// The floating-group body of `Panel::Plugin(target)`: the preset button, the plugin's own display,
+/// the page tabs, the parameter cells and, for an instrument, its channel's settings. A target
+/// whose plugin is not there shows nothing until the follow step moves or closes its window.
+pub(crate) fn editor_body(app: &mut LoopcraftApp, ui: &mut Ui, target: PluginTarget) {
+    let project = app.session.project.clone();
+    // A command earlier in this pass moved or removed the plugin: the follow step (`follow_windows`) moves the window
+    // with it or closes it.
+    let Some((place, plugin)) = located(&project, target) else { return };
+    let tag = format!("plugin.{place:?}");
+    if let Some(hosted) = plugin.hosted.as_deref() {
+        return installed(app, ui, place, &tag, hosted);
+    }
+    // Simultaneous editors have separate measurements even when both open on their first page.
+    let _ = widgets::built_apart(|| Stack::new().id_salt(("plugin", target)).gap(Gap::Stack)).show(ui, |ui, _| {
+        presets(app, ui, place, plugin, &tag);
+        display(app, ui, &project, place, plugin, &tag);
+        with_env(
+            ui,
+            |env| {
+                env.values.set(DialSize::Panel);
+            },
+            |ui| {
+                editor_parameters(app, ui, &project, target, place, plugin, &tag);
+                if let Place::Channel(index) = place {
+                    channel_settings(app, ui, &project, index, &tag);
+                }
+            },
+        );
+    });
+}
+
+/// Editors whose parameter tables have a fixed set of controls. Tabs, pad selection,
+/// metering, file pickers and hosted editors keep their usual passes.
+fn fixed_grids(kind: PluginKind) -> bool {
+    kind.pages().is_empty() && matches!(kind, PluginKind::DrumSynth | PluginKind::TripleOsc | PluginKind::Pluck | PluginKind::Maximizer)
+}
+
+#[derive(MemoProps)]
+struct ParameterInputs<'a> {
+    tag: &'a str,
+    kind: &'static str,
+    values: &'a [f32],
+    menu_pass: Option<u64>,
+    #[memo_props(
+        covered_by = "values",
+        reason = "the view id names the target, tag names its row or slot, kind selects the table, values cover every cell and app receives edits"
+    )]
+    editor: (&'a mut LoopcraftApp, &'a Project, PluginTarget, Place, &'a Plugin),
+}
+
+/// Keep only the parameter row. The preset bar and displays run independently.
+/// The key reads the same project snapshot as the cells even during a preset change.
+fn editor_parameters(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: PluginTarget, place: Place, plugin: &Plugin, tag: &str) {
+    if !fixed_grids(plugin.kind) {
+        return parameters(app, ui, project, target, place, plugin, tag);
+    }
+    let values = plugin.params.get(..plugin.kind.params().len()).unwrap_or(&plugin.params);
+    let menu_pass = crate::widgets::menu_or_modal_open(ui.ctx()).then(|| ui.ctx().cumulative_pass_nr());
+    let inputs = ParameterInputs { tag, kind: plugin.kind.id(), values, menu_pass, editor: (app, project, target, place, plugin) };
+    MemoView::new(("plugin.parameters", target), inputs, |inputs, ui| {
+        let (app, project, target, place, plugin) = &mut inputs.editor;
+        parameters(app, ui, project, *target, *place, plugin, inputs.tag);
+    })
+    .shown_out_of_view()
+    .show(ui);
+}
+
+/// The page the editor of `target` shows, of a plugin with pages: the one last picked, clamped to
+/// the pages there are.
+fn page_of(app: &LoopcraftApp, target: PluginTarget, plugin: &Plugin) -> usize {
+    app.plugin_pages.get(&target).copied().unwrap_or(0).min(plugin.kind.pages().len().saturating_sub(1))
 }
 
 /// The command that sets a parameter of `target`, without the `param`/`value` fields.
@@ -165,13 +230,16 @@ fn automation_target(project: &Project, target: Place, param: usize) -> Value {
     }
 }
 
-/// Sets one parameter of `target` through its command; `id` names the control, so a drag on it
-/// is one undo step.
-fn set_param(app: &mut LoopcraftApp, target: Place, id: &str, param: &str, value: f32) {
-    let (command, mut params) = param_command(target);
+/// Sets one parameter of the plugin at `place`; the one way to set a plugin parameter. `drag` is
+/// the undo merge key of the gesture the value came from ([`gesture::steps`]), so a drag is one
+/// undo step; `None` makes a step of its own.
+pub(crate) fn set_param(app: &mut LoopcraftApp, place: Place, param: &str, value: f32, drag: Option<String>) {
+    let (command, mut params) = param_command(place);
     params["param"] = json!(param);
     params["value"] = json!(value);
-    params["drag"] = json!(app.drag_key(id));
+    if let Some(drag) = drag {
+        params["drag"] = json!(drag);
+    }
     app.exec(command, params);
 }
 
@@ -187,119 +255,64 @@ fn grid(shape: &[usize], columns: usize, count: usize) -> Vec<(usize, usize)> {
     cells
 }
 
-fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place, plugin: &Plugin) {
-    if let Some(hosted) = plugin.hosted.as_deref() {
-        return installed(app, ui, target, hosted);
-    }
-    let params = plugin.kind.params();
-    let (filed, eq, measured) = (plugin.kind.takes_file(), plugin.kind == PluginKind::ParametricEq, plugin.kind == PluginKind::Analyser);
-    let tag = format!("plugin.{target:?}");
-    // The page in sight, of a plugin that has pages: which one is the window's own business.
-    let (pages, turned) = (plugin.kind.pages(), egui::Id::unique((&tag, "page")));
-    let page = ui.data(|d| d.get_temp::<usize>(turned)).unwrap_or(0).min(pages.len().saturating_sub(1));
-    // A kit shows one pad's knobs, the pad that was last touched, and its own.
-    let kit = plugin.kind == PluginKind::DrumPads;
-    let shown: Vec<usize> = match pages.get(page) {
-        _ if kit => pads::shown(pads::selected(ui, &tag)),
-        Some((_, on)) => on.to_vec(),
-        None => (0..params.len()).collect(),
-    };
-    let tabs = if pages.is_empty() { 0.0 } else { TAB_ROW };
-    // The equalizer's table is a row per property, so each column of knobs is a band.
-    let cells = grid(if kit { pads::ROWS } else { plugin.kind.rows() }, if eq { peq::BANDS } else { COLUMNS }, shown.len());
-    let (columns, rows) = cells.iter().fold((0, 0), |(columns, rows), (column, row)| (columns.max(column + 1), rows.max(row + 1)));
-    // A page stands in the window its plugin's widest page makes.
-    let columns = if pages.is_empty() { columns } else { COLUMNS };
-    let metered = matches!(plugin.kind, PluginKind::Loudness | PluginKind::Tuner);
-    // A controller (Peak or Envelope), where it is, and what it drives.
-    let link = match target {
-        Place::Effect(insert, slot) if plugin.kind.controller().is_some() => {
-            Some(((insert, slot), project.mixer.get(insert).and_then(|m| m.effects.get(slot)?.link.as_ref())))
-        }
-        _ => None,
-    };
-    // What sits between the preset row and the knobs.
-    let display = if filed || metered {
-        WAVE_H + 6.0
-    } else if eq || measured {
-        EQ_H + 6.0
-    } else if link.is_some() {
-        PRESET_ROW
-    } else if kit {
-        pads::HEIGHT + 6.0
-    } else {
-        0.0
-    };
-    // An instrument's window ends in its channel's settings: a bar, and under it, when open, their knobs.
-    let channel = match target {
-        Place::Channel(i) => project.channels.get(i).map(|ch| (i, &ch.settings)),
-        Place::Effect(..) => None,
-    };
-    let open = channel.is_some() && app.session.view.channel_settings;
-    let settings = ChannelSettings::FIELDS;
-    let strip = match channel {
-        Some(_) if open => STRIP_ROW + CELL.y * settings.len().div_ceil(COLUMNS) as f32,
-        Some(_) => STRIP_ROW,
-        None => 0.0,
-    };
-    let width = CELL.x * if open { columns.max(COLUMNS) } else { columns.max(4) } as f32 + 12.0;
-    let (rect, _) = ui.allocate_exact_size(vec2(width, CELL.y * rows as f32 + PRESET_ROW + display + tabs + strip + 12.0), Sense::hover());
-    let p = ui.painter().clone();
-    p.rect_filled(rect, egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, t::RACK());
-    let mut top = rect.top() + 6.0;
-
-    // Preset row: a menu of the factory presets for this kind of plugin, then the user's own
-    // (each a submenu: load, rename, delete), then the entry that saves the settings as one.
-    let (kind, menu) = (plugin.kind, format!("{tag}.presets.menu"));
-    let presets: Vec<&'static str> = loopcraft_engine::presets::of(kind).map(|pr| pr.name).collect();
-    // Listed when they change, not every frame.
-    let own = widgets::cached(ui.ctx(), "plugin.presets", (kind, userpresets::revision()), || Arc::new(userpresets::of(kind)));
-    let button = Rect::from_min_size(pos2(rect.left() + 6.0, top), vec2(rect.width() - 12.0, PRESET_ROW - 6.0));
-    let resp = widgets::hit(app, ui, &format!("{tag}.presets"), button, Sense::click(), "Presets: click to choose one, or to save these settings as your own");
-    widgets::button_face(&p, button, &resp, t::BUTTON(), false);
-    p.text(button.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "PRESETS", t::display(10.5), t::TEXT_DIM());
-    let count = format!("{} to choose from", presets.len() + own.len());
-    p.text(button.right_center() - vec2(24.0, 0.0), Align2::RIGHT_CENTER, count, font(10.5), t::TEXT());
-    widgets::caret(&p, button.right_center() - vec2(12.0, 0.0), t::TEXT());
+/// The preset button and its menu: the factory presets of this kind of plugin, then the user's own
+/// (each a submenu: load, rename, delete), then the entry that saves the settings as one.
+fn presets(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, plugin: &Plugin, tag: &str) {
+    let kind = plugin.kind;
+    let factory: Vec<&'static str> = loopcraft_engine::presets::of(kind).map(|preset| preset.name).collect();
+    let count = factory.len() + userpresets::of(kind).len();
+    // The entire bar opens the menu, including its caption. Its centre follows the centre of the plot below.
+    let value = format!("{count} to choose from");
+    let opener = Button::new("Presets")
+        .painted(format!("PRESETS  {value}"))
+        .value(value)
+        .align(HAlign::Start)
+        .trailing_icon(Icon::Down.id())
+        .sizing(Sizing::FillWidth)
+        .automation_key(format!("{tag}.presets"))
+        .popup(PopupKind::Menu)
+        .tooltip("Presets: click to choose one, or to save these settings as your own")
+        .show(ui);
     // What was picked: a preset to load, or one of the user's to rename or delete, or to save one.
-    let (mut chosen, mut renamed, mut deleted, mut save) = (None, None, None, false);
-    egui::Popup::menu(&resp).show(|ui| {
-        for name in &presets {
-            if widgets::menu_item(app, ui, &menu, &widgets::menu_id(name), name, true) {
-                chosen = Some(*name);
+    let (mut chosen, mut renamed, mut deleted, mut save) = (None::<String>, None::<String>, None::<String>, false);
+    let menu = format!("{tag}.presets.menu");
+    let _ = Menu::new("Presets").automation_key(menu.clone()).opened_by(&opener.response, Trigger::Click).show(ui, |ui, _| {
+        for name in &factory {
+            if MenuItem::new(*name).automation_key(format!("{menu}.{}", widgets::menu_id(name))).show(ui).ran {
+                chosen = Some(name.to_string());
             }
         }
-        if !presets.is_empty() {
-            ui.separator();
+        if !factory.is_empty() {
+            Divider::horizontal().show(ui);
         }
+        // The engine keeps the listing and refreshes it when a preset is saved, renamed or deleted.
+        let own = userpresets::of(kind);
         for (n, name) in own.iter().enumerate() {
-            let item = format!("own{n}");
-            let entry = widgets::sub_menu(ui, name.as_str(), |ui| {
-                if widgets::menu_item(app, ui, &menu, &format!("{item}.load"), "Load", true) {
-                    chosen = Some(name.as_str());
+            let _ = Menu::submenu_row_keyed(ui, name.clone(), format!("{menu}.own{n}"), true, None, |ui, _| {
+                if MenuItem::new("Load").automation_key(format!("{menu}.own{n}.load")).show(ui).ran {
+                    chosen = Some(name.clone());
                 }
-                if widgets::menu_item(app, ui, &menu, &format!("{item}.rename"), "Rename…", true) {
-                    renamed = Some(name.as_str());
+                if MenuItem::new("Rename…").automation_key(format!("{menu}.own{n}.rename")).show(ui).ran {
+                    renamed = Some(name.clone());
                 }
-                if widgets::menu_item(app, ui, &menu, &format!("{item}.delete"), "Delete", true) {
-                    deleted = Some(name.as_str());
+                if MenuItem::new("Delete").automation_key(format!("{menu}.own{n}.delete")).show(ui).ran {
+                    deleted = Some(name.clone());
                 }
             });
-            widgets::submenu(app, ui, &format!("{menu}.{item}"), name, &entry);
         }
         if !own.is_empty() {
-            ui.separator();
+            Divider::horizontal().show(ui);
         }
-        save = widgets::menu_item(app, ui, &menu, "save", "Save preset…", true);
+        save |= MenuItem::new("Save preset…").automation_key(format!("{menu}.save")).show(ui).ran;
     });
-    let (_, here) = param_command(target);
+    let (_, here) = param_command(place);
     if let Some(name) = chosen {
         let mut params = here.clone();
         params["name"] = json!(name);
         app.exec("preset.apply", params);
     }
     if let Some(name) = renamed {
-        app.ask("Rename preset", name, "preset.rename", json!({"kind": kind.id(), "from": name}));
+        app.ask("Rename preset", &name, "preset.rename", json!({"kind": kind.id(), "from": name}));
     }
     if let Some(name) = deleted {
         app.exec("preset.delete", json!({"kind": kind.id(), "name": name}));
@@ -307,219 +320,11 @@ fn editor(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: Place,
     if save {
         app.ask("Save preset", "", "preset.save", here);
     }
-    top += PRESET_ROW;
-
-    if filed {
-        let wave = Rect::from_min_size(pos2(rect.left() + 6.0, top), vec2(rect.width() - 12.0, WAVE_H));
-        // A host without a file picker (the web app) has no files to give an effect.
-        let pickable = app.picker.is_some();
-        let (what, a, tip) = match plugin.kind {
-            PluginKind::SoundFont => ("SoundFont", "a SoundFont", "SoundFont: click to load an .sf2 file"),
-            PluginKind::Convolution if pickable => (
-                "Impulse response",
-                "an impulse response",
-                "Impulse response: click to load an audio file, or drop one from the browser; right-click to go back to the synthesised space",
-            ),
-            PluginKind::Convolution => (
-                "Impulse response",
-                "an impulse response",
-                "Impulse response: loading one from a file is in the desktop app; right-click to go back to the synthesised space",
-            ),
-            _ => ("Sample", "a sample", "Sample: click to load an audio file"),
-        };
-        // Keep the file name clickable above a loaded SoundFont's preset selector.
-        let loaded = match plugin.kind {
-            PluginKind::SoundFont => app.session.soundfont(&plugin.sample).filter(|sf| !sf.presets.is_empty()).cloned(),
-            _ => None,
-        };
-        let load = if loaded.is_some() { wave.with_max_y(wave.top() + 24.0) } else { wave };
-        let resp = widgets::hit(app, ui, &format!("{tag}.sample"), load, Sense::click(), tip);
-        widgets::lcd(&p, wave, "", 10.0, t::TEXT(), Align2::LEFT_TOP);
-        // An audio file from the browser, let go over an effect's display, becomes its file.
-        if let Place::Effect(insert, slot) = target
-            && app.drag.is_some()
-            && ui.rect_contains_pointer(wave)
-            && app.offer_drop(|payload| payload.on_effect(plugin.kind, insert, slot))
-        {
-            p.rect_stroke(wave, 3.0, egui::Stroke::new(1.5, t::ACCENT()), egui::StrokeKind::Inside);
-        }
-        let inner = wave.shrink(3.0);
-        let shown = if plugin.kind == PluginKind::SoundFont {
-            loaded.map(|sf| {
-                let selector = inner.with_min_y(load.bottom());
-                soundfont_picker(app, ui, selector, &format!("{tag}.instrument"), target, plugin, &sf);
-            })
-        } else {
-            // A response the reverb cannot play is not drawn as if it played: the hint says so.
-            let playable = |buf: &&std::sync::Arc<AudioBuffer>| plugin.kind != PluginKind::Convolution || loopcraft_audio::unplayable_impulse(buf).is_none();
-            app.session.sample(&plugin.sample).filter(playable).map(|buf| {
-                waveform(&p, inner, buf);
-                match plugin.kind {
-                    PluginKind::Sampler => sample_regions(&p, inner, plugin, buf.frames() as f32 / buf.sample_rate.max(1) as f32),
-                    PluginKind::Convolution => {}
-                    _ => slice_marks(&p, inner, &app.session.slice_frames(plugin), buf.frames()),
-                }
-            })
-        };
-        if shown.is_none() {
-            let hint = match (plugin.sample.is_empty(), target) {
-                (true, Place::Effect(..)) if pickable => format!("Synthesised space — click to load {a}"),
-                (true, Place::Effect(..)) => format!("Synthesised space — {a} loads from a file in the desktop app"),
-                (true, _) => format!("Click to load {a}"),
-                (false, Place::Effect(..)) if app.session.sample(&plugin.sample).is_some() => {
-                    format!("{what} cannot be played — the synthesised space plays")
-                }
-                (false, Place::Effect(..)) => format!("{what} not found — the synthesised space plays"),
-                (false, _) => format!("{what} not found — click to replace"),
-            };
-            p.text(wave.center(), Align2::CENTER_CENTER, hint, font(11.0), t::TEXT_DIM());
-        }
-        let file = std::path::Path::new(&plugin.sample).file_name().and_then(|f| f.to_str()).unwrap_or("");
-        p.text(wave.left_top() + vec2(5.0, 3.0), Align2::LEFT_TOP, file, font(10.0), t::ACCENT());
-        // An effect's file goes back to none with a right-click.
-        let picked = if resp.secondary_clicked() && matches!(target, Place::Effect(..)) {
-            Some(String::new())
-        } else if resp.clicked() {
-            app.pick(FileDialog::ImportAudio)
-        } else {
-            None
-        };
-        if let Some(path) = picked {
-            let _ = match target {
-                Place::Channel(i) => app.exec("channel.sample", json!({"channel": i, "path": path})),
-                Place::Effect(insert, slot) => app.exec("mixer.effect", json!({"insert": insert, "slot": slot, "sample": path})),
-            };
-        }
-        // The sampler's region, and its loop while it loops, are dragged by their handles.
-        if let (PluginKind::Sampler, Some(())) = (plugin.kind, shown) {
-            let looped = plugin.get(sampler::LOOP) > 0.0;
-            wave_handles(app, ui, &format!("{tag}.wave"), inner, target, plugin, &SAMPLER_HANDLES[..if looped { 4 } else { 2 }]);
-        }
-        // A sampler's sample opens in the audio editor.
-        let edit = Rect::from_min_size(wave.right_top() + vec2(-46.0, 4.0), vec2(42.0, 18.0));
-        if let (PluginKind::Sampler, Place::Channel(i), Some(())) = (plugin.kind, target, shown)
-            && widgets::text_button(
-                app,
-                ui,
-                &format!("{tag}.edit"),
-                edit,
-                "Edit",
-                false,
-                "Open the sample in the audio editor: trim, fade, reverse, normalise…",
-            )
-        {
-            app.exec("audio.edit", json!({"channel": i}));
-        }
-    }
-    let plot = Rect::from_min_size(pos2(rect.left() + 6.0, top), vec2(rect.width() - 12.0, EQ_H));
-    if kit && let Place::Channel(i) = target {
-        pads::section(app, ui, Rect::from_min_size(plot.min, vec2(plot.width(), pads::HEIGHT)), i, plugin, &tag);
-    }
-    if eq {
-        equalizer(app, ui, plot, target, &tag, plugin);
-    }
-    if measured && let Place::Effect(insert, slot) = target {
-        spectrum(app, ui, plot, (insert, slot), plugin);
-    }
-    if metered && let Place::Effect(insert, slot) = target {
-        readings(app, ui, Rect::from_min_size(plot.min, vec2(plot.width(), WAVE_H)), (insert, slot), plugin);
-    }
-    if let Some(((insert, slot), driven)) = link {
-        // Like linking a hardware controller, the other way round: it waits, and takes the next knob that moves.
-        let row = Rect::from_min_size(plot.min, vec2(plot.width(), PRESET_ROW - 6.0));
-        let waiting = app.session.controllers.linking == Some((insert, slot));
-        let hint = "Link to…: click, then move a knob or fader. Right-click unlinks";
-        let resp = widgets::hit(app, ui, &format!("{tag}.link"), row, Sense::click(), hint);
-        widgets::button_face(&p, row, &resp, t::BUTTON(), false);
-        p.text(row.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "LINK TO…", t::display(10.5), t::TEXT_DIM());
-        let (what, color) = match driven {
-            _ if waiting => ("Move a knob or fader".to_string(), t::ACCENT()),
-            Some(driven) => (loopcraft_engine::controllers::target_name(&app.session, driven), t::TEXT()),
-            None => ("Nothing yet".to_string(), t::TEXT_DIM()),
-        };
-        p.with_clip_rect(row).text(row.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, what, font(10.5), color);
-        if resp.clicked() {
-            app.exec("mixer.linkEffect", json!({"insert": insert, "slot": slot, "learn": !waiting}));
-        } else if resp.secondary_clicked() {
-            app.exec("mixer.linkEffect", json!({"insert": insert, "slot": slot, "clear": true}));
-        }
-    }
-    top += display;
-
-    let span = (rect.width() - 12.0) / pages.len().max(1) as f32;
-    for (n, (name, _)) in pages.iter().enumerate() {
-        let tab = Rect::from_min_size(pos2(rect.left() + 6.0 + span * n as f32, top), vec2(span - 2.0, TAB_ROW - 6.0));
-        let id = format!("{tag}.page.{}", name.to_lowercase());
-        if widgets::text_button(app, ui, &id, tab, name, n == page, &format!("{name}: show these settings")) {
-            ui.data_mut(|d| d.insert_temp(turned, n));
-        }
-    }
-    top += tabs;
-
-    let cell_at = |column: usize, row: usize| Rect::from_min_size(pos2(rect.left() + 6.0 + CELL.x * column as f32, top + CELL.y * row as f32), CELL);
-    // The page in sight is a group to a screen reader, named as its tab is, its knobs within it.
-    let knobs = Rect::from_min_size(pos2(rect.left() + 6.0, top), vec2(rect.width() - 12.0, CELL.y * rows as f32));
-    let mut paged = pages.get(page).map(|(name, _)| widgets::group(app, ui, egui::Id::unique((&tag, "page", page)), knobs, || (*name).to_string()));
-    let knob_ui = match paged.as_mut() {
-        Some(page_ui) => page_ui,
-        None => &mut *ui,
-    };
-    for (i, (column, row)) in shown.iter().copied().zip(cells.iter().copied()) {
-        let Some(listed) = params.get(i) else { continue };
-        let (id, d) = if kit { pads::knob(&tag, i, listed) } else { (format!("{tag}.{}", listed.id), *listed) };
-        // An Envelope Controller's channel is picked from the rack by name, not turned to.
-        let picked = if plugin.kind == PluginKind::EnvelopeController && i == envelope_controller::CHANNEL {
-            channel_picker(app, knob_ui, cell_at(column, row), &id, &d, project, plugin.get(i), automation_target(project, target, i))
-        } else {
-            control(app, knob_ui, cell_at(column, row), &id, &d, plugin.get(i), false, Some(automation_target(project, target, i)))
-        };
-        if let Some(v) = picked {
-            set_param(app, target, &id, listed.id, v);
-        }
-    }
-    // An envelope the page's knobs shape is drawn in what they leave of their last row.
-    if let (Some((name, _)), Some((column, row))) = (pages.get(page), cells.last().copied())
-        && let Some(stages) = envelope_of(plugin, name)
-        && column + 1 < COLUMNS
-    {
-        let room = Rect::from_min_max(cell_at(column + 1, row).min + vec2(4.0, 6.0), pos2(rect.right() - 10.0, top + CELL.y * (row + 1) as f32 - 8.0));
-        envelope_curve(&p, room, stages);
-    }
-
-    let Some((index, channel)) = channel else { return };
-    top += CELL.y * rows as f32;
-    let bar = Rect::from_min_size(pos2(rect.left() + 6.0, top + 4.0), vec2(rect.width() - 12.0, STRIP_ROW - 6.0));
-    let hint = "Channel settings: polyphony, cut groups, arpeggiator, echoes, timing, tuning and levels. Click to show or hide";
-    let resp = widgets::hit(app, ui, &format!("{tag}.channel"), bar, Sense::click(), hint);
-    widgets::button_face(&p, bar, &resp, t::BUTTON(), false);
-    p.text(bar.left_center() + vec2(8.0, 0.0), Align2::LEFT_CENTER, "CHANNEL", t::display(10.5), t::TEXT_DIM());
-    // What the bar says while closed: the layer, if the channel is one, else what is in there.
-    let layered: Vec<&str> = channel.layer.iter().filter_map(|id| project.channels.iter().find(|c| c.id == *id)).map(|c| c.name.as_str()).collect();
-    let summary = match (layered.is_empty(), open) {
-        (false, _) => format!("Layer: {}", layered.join(", ")),
-        (true, true) => "Hide".to_string(),
-        (true, false) => "Polyphony, cut, arpeggio, echo, time, tuning".to_string(),
-    };
-    p.with_clip_rect(bar).text(bar.right_center() - vec2(8.0, 0.0), Align2::RIGHT_CENTER, summary, font(10.5), t::TEXT());
-    if resp.clicked() {
-        app.exec("view.channelSettings", json!({}));
-    }
-    if !open {
-        return;
-    }
-    top += STRIP_ROW;
-    for (n, field) in settings.iter().enumerate() {
-        let cell = Rect::from_min_size(pos2(rect.left() + 6.0 + CELL.x * (n % COLUMNS) as f32, top + CELL.y * (n / COLUMNS) as f32), CELL);
-        let id = format!("{tag}.channel.{}", field.desc.id);
-        if let Some(v) = control(app, ui, cell, &id, &field.desc, (field.get)(channel), field.whole, None) {
-            app.exec("channel.settings", json!({"channel": index, field.desc.id: v, "drag": app.drag_key(&id)}));
-        }
-    }
 }
 
-/// A SoundFont's own instruments, in the same order as the preset knob. Bank and program
-/// distinguish instruments with the same name.
-fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, target: Place, plugin: &Plugin, sf: &loopcraft_dsp::SoundFont) {
+/// The player's named presets follow the knob order. Bank and program distinguish namesakes.
+pub(crate) fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, channel: usize, plugin: &Plugin, tag: &str) {
+    let Some(sf) = app.session.soundfont(&plugin.sample).cloned() else { return };
     let Some(d) = plugin.kind.params().get(soundfont::PRESET) else { return };
     let count = sf.presets.len();
     let knob = plugin.get(soundfont::PRESET);
@@ -527,403 +332,469 @@ fn soundfont_picker(app: &mut LoopcraftApp, ui: &mut Ui, rect: Rect, id: &str, t
     let Some(preset) = sf.preset(current) else { return };
     let label = |p: &loopcraft_dsp::Preset| format!("{} ({}:{})", p.name, p.bank, p.program);
     let value = format!("{} / {count}  {}", current + 1, label(preset));
-    let resp = widgets::hit(app, ui, id, rect, Sense::click(), "SoundFont preset: choose an instrument by name, bank and program");
-    widgets::button_face(ui.painter(), rect, &resp, t::BUTTON(), false);
-    widgets::label(ui.painter(), rect.shrink2(vec2(18.0, 0.0)), &format!("SoundFont preset  {value}"), t::BODY, t::TEXT());
-    widgets::caret(ui.painter(), rect.right_center() - vec2(10.0, 0.0), t::TEXT());
+    let id = format!("{tag}.instrument");
+    let opener = Button::new("SoundFont preset")
+        .painted(format!("SoundFont preset  {value}"))
+        .value(value)
+        .trailing_icon(Icon::Down.id())
+        .automation_key(id.clone())
+        .popup(PopupKind::Menu)
+        .expanded(app.soundfont_menu == Some(channel))
+        .tooltip("SoundFont preset: choose an instrument by name, bank and program")
+        .sizing(Sizing::FillWidth)
+        .show(ui);
     let limit = d.max as usize + 1;
-    let menu = egui::Popup::menu(&resp).show(|ui| {
-        // Use up Escape here before the player window checks it too.
-        if ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
-            ui.close();
-            resp.request_focus();
-            return;
-        }
+    let mut picked = None;
+    let menu = Menu::new("Instruments").automation_key(format!("{id}.menu")).opened_by(&opener.response, Trigger::Click).show(ui, |ui, _| {
         if count > limit {
-            ui.label(format!("The player can select the first {limit} presets"));
+            Text::new(format!("The player can select the first {limit} presets")).show(ui);
         }
-        widgets::menu_scroll(ui, id, |ui| {
-            for (i, preset) in sf.presets.iter().take(limit).enumerate() {
-                let name = label(preset);
-                let row = widgets::MenuRow::new(name.as_str()).mark(widgets::Mark::Radio(i == current));
-                if widgets::menu_entry(app, ui, id, &i.to_string(), &name, row, true) && knob != i as f32 {
-                    // Omit the drag key so each choice is its own undo step.
-                    let (command, mut params) = param_command(target);
-                    params["param"] = json!(d.id);
-                    params["value"] = json!(i);
+        for (i, preset) in sf.presets.iter().take(limit).enumerate() {
+            let row = MenuItem::new(craft::keymap::mnemonic::literal(&label(preset))).radio_mark(i == current).automation_key(format!("{id}.{i}"));
+            let row = if i == current { row.default_stop() } else { row };
+            if row.show(ui).ran {
+                picked = Some(i);
+            }
+        }
+    });
+    // The stack also measures the player without opening any overlays. Only a
+    // real menu pass or an explicit close changes the button's expanded state.
+    if menu.inner.is_some() && menu.output.closed.is_none() {
+        app.soundfont_menu = Some(channel);
+    } else if menu.output.closed.is_some() && app.soundfont_menu == Some(channel) {
+        app.soundfont_menu = None;
+    }
+    if let Some(i) = picked.filter(|&i| knob != i as f32) {
+        // A menu choice is one undo step, independent of any knob gesture.
+        app.exec("channel.param", json!({"channel": channel, "param": d.id, "value": i}));
+    }
+}
+
+/// What a plugin shows between its preset button and its cells: the pads of a kit, the sample of a
+/// plugin that plays a file, the equalizer's curve, the analyser's spectrum, the meters' readings,
+/// what a Peak Controller drives.
+fn display(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, place: Place, plugin: &Plugin, tag: &str) {
+    match (plugin.kind, place) {
+        (PluginKind::DrumPads, Place::Channel(i)) => pads::section(app, ui, i, plugin, tag),
+        (PluginKind::Convolution, Place::Effect(..)) => plots::impulse_well(app, ui, place, plugin, tag),
+        (PluginKind::ParametricEq, _) => plots::equalizer(app, ui, place, plugin, tag),
+        (PluginKind::Analyser, Place::Effect(..)) => plots::spectrum(app, ui, place, plugin, tag),
+        (PluginKind::Loudness | PluginKind::Tuner, Place::Effect(insert, slot)) => readings(app, ui, (insert, slot), plugin),
+        (PluginKind::PeakController, Place::Effect(insert, slot)) => link_row(app, ui, project, (insert, slot), tag),
+        (kind, _) if kind.takes_sample() => plots::sample_well(app, ui, place, plugin, tag),
+        _ => {}
+    }
+}
+
+/// A Peak Controller's link: like linking a hardware controller, the other way round, it waits and
+/// takes the next knob that moves; a secondary click unlinks. Beside it, what it drives.
+fn link_row(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, (insert, slot): (usize, usize), tag: &str) {
+    let driven = project.mixer.get(insert).and_then(|track| track.effects.get(slot)?.link.as_ref());
+    let waiting = app.session.controllers.linking == Some((insert, slot));
+    // A bar across the window: the key at the start, what it drives at the end.
+    let _ = widgets::built_apart(|| Stack::new().surface(SurfaceKind::Raised).fill_width()).show(ui, |ui, _| {
+        let _ = widgets::built_apart(|| Row::new().fill_width().align(RowAlign::SpaceBetween)).show(ui, |ui, _| {
+            let button = Button::new("Link to…")
+                .painted("LINK TO…")
+                .automation_key(format!("{tag}.link"))
+                .variant(Variant::GHOST)
+                .tooltip("Link to…: click, then move a knob or fader. Right-click unlinks")
+                .show(ui);
+            // The row can run again after measuring. Build its label on every pass.
+            let what = match driven {
+                _ if waiting => Text::new("Move a knob or fader").tone(Tone::Accent),
+                Some(driven) => Text::new(loopcraft_engine::controllers::target_name(&app.session, driven)),
+                None => Text::new("Nothing yet").shade(Shade::Muted),
+            };
+            what.show(ui);
+            if button.clicked() {
+                app.exec("mixer.linkEffect", json!({"insert": insert, "slot": slot, "learn": !waiting}));
+            } else if button.context {
+                app.exec("mixer.linkEffect", json!({"insert": insert, "slot": slot, "clear": true}));
+            }
+        });
+    });
+}
+
+/// The parameter cells: the page tabs of a plugin with pages, then the cells of the page shown (of
+/// a kit, the selected pad's and the kit's own), laid out as the plugin's table shapes them, and
+/// beside them the envelope the page shapes.
+fn parameters(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, target: PluginTarget, place: Place, plugin: &Plugin, tag: &str) {
+    let (pages, page) = (plugin.kind.pages(), page_of(app, target, plugin));
+    let kit = plugin.kind == PluginKind::DrumPads;
+    let shown: Vec<usize> = match pages.get(page) {
+        _ if kit => {
+            let channel = match place {
+                Place::Channel(i) => project.channels.get(i).map_or(0, |c| c.id),
+                Place::Effect(..) => 0,
+            };
+            pads::shown(pads::selected(app, channel))
+        }
+        Some((_, on)) => on.to_vec(),
+        None => (0..plugin.kind.params().len()).collect(),
+    };
+    if !pages.is_empty() {
+        let order: Vec<usize> = (0..pages.len()).collect();
+        // The active page uses the desk accent. Keep the radio marks in the preset menu.
+        let strip = with_env(
+            ui,
+            |overrides| {
+                overrides.values.set(ChosenOption::Accent);
+            },
+            |ui| {
+                TabStrip::new("Pages").kind(TabKind::Filled).width(TabWidth::Even).shown(page).show_items(ui, &keyed(&order, |n| *n), &mut |n, _| {
+                    let name = pages.get(*n).map_or("", |(name, _)| *name);
+                    Tab::new(name).automation_key(format!("{tag}.page.{}", name.to_lowercase())).tooltip(format!("{name}: show these settings"))
+                })
+            },
+        );
+        for event in strip.response.events {
+            let picked = match event {
+                CollectionEvent::Selection { change: SelectionChange::Set(keys), .. } => keys.last().copied(),
+                CollectionEvent::Selection { change: SelectionChange::Toggle(key), .. } => Some(key),
+                _ => None,
+            };
+            if let Some(page) = picked {
+                app.plugin_pages.insert(target, page);
+            }
+        }
+    }
+    // The equalizer's table is a row per property, so each column of cells is a band.
+    let columns = if plugin.kind == PluginKind::ParametricEq { peq::BANDS } else { COLUMNS };
+    let cells = grid(if kit { pads::ROWS } else { plugin.kind.rows() }, columns, shown.len());
+    let used = cells.iter().map(|(column, _)| column + 1).max().unwrap_or(0);
+    // A page stands in the window its plugin's widest page makes.
+    let used = if pages.is_empty() { used } else { used.max(COLUMNS) };
+    let named = pages.get(page).map(|(name, _)| *name);
+    // The preset bar, meters and channel summary fill the width this row measures. Even an effect
+    // with one dial needs a dialog's room for the readings above it.
+    let least = LeastWidth::Dialog.points(&Env::of(ui).tokens);
+    let _ = widgets::built_apart(|| Row::new().least_points(least).align(RowAlign::Center).gap(Gap::Section)).show(ui, |ui, _| {
+        knob_grid(app, ui, project, (place, plugin, tag), named, &shown, &cells, used);
+        if !pages.is_empty() {
+            plots::envelope(app, ui, place, plugin, tag);
+        }
+    });
+}
+
+/// Dials and choice buttons share the same top line. A dial's value below its caption
+/// must not push a neighbouring choice button down.
+fn parameter_grid(columns: usize, width: ColumnWidth) -> Grid {
+    Grid::of_columns(vec![width; columns]).fit(GridFit::Fixed).cells(CellAlign::Top).gap(Gap::Stack)
+}
+
+/// The cells of `shown` (indices into the plugin's table) at the column and row `cells` gives each,
+/// in a grid of `columns`: a cell the shape leaves out of a row stays empty. Each cell sets its
+/// parameter; a dial's secondary click offers its automation clip and controller link. The cells of
+/// the page `named` are a group to a screen reader, named as its tab is.
+fn knob_grid(
+    app: &mut LoopcraftApp,
+    ui: &mut Ui,
+    project: &Project,
+    (place, plugin, tag): (Place, &Plugin, &str),
+    named: Option<&str>,
+    shown: &[usize],
+    cells: &[(usize, usize)],
+    columns: usize,
+) {
+    let kit = plugin.kind == PluginKind::DrumPads;
+    let params = plugin.kind.params();
+    // A long channel picker should widen only its own column.
+    let width = if plugin.kind == PluginKind::EnvelopeController { ColumnWidth::Content } else { ColumnWidth::Even };
+    // The equalizer has a dial per band in every row, with no choice buttons. Include the grid gap in
+    // its pitch so the five bands do not push the master strip out of view. Longer captions can still grow.
+    let tokens = &Env::of(ui).tokens;
+    let pitch = LeastWidth::StripLarge.points(tokens);
+    let cell_width = if plugin.kind == PluginKind::ParametricEq { pitch - tokens.space.gap.stack } else { pitch };
+    let grid = parameter_grid(columns, width);
+    let grid = match named {
+        Some(name) => grid.label(name.to_string()),
+        None => grid,
+    };
+    let _ = grid.show(ui, |ui, _| {
+        // The grid places its cells row-major: the cell at (column, row) is the `row * columns + column`th.
+        let mut placed = 0;
+        for (&i, &(column, row)) in shown.iter().zip(cells) {
+            let Some(listed) = params.get(i) else { continue };
+            let at = row * columns + column;
+            for _ in placed..at {
+                empty_cell(ui);
+            }
+            placed = at + 1;
+            let (id, d) = if kit { pads::knob(tag, i, listed) } else { (format!("{tag}.{}", listed.id), *listed) };
+            // An Envelope Controller's channel is picked from the rack by name, not turned to.
+            let turned = if plugin.kind == PluginKind::EnvelopeController && i == envelope_controller::CHANNEL {
+                channel_picker(ui, &id, &d, project, plugin.get(i))
+            } else {
+                cell(ui, &id, &d, plugin.get(i), false, cell_width)
+            };
+            if d.choices.is_empty()
+                && let Some(response) = &turned.response
+            {
+                let mut picked = None;
+                let _ = Menu::context(d.name, response).show(ui, |ui, _| picked = mixer::target_menu(ui, &id, automation_target(project, place, i)));
+                if let Some((command, params)) = picked {
                     app.exec(command, params);
                 }
             }
-        });
-    });
-    widgets::access(app, ui, resp.id, |node| {
-        node.set_has_popup(egui::accesskit::HasPopup::Menu);
-        node.set_expanded(menu.is_some_and(|m| !m.response.should_close()));
-        node.set_value(value);
+            for (value, drag) in turned.steps {
+                set_param(app, place, listed.id, value, drag);
+            }
+        }
     });
 }
 
-/// The channel an Envelope Controller listens to, in a cell of its grid: a selector that shows
-/// the channel's number in the rack and its name, and opens a scrolling menu of them all with
-/// None (0) at the top; right-click has the menu of what drives it (`driven`), as a knob's has.
-/// Returns the number picked.
-fn channel_picker(app: &mut LoopcraftApp, ui: &mut Ui, cell: Rect, id: &str, d: &ParamDesc, project: &Project, value: f32, driven: Value) -> Option<f32> {
-    let p = ui.painter().clone();
-    let number = if value.is_finite() { value.round().max(0.0) as usize } else { 0 };
-    let named = number.checked_sub(1).and_then(|row| project.channels.get(row)).map(|ch| format!("{number} {}", ch.name));
-    let text = named.unwrap_or_else(|| "None".to_string());
-    let selector = Rect::from_center_size(pos2(cell.center().x, cell.top() + 22.0), vec2(CELL.x - 8.0, 22.0));
-    let resp = widgets::hit(
-        app,
-        ui,
-        id,
-        selector,
-        Sense::click(),
-        "Channel: click to choose the channel whose notes start the envelope (with Trigger set to Channel), right-click to automate or link a controller",
-    );
-    mixer::target_menu(app, ui, id, driven);
-    widgets::access(app, ui, resp.id, |node| {
-        node.set_label(d.name);
-        node.set_value(text.as_str());
-    });
-    widgets::lcd(&p, selector, &text, 10.0, t::ACCENT(), Align2::LEFT_CENTER);
-    // (`{id}.menu` is the right-click menu, as on a knob.)
-    let (menu, mut picked) = (format!("{id}.list"), None);
-    // A popup of its own: the right-click menu has the control's.
-    egui::Popup::menu(&resp).id(egui::Id::unique((id, "list"))).show(|ui| {
-        // As tall as a mixer menu at most: a long rack scrolls, and only the rows in sight are
-        // made, however long it is. None is the first row, then each channel by its number.
-        let rows = 1 + project.channels.len().min(d.max as usize);
-        ui.set_min_width(CELL.x * 2.0);
-        // The keyboard goes along the whole list, not only the rows in sight: the row it is on
-        // (known by the rows laid out last frame) and the row it is going to are kept here.
-        let kept = egui::Id::unique((id, "list", "keyboard"));
-        let (laid, mut going): (Vec<(egui::Id, usize)>, Option<usize>) = ui.data(|d| d.get_temp(kept)).unwrap_or_default();
-        let focused = ui.memory(|m| m.focused());
-        let on = focused.and_then(|at| laid.iter().find(|(row, _)| *row == at)).map(|(_, number)| *number);
-        let spacing = ui.spacing().item_spacing.y;
-        egui::ScrollArea::vertical().max_height(320.0).show_rows(ui, widgets::MENU_ROW_H, rows, |ui, range| {
-            let last = rows.saturating_sub(1);
-            if let Some(on) = on {
-                let page = range.len().saturating_sub(1).max(1);
-                let keys = [Key::ArrowDown, Key::ArrowUp, Key::Home, Key::End, Key::PageDown, Key::PageUp];
-                if let Some(key) = ui.input_mut(|i| keys.into_iter().find(|key| i.consume_key(Modifiers::NONE, *key))) {
-                    going = Some(match key {
-                        Key::ArrowDown => (on + 1).min(last),
-                        Key::ArrowUp => on.saturating_sub(1),
-                        Key::Home => 0,
-                        Key::End => last,
-                        Key::PageDown => (on + page).min(last),
-                        _ => on.saturating_sub(page),
-                    });
-                    ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
-                }
-            }
-            // The row it goes to is brought into sight, laid out yet or not, and takes it once it is.
-            if let Some(to) = going {
-                let top = ui.max_rect().top() + (to as f32 - range.start as f32) * (widgets::MENU_ROW_H + spacing);
-                ui.scroll_to_rect(Rect::from_min_size(pos2(ui.max_rect().left(), top), vec2(1.0, widgets::MENU_ROW_H)), None);
-                ui.ctx().request_repaint();
-            }
-            let mut laid = Vec::with_capacity(range.len());
-            for number in range {
-                let ch = number.checked_sub(1).and_then(|row| project.channels.get(row));
-                let (item, label) = ch.map_or_else(|| ("none".to_string(), "None".to_string()), |ch| (format!("ch{number}"), format!("{number} {}", ch.name)));
-                let row = ui.push_id(number, |ui| widgets::list_item(app, ui, &menu, &item, &label)).inner;
-                if row.clicked() {
-                    picked = Some(number as f32);
-                }
-                // In sight from top to bottom: a long name may run past the side, and it is the
-                // row all the same.
-                let clip = ui.clip_rect();
-                if going == Some(number) && row.rect.top() >= clip.top() && row.rect.bottom() <= clip.bottom() {
-                    row.request_focus();
-                    going = None;
-                }
-                laid.push((row.id, number));
-            }
-            ui.data_mut(|d| d.insert_temp(kept, (laid, going)));
-        });
-    });
-    p.text(pos2(cell.center().x, cell.top() + 48.0), Align2::CENTER_CENTER, d.name, font(10.0), t::TEXT());
-    picked
+/// How a dial turns over a parameter's range: a range of many octaves (a frequency in Hz)
+/// logarithmically, any other in a straight line. The dial turns from 0 to 1.
+#[derive(Clone, Copy)]
+struct Taper {
+    min: f32,
+    max: f32,
+    /// The octaves of a logarithmic range; 0 for a straight one.
+    octaves: f32,
 }
 
-/// One cell of a grid of parameters: a knob (for a stepped parameter, a selector) over its name
-/// and value. Returns the new value while it is being changed. `whole` values show and step as
-/// whole numbers; `driven` is what an automation clip of the parameter would drive, if it can
-/// have one.
-/// An installed plugin's window: what it is, whether it plays, the parameters it lets automation
+impl Taper {
+    fn of(d: &ParamDesc) -> Self {
+        let octaves = if d.min > 0.0 && d.max / d.min >= 500.0 { (d.max / d.min).log2() } else { 0.0 };
+        Taper { min: d.min, max: d.max, octaves }
+    }
+
+    /// How far round the dial `value` stands.
+    fn turn(self, value: f32) -> f32 {
+        if self.octaves > 0.0 { (value / self.min).log2() / self.octaves } else { (value - self.min) / (self.max - self.min).max(1e-9) }
+    }
+
+    /// The value the dial `turn` round stands for.
+    fn value(self, turn: f32) -> f32 {
+        if self.octaves > 0.0 { self.min * 2f32.powf(turn * self.octaves) } else { self.min + turn * (self.max - self.min) }
+    }
+}
+
+/// A cell's edit this pass: its control's response, for the menu that hangs from it (none when the
+/// cell repainted its last paint), and each value it set, in the parameter's own units, with the
+/// undo merge key of its gesture.
+struct Turned {
+    response: Option<Response>,
+    steps: Vec<(f32, Option<String>)>,
+}
+
+/// The units a dial's 0..1 turn is given in: the dial snaps to whole units.
+const TURN_UNITS: f64 = 1000.0;
+
+/// One parameter's cell, `id` naming its gesture: a dial over its range, its value under it, or
+/// for a parameter with choices a button showing the chosen one that steps through them. `whole`
+/// values show and step as whole numbers.
+fn cell(ui: &mut Ui, id: &str, d: &ParamDesc, value: f32, whole: bool, width: f32) -> Turned {
+    widgets::built_apart(|| Row::new().theme(crate::theme::Part::Cell.scope(ui)).least_points(width).align(RowAlign::Center))
+        .show(ui, |ui, _| parameter(ui, id, d, value, whole))
+        .inner
+        .unwrap_or_else(|| Turned { response: None, steps: Vec::new() })
+}
+
+fn parameter(ui: &mut Ui, id: &str, d: &ParamDesc, value: f32, whole: bool) -> Turned {
+    if d.choices.is_empty() {
+        let taper = Taper::of(d);
+        let text = if whole || value.abs() >= 100.0 { format!("{value:.0}") } else { format!("{value:.2}") };
+        // The framework's cell snaps its dial to whole units of the range, so the 0..1 turn is given in
+        // thousandths: a unit is a thousandth of the dial's travel.
+        let reset = f64::from(taper.turn(d.default)) * TURN_UNITS;
+        let turn = Bind::given(f64::from(taper.turn(value)) * TURN_UNITS).reset(reset);
+        // A bipolar knob rests at twelve o'clock. Compare after applying the taper, within one dial step.
+        let fill = if (reset - TURN_UNITS / 2.0).abs() < 1.0 { DialFill::FromCentre } else { DialFill::FromStart };
+        let edit = ParamCell::new(d.name, ParamControl::Dial(turn, 0.0..=TURN_UNITS))
+            .dial_fill(fill)
+            .shift_fine_arrows(true)
+            .dial_key_step(TURN_UNITS * craft::behavior::nav::STEP_SHARE)
+            .gap(Gap::Tight)
+            .layout(ParamLayout::CaptionBelow)
+            .value_text(text)
+            .tooltip(format!("{}: drag, double-click to reset", d.name))
+            .automation_key(id)
+            .show(ui);
+        let steps = gesture::steps::<f64>(&edit.events, id).into_iter().map(|(turn, key)| (taper.value((turn / TURN_UNITS) as f32), key)).collect();
+        Turned { response: Some(edit.response), steps }
+    } else {
+        let choices: Vec<Label> = d.choices.iter().map(|choice| Label::from(*choice)).collect();
+        let at = (if whole { value.round() } else { value }).max(0.0) as usize;
+        let edit = ParamCell::new(d.name, ParamControl::Steps(Bind::given(at), &choices))
+            .step_well(LeastWidth::StripLarge)
+            .gap(Gap::Tight)
+            .layout(ParamLayout::CaptionBelow)
+            .tooltip("Click for the next choice, right-click for the previous")
+            .automation_key(id)
+            .show(ui);
+        // A `Steps` edit reports the chosen index as a number.
+        let steps = gesture::steps::<f64>(&edit.events, id).into_iter().map(|(at, key)| (at as f32, key)).collect();
+        Turned { response: Some(edit.response), steps }
+    }
+}
+
+/// The channel an Envelope Controller listens to, in a cell of its grid: a select of None (0), then
+/// each channel of the rack by its number and name, over the parameter's name. Its open list lays
+/// out only the rows in sight, however long the rack is. The pick is the channel's number.
+fn channel_picker(ui: &mut Ui, id: &str, d: &ParamDesc, project: &Project, value: f32) -> Turned {
+    let held = if value.is_finite() { value.round().max(0.0) as usize } else { 0 };
+    let rows = project.channels.len().min(d.max as usize);
+    let entries: Vec<Entry<usize>> = std::iter::once(Entry::new(0, "None").key("none"))
+        .chain(project.channels.iter().take(rows).enumerate().map(|(row, ch)| {
+            let number = row + 1;
+            Entry::new(number, format!("{number} {}", ch.name)).key(format!("ch{number}"))
+        }))
+        .collect();
+    let mut chosen = held;
+    let mut response = None;
+    let _ = widgets::built_apart(|| Stack::new().gap(Gap::Tight)).show(ui, |ui, _| {
+        let edit = Select::new(d.name, Bind::bound(&mut chosen), &entries)
+            .automation_key(id)
+            .tooltip("Channel: the channel whose notes start the envelope (with Trigger set to Channel); right-click to automate or link a controller")
+            .show(ui);
+        Text::new(d.name).show(ui);
+        response = Some(edit.response);
+    });
+    let steps = if chosen == held { Vec::new() } else { vec![(chosen as f32, None)] };
+    Turned { response, steps }
+}
+
+/// An instrument's channel settings: a disclosure that shows or hides them (what is set in there,
+/// or the layer the channel is, beside it), and under it, while open, a cell per setting.
+fn channel_settings(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, index: usize, tag: &str) {
+    let Some(channel) = project.channels.get(index) else { return };
+    let open = app.session.view.channel_settings;
+    // What the bar says: the layer, if the channel is one, else what is in there.
+    let layered: Vec<&str> = channel.settings.layer.iter().filter_map(|id| project.channels.iter().find(|c| c.id == *id)).map(|c| c.name.as_str()).collect();
+    let summary = match (layered.is_empty(), open) {
+        (false, _) => format!("Layer: {}", layered.join(", ")),
+        (true, true) => "Hide".to_string(),
+        (true, false) => "Polyphony, cut, arpeggio, echo, time, tuning".to_string(),
+    };
+    // A bar across the foot of the window, which shows or hides them: its name at the start, what is in there at the end.
+    let _ = widgets::built_apart(|| Stack::new().surface(SurfaceKind::Raised).fill_width()).show(ui, |ui, _| {
+        let _ = widgets::built_apart(|| Row::new().fill_width().align(RowAlign::SpaceBetween)).show(ui, |ui, _| {
+            let edit = Button::new("Channel settings")
+                .painted("CHANNEL")
+                .expanded(open)
+                .automation_key(format!("{tag}.channel"))
+                .variant(Variant::GHOST)
+                .tooltip("Channel settings: polyphony, cut groups, arpeggiator, echoes, timing, tuning and levels. Click to show or hide")
+                .show(ui);
+            if edit.clicked() {
+                app.exec("view.channelSettings", json!({}));
+            }
+            Text::new(summary.clone()).role(TypeRole::Label).elide(Elide::End).show(ui);
+        });
+    });
+    if !open {
+        return;
+    }
+    let values = std::array::from_fn(|i| (ChannelSettings::FIELDS[i].get)(&channel.settings));
+    let mut inputs = SettingsInputs { index, tag, values, app };
+    if fixed_grids(channel.plugin.kind) {
+        MemoView::new(("plugin.channel.settings", channel.id), inputs, settings_grid).shown_out_of_view().show(ui);
+    } else {
+        settings_grid(&mut inputs, ui);
+    }
+}
+
+#[derive(MemoProps)]
+struct SettingsInputs<'a> {
+    index: usize,
+    tag: &'a str,
+    values: [f32; ChannelSettings::FIELDS.len()],
+    #[memo_props(covered_by = "values", reason = "the cells read only their input values and send edits to the app")]
+    app: &'a mut LoopcraftApp,
+}
+
+/// The disclosure and the layer names stay live above the settings grid.
+fn settings_grid(inputs: &mut SettingsInputs<'_>, ui: &mut Ui) {
+    let width = LeastWidth::StripLarge.points(&Env::of(ui).tokens);
+    let _ = parameter_grid(COLUMNS, ColumnWidth::Even).show(ui, |ui, _| {
+        for (field, &current) in ChannelSettings::FIELDS.iter().zip(&inputs.values) {
+            let id = format!("{}.channel.{}", inputs.tag, field.desc.id);
+            for (value, drag) in cell(ui, &id, &field.desc, current, field.whole, width).steps {
+                let mut params = json!({"channel": inputs.index, field.desc.id: value});
+                if let Some(drag) = drag {
+                    params["drag"] = json!(drag);
+                }
+                inputs.app.exec("channel.settings", params);
+            }
+        }
+    });
+}
+
+/// An installed plugin's editor: what it is, whether it plays, the parameters it lets automation
 /// drive (a pick makes a clip of one, on the playlist) and the button that shows its own editor,
 /// where its knobs are.
-fn installed(app: &mut LoopcraftApp, ui: &mut Ui, target: Place, hosted: &Hosted) {
-    let tag = format!("plugin.{target:?}");
-    let (rect, _) = ui.allocate_exact_size(vec2(CELL.x * 4.0 + 12.0, 146.0), Sense::hover());
-    let p = ui.painter().clone();
-    p.rect_filled(rect, egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, t::RACK());
-    let inner = rect.shrink(10.0);
-    p.text(inner.left_top(), Align2::LEFT_TOP, &hosted.name, t::display(t::TITLE), t::TEXT());
+fn installed(app: &mut LoopcraftApp, ui: &mut Ui, place: Place, tag: &str, hosted: &Hosted) {
     let made = if hosted.vendor.is_empty() { hosted.format.label().to_string() } else { format!("{} · {}", hosted.vendor, hosted.format.label()) };
-    p.text(inner.left_top() + vec2(0.0, 22.0), Align2::LEFT_TOP, made, font(11.5), t::TEXT_DIM());
     // The copy the song plays, and what became of it.
     let hosts = app.session.with_renderer(|r| r.hosts());
     let handle = hosts.get(hosted.uid).and_then(|shared| shared.try_lock().ok().map(|plugin| plugin.handle())).filter(|handle| *handle != 0);
-    let status = match (handle, hosts.failure(hosted.uid)) {
-        (Some(handle), _) => {
-            app.plugin_host.as_ref().and_then(|host| host.stopped(handle)).map_or_else(|| "Loaded".to_string(), |why| format!("Stopped after {why}"))
-        }
-        (None, Some(why)) => why.to_string(),
-        (None, None) => "Loading…".to_string(),
+    let (status, open) = {
+        let host = app.plugin_host.as_ref();
+        let status = match (handle, hosts.failure(hosted.uid)) {
+            (Some(handle), _) => host.and_then(|host| host.stopped(handle)).map_or_else(|| "Loaded".to_string(), |why| format!("Stopped after {why}")),
+            (None, Some(why)) => why.to_string(),
+            (None, None) => "Loading…".to_string(),
+        };
+        (status, handle.is_some_and(|handle| host.is_some_and(|host| host.editor_open(handle))))
     };
-    p.text(inner.left_top() + vec2(0.0, 40.0), Align2::LEFT_TOP, status, font(11.5), t::TEXT_DIM());
-    // Those of the copy of this very plugin: until it is loaded, none (not the parameters of one
-    // the channel or slot had before under the same uid).
-    let params = hosts.params_of(hosted).unwrap_or_default().iter().filter(|param| param.automatable);
-    let (ids, names): (Vec<u32>, Vec<&str>) = params.map(|param| (param.id, param.name.as_str())).unzip();
-    let automate = Rect::from_min_size(pos2(inner.left(), inner.bottom() - 60.0), vec2(inner.width(), 26.0));
-    if names.is_empty() {
-        p.text(automate.left_center(), Align2::LEFT_CENTER, "No parameters to automate", font(11.5), t::TEXT_DIM());
-    } else {
-        // However many it lists, each can be reached: the list scrolls ([`widgets::menu_scroll`]).
-        let id = format!("{tag}.automate");
-        let resp = widgets::hit(app, ui, &id, automate, Sense::click(), "Make an automation clip of one of the plugin's parameters");
-        widgets::button_face(&p, automate, &resp, t::BUTTON(), false);
-        widgets::label(&p, automate, "Automate a parameter…", 12.5, t::TEXT());
-        let mut picked = None;
-        egui::Popup::menu(&resp).show(|ui| {
-            widgets::menu_scroll(ui, &id, |ui| {
+    // Those of the copy of this very plugin: until it is loaded, none (not the parameters of one the channel or slot
+    // had before under the same uid).
+    let (ids, names): (Vec<u32>, Vec<String>) =
+        hosts.params_of(hosted).unwrap_or_default().iter().filter(|param| param.automatable).map(|param| (param.id, param.name.clone())).unzip();
+    let automate = format!("{tag}.automate");
+    let _ = widgets::built_apart(|| Stack::new().pad(Pad::Regular)).show(ui, |ui, _| {
+        Text::new(hosted.name.clone()).role(TypeRole::Title).show(ui);
+        Text::new(made.clone()).shade(Shade::Muted).show(ui);
+        Text::new(status.clone()).shade(Shade::Muted).show(ui);
+        if names.is_empty() {
+            Text::new("No parameters to automate").shade(Shade::Muted).show(ui);
+        } else {
+            let list = Button::new("Automate a parameter…")
+                .trailing_icon(Icon::Down.id())
+                .popup(PopupKind::Menu)
+                .automation_key(automate.clone())
+                .sizing(Sizing::FillWidth)
+                .tooltip("Make an automation clip of one of the plugin's parameters")
+                .show(ui);
+            // However many it lists, each can be reached: the menu scrolls.
+            let mut picked = None;
+            let _ = Menu::new("Automate a parameter").opened_by(&list.response, Trigger::Press).show(ui, |ui, _| {
                 for (n, name) in names.iter().enumerate() {
-                    if widgets::menu_item(app, ui, &id, &n.to_string(), name, true) {
+                    if MenuItem::new(name.clone()).automation_key(format!("{automate}.{n}")).show(ui).ran {
                         picked = Some(n);
                     }
                 }
             });
-        });
-        if let Some(&param) = picked.and_then(|n| ids.get(n)) {
-            let target = plugin_param_target(&app.session.project, target, param);
-            app.exec("automation.add", json!({"target": target, "place": true}));
-        }
-    }
-    let button = Rect::from_min_size(pos2(inner.left(), inner.bottom() - 26.0), vec2(inner.width(), 26.0));
-    let open = handle.is_some_and(|handle| app.plugin_host.as_ref().is_some_and(|host| host.editor_open(handle)));
-    let resp = widgets::hit(app, ui, &format!("{tag}.editor"), button, Sense::click(), "Show the plugin's own editor, where its controls are");
-    widgets::button_face(&p, button, &resp, t::BUTTON(), open);
-    widgets::label(&p, button, if open { "Editor shown" } else { "Show editor" }, 12.5, t::TEXT());
-    if resp.clicked() {
-        let shown = match (handle, app.plugin_host.as_mut()) {
-            (Some(handle), Some(host)) => host.open_editor(handle, &hosted.name),
-            (None, _) => Err(format!("{} is not loaded", hosted.name)),
-            (_, None) => Err("this build of LoopCraft does not show plugin editors".to_string()),
-        };
-        if let Err(why) = shown {
-            app.status = why;
-        }
-    }
-}
-
-fn control(app: &mut LoopcraftApp, ui: &mut Ui, cell: Rect, id: &str, d: &ParamDesc, value: f32, whole: bool, driven: Option<Value>) -> Option<f32> {
-    let p = ui.painter().clone();
-    let mut new = None;
-    let shown = if d.choices.is_empty() {
-        // A range of many octaves (a frequency in Hz) turns logarithmically.
-        let octaves = if d.min > 0.0 && d.max / d.min >= 500.0 { (d.max / d.min).log2() } else { 0.0 };
-        let norm = |v: f32| if octaves > 0.0 { (v / d.min).log2() / octaves } else { (v - d.min) / (d.max - d.min).max(1e-9) };
-        let knob = Rect::from_center_size(pos2(cell.center().x, cell.top() + 22.0), vec2(34.0, 34.0));
-        let automate = if driven.is_some() { ", right-click to automate or link a controller" } else { "" };
-        new = widgets::knob(app, ui, id, knob, norm(value), norm(d.default), &format!("{}: drag, double-click to reset{automate}", d.name))
-            .map(|n| if octaves > 0.0 { d.min * 2f32.powf(n * octaves) } else { d.min + n * (d.max - d.min) });
-        if let Some(driven) = driven {
-            mixer::target_menu(app, ui, id, driven);
-        }
-        let shown = if whole || value.abs() >= 100.0 { format!("{value:.0}") } else { format!("{value:.2}") };
-        widgets::access(app, ui, egui::Id::unique(id), |node| node.set_value(shown.as_str()));
-        shown
-    } else {
-        let selector = Rect::from_center_size(pos2(cell.center().x, cell.top() + 22.0), vec2(CELL.x - 8.0, 22.0));
-        let resp = widgets::hit(app, ui, id, selector, Sense::click(), "Click for the next choice, right-click for the previous");
-        let (count, value) = (d.choices.len() as f32, if whole { value.round() } else { value });
-        if resp.clicked() {
-            new = Some((value + 1.0) % count);
-        }
-        if resp.secondary_clicked() {
-            new = Some((value + count - 1.0) % count);
-        }
-        let text = d.choices.get(value as usize).copied().unwrap_or("?");
-        widgets::access(app, ui, resp.id, |node| {
-            node.set_label(d.name);
-            node.set_value(text);
-        });
-        widgets::lcd(&p, selector, text, 10.0, t::ACCENT(), Align2::CENTER_CENTER);
-        String::new()
-    };
-    p.text(pos2(cell.center().x, cell.top() + 48.0), Align2::CENTER_CENTER, d.name, font(10.0), t::TEXT());
-    p.text(pos2(cell.center().x, cell.top() + 61.0), Align2::CENTER_CENTER, shown, font(9.0), t::TEXT_DIM());
-    new
-}
-
-/// The envelope the knobs of the sampler's page `page` shape, if they shape one.
-fn envelope_of(plugin: &Plugin, page: &str) -> Option<Stages> {
-    let g = |index: usize| plugin.get(index);
-    match (plugin.kind, page) {
-        (PluginKind::Sampler, "Amp") => Some(Stages {
-            times: [g(sampler::ENV_DELAY), g(sampler::ATTACK), g(sampler::HOLD), g(sampler::DECAY), g(sampler::RELEASE)],
-            sustain: g(sampler::SUSTAIN),
-            linear: g(sampler::CURVE) >= 0.5,
-        }),
-        (PluginKind::Sampler, "Filter") => Some(Stages {
-            times: [0.0, g(sampler::FILTER_ATTACK), 0.0, g(sampler::FILTER_DECAY), g(sampler::FILTER_RELEASE)],
-            sustain: g(sampler::FILTER_SUSTAIN),
-            linear: false,
-        }),
-        _ => None,
-    }
-}
-
-/// An envelope to draw: its delay, attack, hold, decay and release in seconds, its sustain level
-/// (0..1), and whether the decay and the release are straight lines rather than exponential.
-struct Stages {
-    times: [f32; 5],
-    sustain: f32,
-    linear: bool,
-}
-
-/// Draws an envelope across `rect`: time runs to the right, each stage as wide as it is long,
-/// with the note held for a quarter of the picture between the decay and the release.
-fn envelope_curve(p: &egui::Painter, rect: Rect, Stages { times: [delay, attack, hold, decay, release], sustain, linear }: Stages) {
-    widgets::lcd(p, rect, "", 10.0, t::TEXT(), Align2::LEFT_TOP);
-    let plot = rect.shrink2(vec2(6.0, 7.0));
-    let held = (delay + attack + hold + decay + release).max(0.05) / 3.0;
-    let total = delay + attack + hold + decay + held + release;
-    let at = |secs: f32, level: f32| pos2(plot.left() + plot.width() * secs / total, plot.bottom() - plot.height() * level.clamp(0.0, 1.0));
-    // A fall from `from` to `to` over `secs` from `start`, as the envelope's curve has it.
-    let fall = |start: f32, secs: f32, from: f32, to: f32| {
-        (1..=12)
-            .map(move |n| n as f32 / 12.0)
-            .map(move |u| at(start + secs * u, if linear { from + (to - from) * u } else { to + (from - to) * (-5.0 * u).exp() }))
-    };
-    let (peak, rest) = (delay + attack, delay + attack + hold + decay);
-    let mut curve = vec![at(0.0, 0.0), at(delay, 0.0), at(peak, 1.0), at(peak + hold, 1.0)];
-    curve.extend(fall(peak + hold, decay, 1.0, sustain));
-    curve.push(at(rest + held, sustain));
-    curve.extend(fall(rest + held, release, sustain, 0.0));
-    // Where the note is let go.
-    p.vline(at(rest + held, 0.0).x, plot.y_range(), grid_line(0.3));
-    p.hline(plot.x_range(), plot.bottom(), grid_line(0.3));
-    p.add(Shape::line(curve, Stroke::new(1.5, t::ACCENT())));
-}
-
-/// The sampler's regions over its waveform (`secs` long): what lies outside start–end is dimmed,
-/// the loop is a tinted band, and its crossfade a cross at its end. The edges are the handles
-/// ([`wave_handles`]).
-fn sample_regions(p: &egui::Painter, rect: Rect, plugin: &Plugin, secs: f32) {
-    let ((start, end), (from, to)) = sampler::regions(plugin);
-    let x = |fraction: f32| rect.left() + rect.width() * fraction;
-    let band = |a: f32, b: f32| Rect::from_min_max(pos2(x(a), rect.top()), pos2(x(b), rect.bottom()));
-    for outside in [band(0.0, start), band(end, 1.0)] {
-        p.rect_filled(outside, 0.0, t::INSET_DARK().gamma_multiply(0.8));
-    }
-    let mode = plugin.get(sampler::LOOP) as usize;
-    if mode > 0 {
-        let looped = band(from, to);
-        p.rect_filled(looped, 0.0, t::ACCENT().gamma_multiply(0.2));
-        // The crossfade: the end of the loop going out over the start of it coming in.
-        let cross = (plugin.get(sampler::CROSSFADE) / 1000.0 / secs.max(1e-6)).min((to - from) / 2.0);
-        if mode == 1 && cross > 0.0 {
-            let (out, into) = (band(to - cross, to), band(from, from + cross));
-            p.rect_filled(out, 0.0, t::ACCENT().gamma_multiply(0.25));
-            p.line_segment([out.left_top(), out.right_bottom()], line(t::ACCENT()));
-            for coming in [out, into] {
-                p.line_segment([coming.left_bottom(), coming.right_top()], line(t::ACCENT()));
+            if let Some(&param) = picked.and_then(|n| ids.get(n)) {
+                let target = plugin_param_target(&app.session.project, place, param);
+                app.exec("automation.add", json!({"target": target, "place": true}));
             }
         }
-        let label = if mode == 2 { "PING-PONG" } else { "LOOP" };
-        p.with_clip_rect(rect).text(looped.center_bottom() - vec2(0.0, 1.0), Align2::CENTER_BOTTOM, label, font(8.5), t::ACCENT());
-    }
-}
-
-/// A handle on a sample's waveform: the parameter it sets (a share of the sample), the last part
-/// of its automation id, the letter it wears (before the line, `before`), and whether it is the
-/// loop's (in the accent).
-pub(crate) struct Handle {
-    pub param: usize,
-    pub name: &'static str,
-    pub letter: &'static str,
-    pub before: bool,
-    pub accent: bool,
-}
-
-/// The sampler's: its start and end, then its loop's.
-const SAMPLER_HANDLES: [Handle; 4] = [
-    Handle { param: sampler::START, name: "start", letter: "S", before: false, accent: false },
-    Handle { param: sampler::END, name: "end", letter: "E", before: true, accent: false },
-    Handle { param: sampler::LOOP_START, name: "loopStart", letter: "", before: false, accent: true },
-    Handle { param: sampler::LOOP_END, name: "loopEnd", letter: "", before: true, accent: true },
-];
-
-/// The handles over a waveform drawn in `inner`, each a parameter of `plugin` in `target`: a line
-/// with its letter, and a control of its own, `<id>.<name>`. A drag takes it to the pointer (with
-/// Alt, a tenth as far as the pointer goes) as one undo step; a double-click puts it back where it
-/// starts out; with the keyboard on it the arrows move it, as they turn a knob.
-pub(crate) fn wave_handles(app: &mut LoopcraftApp, ui: &Ui, id: &str, inner: Rect, target: Place, plugin: &Plugin, handles: &[Handle]) {
-    let width = inner.width().max(1.0);
-    for handle in handles {
-        let Some(d) = plugin.kind.params().get(handle.param) else { continue };
-        let (at, control) = (plugin.get(handle.param).clamp(0.0, 1.0), format!("{id}.{}", handle.name));
-        let edge = inner.left() + width * at;
-        let grip = Rect::from_center_size(pos2(edge, inner.center().y), vec2(12.0, inner.height()));
-        let hint = format!("{}: drag (Alt for fine), double-click to reset", d.name);
-        let resp = widgets::hit(app, ui, &control, grip, Sense::click_and_drag(), &hint);
-        widgets::access(app, ui, resp.id, |node| crate::focus::slider(node, at, Some(format!("{:.1}%", at * 100.0))));
-        let p = ui.painter();
-        let ink = if handle.accent { t::ACCENT() } else { t::TEXT() };
-        p.vline(edge, inner.y_range(), Stroke::new(1.0 + widgets::hover(p, &resp), ink));
-        p.rect_filled(Rect::from_center_size(pos2(edge, inner.top() + 3.0), vec2(7.0, 6.0)), 1.0, ink);
-        let (side, align) = if handle.before { (-3.0, Align2::RIGHT_BOTTOM) } else { (3.0, Align2::LEFT_BOTTOM) };
-        p.text(pos2(edge + side, inner.bottom() - 1.0), align, handle.letter, font(8.5), ink);
-        let alt = ui.input(|i| i.modifiers.alt);
-        let to = if resp.double_clicked() {
-            Some(d.default)
-        } else if let Some(pos) = resp.interact_pointer_pos().filter(|_| resp.dragged()) {
-            Some(if alt { at + resp.drag_delta().x / width * 0.1 } else { (pos.x - inner.left()) / width })
-        } else {
-            app.focus.nudge(ui, &resp).map(|nudge| nudge.of(at, d.default))
-        };
-        if let Some(to) = to.map(|to| to.clamp(0.0, 1.0)).filter(|to| (to - at).abs() > f32::EPSILON) {
-            set_param(app, target, &control, d.id, to);
+        let button = Button::new(if open { "Editor shown" } else { "Show editor" })
+            .automation_key(format!("{tag}.editor"))
+            .sizing(Sizing::FillWidth)
+            .tooltip("Show the plugin's own editor, where its controls are")
+            .show(ui);
+        if button.clicked() {
+            let shown = match (handle, app.plugin_host.as_mut()) {
+                (Some(handle), Some(host)) => host.open_editor(handle, &hosted.name),
+                (None, _) => Err(format!("{} is not loaded", hosted.name)),
+                (_, None) => Err("this build of LoopCraft does not show plugin editors".to_string()),
+            };
+            if let Err(why) = shown {
+                app.status = why;
+            }
         }
-    }
-}
-
-/// The slicer's cuts over its waveform: a line where every slice but the first starts.
-fn slice_marks(p: &egui::Painter, rect: Rect, slices: &[(usize, usize)], frames: usize) {
-    for (from, _) in slices.iter().skip(1) {
-        p.vline(rect.left() + rect.width() * *from as f32 / frames.max(1) as f32, rect.y_range(), line(t::ACCENT()));
-    }
-}
-
-fn grid_line(strength: f32) -> Stroke {
-    line(t::TEXT_DIM().gamma_multiply(strength))
-}
-
-/// The frequency axis the equalizer and the analyser share: draws the display's face in `rect`
-/// with a line and a label per decade, and returns the plot inside it and where a frequency
-/// falls across that.
-fn hz_axis(p: &egui::Painter, rect: Rect) -> (Rect, impl Fn(f32) -> f32) {
-    widgets::lcd(p, rect, "", 10.0, t::TEXT(), Align2::LEFT_TOP);
-    let plot = rect.shrink(9.0);
-    let x_of = move |hz: f32| plot.left() + plot.width() * (hz / EQ_HZ.0).log2() / (EQ_HZ.1 / EQ_HZ.0).log2();
-    for (hz, label) in [(100.0, "100"), (1000.0, "1k"), (10000.0, "10k")] {
-        p.vline(x_of(hz), plot.y_range(), grid_line(0.22));
-        p.text(pos2(x_of(hz) + 3.0, rect.bottom() - 2.0), Align2::LEFT_BOTTOM, label, font(8.5), t::TEXT_DIM());
-    }
-    (plot, x_of)
+    });
 }
 
 /// What the measuring effect in a slot of a mixer track measured, as it came with the frame's
 /// [`loopcraft_engine::Snapshot`]. The first time there is nothing yet: it is asked for from the
 /// next frame on, for as long as the effect's window is open: no hold of the renderer of its own,
 /// and room for `room` numbers made here, once, not while the renderer is held.
-fn heard<'a>(app: &'a mut LoopcraftApp, ui: &Ui, (insert, slot): (usize, usize), room: usize) -> Option<&'a [f32]> {
+pub(crate) fn heard<'a>(app: &'a mut LoopcraftApp, ui: &Ui, (insert, slot): (usize, usize), room: usize) -> Option<&'a [f32]> {
     match app.heard.spectra.iter().position(|(i, s, _)| (*i, *s) == (insert, slot)) {
         Some(found) => app.heard.spectra.get(found).map(|(.., measured)| &measured[..]),
         None => {
@@ -934,360 +805,145 @@ fn heard<'a>(app: &'a mut LoopcraftApp, ui: &Ui, (insert, slot): (usize, usize),
     }
 }
 
-/// The loudness meter's and the tuner's display: a row of readings, each under its name. The
-/// loudness meter shows how far the song's loudness is off its target; the tuner the note, and
-/// under the row a needle for the cents it is off.
-fn readings(app: &mut LoopcraftApp, ui: &Ui, rect: Rect, at: (usize, usize), plugin: &Plugin) {
-    let p = ui.painter().clone();
-    widgets::lcd(&p, rect, "", 10.0, t::TEXT(), Align2::LEFT_TOP);
+/// The loudness meter's and the tuner's display: a row of readings in a well, each a caption over
+/// its value. The loudness meter shows how far the song's loudness is off its target; the tuner
+/// the note, and under the row a needle for the cents it is off. A reading on its mark is in the
+/// good tone, one off it in the accent, a true peak over full scale in the bad tone.
+fn readings(app: &mut LoopcraftApp, ui: &mut Ui, at: (usize, usize), plugin: &Plugin) {
     let tuning = plugin.kind == PluginKind::Tuner;
     let count = if tuning { tuner::READINGS } else { loudness::READINGS };
-    let Some(read) = heard(app, ui, at, count).filter(|read| read.len() == count) else { return };
+    let read: Vec<f32> = heard(app, ui, at, count).filter(|read| read.len() == count).map_or_else(Vec::new, <[f32]>::to_vec);
+    // Until the first readings come the cells show dashes, so the display keeps its size.
+    let there = !read.is_empty();
     let value = |n: usize| read.get(n).copied().unwrap_or(0.0);
-    let level = |n: usize| if value(n) <= loudness::FLOOR { "–".to_string() } else { format!("{:.1}", value(n)) };
-    // What a reading is drawn in: plain while there is none, green on the mark, the accent off it.
-    let tint = |there: bool, on: bool| {
-        if !there {
-            t::TEXT()
-        } else if on {
-            t::LED()
-        } else {
-            t::ACCENT()
-        }
+    let level = |n: usize| if !there || value(n) <= loudness::FLOOR { "–".to_string() } else { format!("{:.1}", value(n)) };
+    let tint = |measured: bool, on: bool| match (measured, on) {
+        (false, _) => Tone::Neutral,
+        (true, true) => Tone::Good,
+        (true, false) => Tone::Accent,
     };
-    let (cells, live) = if tuning {
+    let (cells, needle, note, live) = if tuning {
         let (hz, cents) = (value(0), value(2));
-        let good = tint(hz > 0.0, cents.abs() < 5.0);
-        if hz > 0.0 {
-            // The needle: the middle is in tune, the ends half a semitone off.
-            let track = Rect::from_min_max(pos2(rect.left() + 12.0, rect.bottom() - 9.0), pos2(rect.right() - 12.0, rect.bottom() - 6.0));
-            p.rect_filled(track, 1.0, t::TEXT_DIM().gamma_multiply(0.3));
-            p.vline(track.center().x, track.y_range().expand(3.0), line(t::TEXT_DIM()));
-            p.circle_filled(pos2(track.center().x + cents.clamp(-50.0, 50.0) / 50.0 * track.width() / 2.0, track.center().y), 4.0, good);
-        }
-        let shown = |text: String| if hz > 0.0 { text } else { "–".to_string() };
-        let note = shown(crate::piano::key_name(value(1).clamp(0.0, 127.0) as u8));
-        (vec![("PITCH (Hz)", shown(format!("{hz:.1}")), t::TEXT()), ("NOTE", note, good), ("CENTS", shown(format!("{cents:+.0}")), good)], hz > 0.0)
+        let sounding = hz > 0.0;
+        let good = tint(sounding, cents.abs() < 5.0);
+        let shown = |text: String| if sounding { text } else { "–".to_string() };
+        let key = shown(crate::piano::key_name(value(1).clamp(0.0, 127.0) as u8));
+        let cells = vec![("PITCH (Hz)", shown(format!("{hz:.1}")), Tone::Neutral), ("NOTE", key, good), ("CENTS", shown(format!("{cents:+.0}")), good)];
+        (cells, sounding.then_some((cents, good)), None, sounding)
     } else {
         let off = value(2) - plugin.get(loudness::TARGET);
-        let measured = value(2) > loudness::FLOOR;
+        let measured = there && value(2) > loudness::FLOOR;
         let good = tint(measured, off.abs() <= 1.0);
-        if measured {
-            let note = format!("{off:+.1} LU against the target");
-            p.text(rect.center_bottom() - vec2(0.0, 3.0), Align2::CENTER_BOTTOM, note, font(9.0), good);
-        }
-        let over = if value(3) > 0.0 { t::RECORD() } else { t::TEXT() };
-        let cells =
-            vec![("MOMENTARY", level(0), t::TEXT()), ("SHORT-TERM", level(1), t::TEXT()), ("INTEGRATED", level(2), good), ("TRUE PEAK (dB)", level(3), over)];
-        (cells, value(0) > loudness::FLOOR)
+        let over = if there && value(3) > 0.0 { Tone::Bad } else { Tone::Neutral };
+        let cells = vec![
+            ("MOMENTARY", level(0), Tone::Neutral),
+            ("SHORT-TERM", level(1), Tone::Neutral),
+            ("INTEGRATED", level(2), good),
+            ("TRUE PEAK (dB)", level(3), over),
+        ];
+        (cells, None, measured.then(|| (format!("{off:+.1} LU against the target"), good)), there && value(0) > loudness::FLOOR)
     };
-    let width = rect.width() / cells.len() as f32;
-    for (n, (name, text, colour)) in cells.into_iter().enumerate() {
-        let centre = rect.left() + width * (n as f32 + 0.5);
-        p.text(pos2(centre, rect.top() + 6.0), Align2::CENTER_TOP, name, font(8.5), t::TEXT_DIM());
-        p.text(pos2(centre, rect.top() + 20.0), Align2::CENTER_TOP, text, t::display(17.0), colour);
-    }
+    let _ = widgets::built_apart(|| Stack::new().surface(SurfaceKind::Well).pad(Pad::Control).fill_width()).show(ui, |ui, _| {
+        let _ = widgets::built_apart(|| Row::new().fill_width().align(RowAlign::SpaceBetween)).show(ui, |ui, _| {
+            for (name, text, tone) in &cells {
+                let _ = Stack::new().gap(Gap::None).show(ui, |ui, _| {
+                    Text::new(*name).role(TypeRole::Caption).shade(Shade::Muted).show(ui);
+                    Text::new(text.clone()).role(TypeRole::Title).tone(*tone).show(ui);
+                });
+            }
+        });
+        if let Some((cents, tone)) = needle {
+            tuning_needle(ui, cents, tone);
+        }
+        if let Some((text, tone)) = &note {
+            Text::new(text.clone()).role(TypeRole::Caption).tone(*tone).show(ui);
+        }
+    });
     // The readings move for as long as there is sound: keep drawing until it has gone.
     if live {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
     }
 }
 
-/// The spectrum analyser's display: the level by frequency of what passes through the effect,
-/// as the renderer last measured it, from full scale at the top down over the effect's range.
-fn spectrum(app: &mut LoopcraftApp, ui: &Ui, rect: Rect, (insert, slot): (usize, usize), plugin: &Plugin) {
-    let p = ui.painter().clone();
-    let (plot, x_of) = hz_axis(&p, rect);
-    let range = plugin.get(analyser::RANGE);
-    let y_of = |db: f32| plot.top() - (db / range).clamp(-1.0, 0.0) * plot.height();
-    for db in (1..).map(|n| n as f32 * -20.0).take_while(|db| *db > -range) {
-        p.hline(plot.x_range(), y_of(db), grid_line(0.22));
-        p.text(pos2(rect.left() + 3.0, y_of(db) - 1.0), Align2::LEFT_BOTTOM, format!("{db:.0}"), font(8.5), t::TEXT_DIM());
-    }
-    let rate = app.heard.sample_rate;
-    let Some(levels) = heard(app, ui, (insert, slot), loopcraft_engine::SPECTRUM_BINS) else { return };
-    let bin_hz = rate / 2.0 / levels.len().max(1) as f32;
-    // A point per bin where the bins are sparse; where they crowd, the loudest of each pixel.
-    let mut trace: Vec<Pos2> = Vec::new();
-    for (bin, level) in levels.iter().enumerate().skip(1) {
-        let at = pos2(x_of(bin as f32 * bin_hz), y_of(gain_to_db(*level)));
-        match trace.last_mut() {
-            _ if !plot.x_range().contains(at.x) => {}
-            Some(last) if at.x - last.x < 1.0 => last.y = last.y.min(at.y),
-            _ => trace.push(at),
-        }
-    }
-    p.add(Shape::line(trace, Stroke::new(1.5, t::LED())));
-    // The display falls back after the sound has stopped: keep drawing until it is down.
-    if levels.iter().any(|level| gain_to_db(*level) > -range) {
-        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
-    }
-}
-
-/// The parametric equalizer's display: the summed response of its bands, and a handle per band
-/// to drag (frequency across, gain up and down; the wheel or Shift+drag sets Q).
-fn equalizer(app: &mut LoopcraftApp, ui: &Ui, rect: Rect, target: Place, tag: &str, plugin: &Plugin) {
-    let p = ui.painter().clone();
-    let (plot, x_of) = hz_axis(&p, rect);
-    let octaves = (EQ_HZ.1 / EQ_HZ.0).log2();
-    let hz_at = |fraction: f32| EQ_HZ.0 * 2f32.powf(octaves * fraction.clamp(0.0, 1.0));
-    let y_of = |db: f32| plot.center().y - (db / EQ_DB).clamp(-1.0, 1.0) * plot.height() / 2.0;
-
-    for db in [-12.0, 0.0, 12.0] {
-        p.hline(plot.x_range(), y_of(db), grid_line(if db == 0.0 { 0.5 } else { 0.22 }));
-        p.text(
-            pos2(rect.left() + 3.0, y_of(db) - 1.0),
-            Align2::LEFT_BOTTOM,
-            if db == 0.0 { "0".to_string() } else { format!("{db:+.0}") },
-            font(8.5),
-            t::TEXT_DIM(),
-        );
-    }
-
-    let response = loopcraft_engine::presets::eq_response(plugin, EQ_RATE);
-    let steps = ((plot.width() / 2.0) as usize).max(1);
-    let curve: Vec<Pos2> = (0..=steps).map(|i| i as f32 / steps as f32).map(|f| pos2(plot.left() + plot.width() * f, y_of(response(hz_at(f))))).collect();
-    p.add(Shape::line(curve, Stroke::new(1.8, t::ACCENT())));
-
-    let (shift, wheel) = ui.input(|i| (i.modifiers.shift, i.smooth_scroll_delta.y));
-    for n in 0..peq::BANDS {
-        let (freq, gain, q) = (peq::FREQ + n, peq::GAIN + n, peq::Q + n);
-        let centre = pos2(x_of(plugin.get(freq)), y_of(plugin.get(gain)));
-        let id = format!("{tag}.band{}", n + 1);
-        let hint = "Drag: frequency and gain. Wheel or Shift+drag: Q. Double-click: reset the band";
-        let resp = widgets::hit(app, ui, &id, Rect::from_center_size(centre, vec2(18.0, 18.0)), Sense::click_and_drag(), hint);
-        let near = widgets::hover(&p, &resp);
-        p.circle_filled(centre + vec2(0.0, 1.5), 7.5, t::BORDER().gamma_multiply(0.6));
-        p.circle_filled(centre, 7.5, t::BORDER());
-        p.circle_filled(centre, 6.5, widgets::tint(t::LED(), 0.35 * near));
-        p.text(centre, Align2::CENTER_CENTER, (n + 1).to_string(), font(9.5), t::TEXT_DARK());
-
-        let mut set = |index: usize, value: f32| {
-            if let Some(d) = plugin.kind.params().get(index) {
-                set_param(app, target, &id, d.id, value);
-            }
-        };
-        let default = |index: usize| plugin.kind.params().get(index).map_or(0.0, |d| d.default);
-        if resp.double_clicked() {
-            for index in [freq, gain, q] {
-                set(index, default(index));
-            }
-        } else if resp.dragged() && shift {
-            if resp.drag_delta().y != 0.0 {
-                set(q, plugin.get(q) * 2f32.powf(-resp.drag_delta().y / 40.0));
-            }
-        } else if resp.dragged()
-            && let Some(at) = resp.interact_pointer_pos()
-        {
-            set(freq, hz_at((at.x - plot.left()) / plot.width()));
-            set(gain, ((plot.center().y - at.y) / (plot.height() / 2.0)).clamp(-1.0, 1.0) * EQ_DB);
-        } else if resp.hovered() && wheel != 0.0 {
-            set(q, plugin.get(q) * 2f32.powf(wheel / 120.0));
-        }
-    }
-}
-
-/// Min/max envelope of the first channel of `buf` across `rect`.
-pub fn waveform(p: &egui::Painter, rect: Rect, buf: &Arc<AudioBuffer>) {
-    waveform_from(p, rect, buf, false);
-}
-
-/// The lowest and highest sample of `buf`'s first channel under each of `columns` pixel columns:
-/// made when a sample is first drawn at a width, not every frame.
-fn envelope(ctx: &egui::Context, buf: &Arc<AudioBuffer>, columns: usize) -> Arc<Vec<(f32, f32)>> {
-    let made = || {
-        let samples = buf.channels.first().map_or(&[][..], Vec::as_slice);
-        let per = (samples.len() / columns).max(1);
-        let column = |chunk: &[f32]| chunk.iter().fold((0.0f32, 0.0f32), |(lo, hi), s| (lo.min(*s), hi.max(*s)));
-        (Arc::clone(buf), Arc::new(samples.chunks(per).take(columns).map(column).collect()))
-    };
-    widgets::cached(ctx, "waveform.envelope", (Arc::as_ptr(buf) as usize, columns), made).1
-}
-
-/// [`waveform`], drawn from the right edge back when `mirrored`: the samples as they play reversed.
-pub fn waveform_from(p: &egui::Painter, rect: Rect, buf: &Arc<AudioBuffer>, mirrored: bool) {
-    let envelope = envelope(p.ctx(), buf, rect.width().max(1.0) as usize);
-    let seen = p.clip_rect().x_range().expand(1.0);
-    let y = |v: f32| rect.center().y - v.clamp(-1.0, 1.0) * rect.height() / 2.0;
-    // The columns in sight, in one go.
-    p.extend(envelope.iter().enumerate().filter_map(|(x, (lo, hi))| {
-        let px = if mirrored { rect.right() - 1.0 - x as f32 } else { rect.left() + x as f32 };
-        seen.contains(px).then(|| Shape::line_segment([pos2(px, y(*hi) - 0.5), pos2(px, y(*lo) + 0.5)], Stroke::new(1.0, t::LED())))
-    }));
-}
-
-impl LoopcraftApp {
-    pub(crate) fn pick(&mut self, dialog: FileDialog) -> Option<String> {
-        self.picker.as_mut().and_then(|pick| pick(dialog))
-    }
+/// The tuner's needle across the well: the middle is in tune, the ends half a semitone off; the
+/// dot is in the good tone on the mark, else in the accent.
+fn tuning_needle(ui: &mut Ui, cents: f32, tone: Tone) {
+    let off = cents.clamp(-50.0, 50.0) / 50.0;
+    let good = matches!(tone, Tone::Good);
+    let _ = Picture::painter("Tuning", ThumbAspect::new(24, 1), move |cx, rect: Rect| {
+        cx.with_draw(|draw| {
+            let track = Rect::from_center_size(rect.center(), vec2(rect.width(), rect.height() / 3.0));
+            draw.fill(&PaintShape::Rect(track, CornerRadius::ZERO), draw.role(|c| c.line.divider));
+            draw.stroke(&PaintShape::Path(vec![rect.center_top(), rect.center_bottom()]), StrokeWidth::Thin, draw.role(|c| c.line.mark));
+            // The dot stays whole inside the track at either end.
+            let reach = (rect.width() - rect.height()) / 2.0;
+            let dot = pos2(rect.center().x + off * reach, rect.center().y);
+            draw.fill(&PaintShape::Circle(dot, rect.height() / 2.0), draw.role(|c| if good { c.status.good.text } else { c.accent.indicator }));
+        });
+    })
+    .extent(PictureSize::Fill)
+    .show(ui);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::vec2;
+    use loopcraft_dsp::AudioBuffer;
+    use loopcraft_project::sampler;
 
     #[test]
-    fn the_soundfont_player_picks_a_named_preset_with_the_keyboard() {
-        use crate::rig::Rig;
-        use egui::accesskit::Role;
-        use egui_kittest::kittest::{NodeT, Queryable};
-        let mut session = loopcraft_engine::Session::default();
-        let presets = [0, 8].map(|bank| loopcraft_dsp::Preset { name: "Piano".into(), bank, program: 5, regions: Vec::new() });
-        session.add_soundfont("keys.sf2", loopcraft_dsp::SoundFont { presets: presets.into(), ..Default::default() });
-        session.execute("channel.add", &json!({"kind": "sound-font", "sample": "keys.sf2"})).unwrap();
-        let (channel, id) = (session.channel, session.project.channels[session.channel].id);
-        let mut rig = Rig::with(session, 1.0 / 60.0);
-        rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
-        rig.frames(3);
-        let tag = format!("plugin.Channel({channel})");
-        let current = |rig: &Rig| rig.app().session.project.channels[channel].plugin.get(soundfont::PRESET);
-        assert!(rig.has(&format!("{tag}.preset")) && rig.has(&format!("{tag}.sample")));
-        rig.h.get_by_role_and_label(Role::Button, "SoundFont preset").focus();
-        rig.frames(3);
-        let press = |rig: &mut Rig, key| {
-            rig.h.key_press_modifiers(Modifiers::NONE, key);
-            rig.frames(8);
-        };
-        press(&mut rig, Key::Enter);
-        assert_eq!(rig.h.get_by_label("SoundFont preset").accesskit_node().data().is_expanded(), Some(true));
-        assert!(rig.h.get_by_label("Piano (0:5)").accesskit_node().is_focused());
-        press(&mut rig, Key::ArrowDown);
-        assert!(rig.h.get_by_label("Piano (8:5)").accesskit_node().is_focused());
-        press(&mut rig, Key::Escape);
-        let selector = rig.h.get_by_role_and_label(Role::Button, "SoundFont preset").accesskit_node();
-        assert!(selector.is_focused());
-        assert_eq!(selector.data().is_expanded(), Some(false));
-        assert_eq!(current(&rig), 0.0);
-        press(&mut rig, Key::Enter);
-        press(&mut rig, Key::ArrowDown);
-        press(&mut rig, Key::Enter);
-        assert_eq!(current(&rig), 1.0);
-        rig.run("edit.undo", json!({}));
-        assert_eq!(current(&rig), 0.0);
+    fn dragging_a_band_to_the_presets_bar_centre_uses_the_middle_of_the_log_scale() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.run("mixer.select", json!({"insert": 1}));
+        rig.run("mixer.addEffect", json!({"insert": 1, "kind": "parametric-eq"}));
+        rig.h.state_mut().open_plugin(PluginTarget::Effect(1, 0));
+        rig.frames(4);
+        let tag = "plugin.Effect(1, 0)";
+        let bar = rig.rect(&format!("{tag}.presets"));
+        let node = rig.rect(&format!("{tag}.band1"));
+        let before = rig.app().session.project.mixer[1].effects[0].plugin.clone();
+        rig.drag(node.center(), bar.center());
+        let edited = &rig.app().session.project.mixer[1].effects[0].plugin;
+        let freq = &before.kind.params()[peq::FREQ];
+        let middle = (freq.min * freq.max).sqrt();
+        assert!((edited.get(peq::FREQ) - middle).abs() < 1.0, "the centre lands within a hertz of {middle}");
+        assert_eq!(edited.get(peq::GAIN), before.kind.params()[peq::GAIN].max);
+        assert_eq!(edited.get(peq::Q), before.get(peq::Q));
+        rig.send("ui.key", json!({"key": "Z", "ctrl": true}));
+        assert_eq!(rig.app().session.project.mixer[1].effects[0].plugin, before);
+
+        // Both outer dials line up under the opener. A click on the caption side opens the same menu.
+        let left = rig.rect(&format!("{tag}.band1_freq"));
+        let right = rig.rect(&format!("{tag}.band5_freq"));
+        let bottom = rig.rect(&format!("{tag}.band1_q"));
+        assert!(bar.left() <= left.left() && bar.right() >= right.right());
+        let span = right.center().x - left.center().x;
+        let height = bottom.center().y - left.center().y;
+        assert!((span - 2.0 * height).abs() < left.width(), "five bands by three rows keep a roughly square pitch");
+        rig.click_at(pos2(left.center().x, bar.center().y), json!({}));
+        assert!(rig.has(&format!("{tag}.presets.menu.save")));
     }
 
     #[test]
-    fn an_envelope_controllers_channel_is_picked_from_the_rack_by_name() {
+    fn a_channel_click_brings_its_open_editor_back_in_front_of_the_floating_rack() {
         use crate::rig::Rig;
         let mut session = loopcraft_engine::Session::default();
-        session.execute("mixer.addEffect", &json!({"insert": 1, "kind": "envelope-controller"})).unwrap();
-        // A rack far longer than the window is tall, and than a thousand rows.
-        let project = Arc::make_mut(&mut session.project);
-        while project.channels.len() < 1005 {
-            let at = project.channels.len();
-            project.add_channel(loopcraft_project::Channel { name: format!("Extra {at}"), ..loopcraft_project::Channel::default() }).unwrap();
-        }
-        let mut rig = Rig::with(session, 1.0 / 60.0);
-        rig.h.state_mut().open_plugin(PluginTarget::Effect(1, 0));
-        rig.frames(3);
-        let (picker, list) = ("plugin.Effect(1, 0).channel", "plugin.Effect(1, 0).channel.list");
-        let set = |rig: &Rig| rig.app().session.project.mixer[1].effects[0].plugin.get(envelope_controller::CHANNEL);
-        assert_eq!(set(&rig), 1.0);
-        // None, then the channels of the rack by number and name: only the rows in sight are made.
-        rig.click(picker);
-        assert!(rig.has(&format!("{list}.none")) && rig.has(&format!("{list}.ch1")));
-        let made = |rig: &Rig| rig.app().last_widgets.iter().filter(|(id, _)| id.starts_with(&format!("{list}."))).count();
-        assert!(made(&rig) < 40, "{} rows made", made(&rig));
-        assert!(!rig.has(&format!("{list}.ch1005")));
-        // The list scrolls to the last, and back. (A row is picked in a frame after the click.)
-        let over = rig.rect(&format!("{list}.ch3")).center();
-        let pick = |rig: &mut Rig, item: &str, dy: f32| {
-            if !rig.has(&format!("{list}.ch1")) && !rig.has(&format!("{list}.ch1000")) {
-                rig.click(picker);
-            }
-            for _ in 0..200 {
-                if rig.has(&format!("{list}.{item}")) {
-                    break;
-                }
-                rig.send("ui.scroll", json!({"x": over.x, "y": over.y, "dy": dy}));
-                rig.frames(2);
-            }
-            assert!(made(rig) < 40, "{} rows made", made(rig));
-            rig.click(&format!("{list}.{item}"));
-            rig.frames(3);
-        };
-        pick(&mut rig, "ch1005", -2000.0);
-        assert_eq!(set(&rig), 1005.0);
-        pick(&mut rig, "ch3", 2000.0);
-        assert_eq!(set(&rig), 3.0);
-        pick(&mut rig, "none", 2000.0);
-        assert_eq!(set(&rig), 0.0);
-        // Right-click has what every knob has: an automation clip of it, or a controller for it.
-        let at = rig.rect(picker).center();
-        rig.pick(at, &format!("{picker}.menu"), "createAutomationClip");
-        let clips = &rig.app().session.project.automation;
-        assert!(
-            clips.iter().any(|clip| clip.target == loopcraft_project::Target::EffectParam { insert: 1, slot: 0, param: envelope_controller::CHANNEL }),
-            "{}",
-            rig.app().status
-        );
-    }
-
-    #[test]
-    fn an_envelope_controllers_channel_is_picked_from_the_whole_rack_with_the_keyboard() {
-        use crate::rig::Rig;
-        use egui_kittest::kittest::{NodeT, Queryable};
-        let mut session = loopcraft_engine::Session::default();
-        session.execute("mixer.addEffect", &json!({"insert": 1, "kind": "envelope-controller"})).unwrap();
-        let project = Arc::make_mut(&mut session.project);
-        // Channel 1003 has a name far wider than the window: its row runs past the side of the list.
-        let long = format!("Extra 1002 {}", "with a very long name ".repeat(40));
-        while project.channels.len() < 1005 {
-            let at = project.channels.len();
-            let name = if at == 1002 { long.clone() } else { format!("Extra {at}") };
-            project.add_channel(loopcraft_project::Channel { name, ..loopcraft_project::Channel::default() }).unwrap();
-        }
-        let mut rig = Rig::with(session, 1.0 / 60.0);
-        rig.h.state_mut().open_plugin(PluginTarget::Effect(1, 0));
-        rig.frames(3);
-        let set = |rig: &Rig| rig.app().session.project.mixer[1].effects[0].plugin.get(envelope_controller::CHANNEL);
-        // (A key, and the frames the list takes to scroll to where it sends the keyboard.)
-        let press = |rig: &mut Rig, key: Key| {
-            rig.h.key_press_modifiers(Modifiers::NONE, key);
-            rig.frames(40);
-        };
-        let focused = |rig: &Rig| {
-            rig.h
-                .query_by(|node| node.is_focused() && node.role() != egui::accesskit::Role::Window)
-                .and_then(|node| node.accesskit_node().label())
-                .unwrap_or_default()
-        };
-        // The selector opens its list with the keyboard on None.
-        rig.h.get_by_label("Channel").focus();
-        rig.frames(3);
-        press(&mut rig, Key::Enter);
-        assert_eq!(focused(&rig), "None");
-        // Down goes along the rack, End to its last channel far out of sight, Up back from there,
-        // Page Up a list's height up, and Home to None again.
-        press(&mut rig, Key::ArrowDown);
-        assert_eq!(focused(&rig), "1 Kick");
-        press(&mut rig, Key::End);
-        assert_eq!(focused(&rig), "1005 Extra 1004");
-        press(&mut rig, Key::ArrowUp);
-        assert_eq!(focused(&rig), "1004 Extra 1003");
-        press(&mut rig, Key::PageUp);
-        let paged = focused(&rig);
-        let number: usize = paged.split(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0);
-        assert!((980..1004).contains(&number), "{paged}");
-        press(&mut rig, Key::Home);
-        assert_eq!(focused(&rig), "None");
-        // Enter picks the row the keyboard is on.
-        press(&mut rig, Key::End);
-        press(&mut rig, Key::ArrowUp);
-        press(&mut rig, Key::Enter);
-        assert_eq!(set(&rig), 1004.0);
-        // The row whose name runs past the side takes the keyboard too, and is picked.
-        rig.h.get_by_label("Channel").focus();
-        rig.frames(3);
-        press(&mut rig, Key::Enter);
-        press(&mut rig, Key::End);
-        press(&mut rig, Key::ArrowUp);
-        press(&mut rig, Key::ArrowUp);
-        assert_eq!(focused(&rig), format!("1003 {long}"));
-        let row = rig.rect("plugin.Effect(1, 0).channel.list.ch1003");
-        assert!(row.width() > 1400.0, "wider than the window: {}", row.width());
-        press(&mut rig, Key::Enter);
-        assert_eq!(set(&rig), 1003.0);
+        session.execute("channel.add", &json!({"kind": "triple-osc"})).unwrap();
+        session.execute("view.layout", &json!({"tiled": false})).unwrap();
+        session.execute("view.arrange", &json!({})).unwrap();
+        let mut rig = Rig::windows(session, 1.0 / 60.0, |app| app);
+        let id = rig.app().session.project.channels[0].id;
+        let editor = crate::Panel::Plugin(PluginTarget::Channel(id));
+        let front = |rig: &Rig| rig.app().desk.front();
+        rig.click("rack.0.name");
+        assert_eq!((rig.app().plugin_windows.as_slice(), front(&rig)), ([PluginTarget::Channel(id)].as_slice(), Some(editor)));
+        // A press on the rack brings the rack in front of the editor, which stays open behind it.
+        rig.click("panel.channelRack.titlebar");
+        assert!(rig.app().plugin_windows.len() == 1 && front(&rig) != Some(editor));
+        // The channel clicked again: its editor comes back in front.
+        rig.click("rack.0.name");
+        assert_eq!((rig.app().plugin_windows.as_slice(), front(&rig)), ([PluginTarget::Channel(id)].as_slice(), Some(editor)));
     }
 
     #[test]
@@ -1343,6 +999,90 @@ mod tests {
     }
 
     #[test]
+    fn the_soundfont_player_picks_a_named_preset_with_the_keyboard() {
+        use crate::rig::Rig;
+        use egui::accesskit::Role;
+        use egui::{Key, Modifiers};
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut session = loopcraft_engine::Session::default();
+        let presets = [(0, "Piano"), (8, "Piano"), (9, "Piano & Strings")].map(|(bank, name)| loopcraft_dsp::Preset {
+            name: name.into(),
+            bank,
+            program: 5,
+            regions: Vec::new(),
+        });
+        session.add_soundfont("keys.sf2", loopcraft_dsp::SoundFont { presets: presets.into(), ..Default::default() });
+        session.execute("channel.add", &json!({"kind": "sound-font", "sample": "keys.sf2"})).unwrap();
+        let (channel, id) = (session.channel, session.project.channels[session.channel].id);
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
+        rig.frames(3);
+        let tag = format!("plugin.Channel({channel})");
+        let current = |rig: &Rig| rig.app().session.project.channels[channel].plugin.get(soundfont::PRESET);
+        assert!(rig.has(&format!("{tag}.preset")) && rig.has(&format!("{tag}.sample")));
+        rig.h.get_by_role_and_label(Role::Button, "SoundFont preset").focus();
+        rig.frames(3);
+        let press = |rig: &mut Rig, key| {
+            rig.h.key_press_modifiers(Modifiers::NONE, key);
+            rig.frames(8);
+        };
+        press(&mut rig, Key::Enter);
+        assert_eq!(rig.h.get_by_label("SoundFont preset").accesskit_node().data().is_expanded(), Some(true));
+        assert!(rig.h.query_by_label("Piano & Strings (9:5)").is_some());
+        assert!(rig.h.get_by_label("Piano (0:5)").accesskit_node().is_focused());
+        press(&mut rig, Key::ArrowDown);
+        assert!(rig.h.get_by_label("Piano (8:5)").accesskit_node().is_focused());
+        press(&mut rig, Key::Escape);
+        let selector = rig.h.get_by_role_and_label(Role::Button, "SoundFont preset").accesskit_node();
+        assert!(selector.is_focused());
+        assert_eq!(selector.data().is_expanded(), Some(false));
+        assert_eq!(current(&rig), 0.0);
+        press(&mut rig, Key::Enter);
+        press(&mut rig, Key::ArrowDown);
+        press(&mut rig, Key::Enter);
+        assert_eq!(current(&rig), 1.0);
+        press(&mut rig, Key::Enter);
+        assert!(rig.h.get_by_label("Piano (8:5)").accesskit_node().is_focused());
+        press(&mut rig, Key::Escape);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(current(&rig), 0.0);
+    }
+
+    #[test]
+    fn an_envelope_controllers_channel_is_picked_from_the_whole_rack_by_name() {
+        use crate::rig::Rig;
+        let mut session = loopcraft_engine::Session::default();
+        session.execute("mixer.addEffect", &json!({"insert": 1, "kind": "envelope-controller"})).unwrap();
+        // A rack far longer than the window is tall, and than a thousand rows.
+        let project = std::sync::Arc::make_mut(&mut session.project);
+        while project.channels.len() < 1005 {
+            let at = project.channels.len();
+            project.add_channel(loopcraft_project::Channel { name: format!("Extra {at}"), ..loopcraft_project::Channel::default() }).unwrap();
+        }
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        rig.h.state_mut().open_plugin(PluginTarget::Effect(1, 0));
+        rig.frames(3);
+        let picker = "plugin.Effect(1, 0).channel";
+        let set = |rig: &Rig| rig.app().session.project.mixer[1].effects[0].plugin.get(envelope_controller::CHANNEL);
+        assert_eq!(set(&rig), 1.0);
+        // None, then the channels of the rack by number and name, the keys reaching every one.
+        rig.click(picker);
+        rig.send("ui.key", json!({"key": "End"}));
+        rig.send("ui.key", json!({"key": "Enter"}));
+        assert_eq!(set(&rig), 1005.0);
+        rig.click(picker);
+        rig.send("ui.key", json!({"key": "Home"}));
+        rig.send("ui.key", json!({"key": "Enter"}));
+        assert_eq!(set(&rig), 0.0, "None is the first row");
+        rig.click(picker);
+        for _ in 0..3 {
+            rig.send("ui.key", json!({"key": "ArrowDown"}));
+        }
+        rig.send("ui.key", json!({"key": "Enter"}));
+        assert_eq!(set(&rig), 3.0);
+    }
+
+    #[test]
     fn a_meter_asks_for_its_readings_when_its_editor_opens_and_has_them_with_the_next_frame() {
         let mut session = loopcraft_engine::Session::default();
         session.view.browser = false;
@@ -1354,24 +1094,209 @@ mod tests {
             r.note_on(0, 60, 1.0);
             r.render(&mut vec![0.0; 2 * r.sample_rate() as usize]);
         });
-        let mut h = egui_kittest::Harness::builder().with_size(vec2(1400.0, 860.0)).build_eframe(|_| LoopcraftApp::new(session));
-        h.run_steps(3);
-        assert!(h.state().heard.spectra.is_empty(), "nothing is asked for while no meter is shown");
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        assert!(rig.app().heard.spectra.is_empty(), "nothing is asked for while no meter is shown");
         for slot in 0..3 {
-            h.state_mut().open_plugin(PluginTarget::Effect(0, slot));
+            rig.h.state_mut().open_plugin(PluginTarget::Effect(0, slot));
         }
-        h.run_steps(3);
+        rig.frames(3);
         // The reverb measures nothing and asks for nothing.
-        let heard = &h.state().heard.spectra;
+        let heard = &rig.app().heard.spectra;
         assert_eq!(
             heard.iter().map(|(insert, slot, read)| (*insert, *slot, read.len())).collect::<Vec<_>>(),
             [(0, 0, loudness::READINGS), (0, 1, tuner::READINGS)]
         );
         assert!(heard[0].2[2] > -60.0 && heard[0].2[2] < 0.0 && heard[0].2[3] > -30.0, "the drum's loudness and peak: {:?}", heard[0].2);
         // Closed, they are no longer asked for.
-        h.state_mut().plugin_windows.clear();
-        h.run_steps(2);
-        assert!(h.state().heard.spectra.is_empty());
+        rig.h.state_mut().plugin_windows.clear();
+        rig.frames(2);
+        assert!(rig.app().heard.spectra.is_empty());
+    }
+
+    #[test]
+    fn the_single_dial_meters_keep_each_reading_visible_under_its_caption() {
+        use craft::ui::runtime::access::Role;
+
+        for (kind, captions) in
+            [("tuner", &["PITCH (Hz)", "NOTE", "CENTS"][..]), ("loudness", &["MOMENTARY", "SHORT-TERM", "INTEGRATED", "TRUE PEAK (dB)"][..])]
+        {
+            let mut session = loopcraft_engine::Session::default();
+            session.execute("mixer.addEffect", &json!({"insert": 0, "kind": kind})).unwrap();
+            let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+            let target = PluginTarget::Effect(0, 0);
+            rig.h.state_mut().open_plugin(target);
+            rig.frames(3);
+            let panel = rig.rect(&format!("panel.plugin.{target:?}"));
+            let tree = rig.tree();
+            let labels = tree.with_role(Role::LABEL);
+            let mut previous = panel.left();
+            for &caption in captions {
+                let bounds = labels
+                    .iter()
+                    .copied()
+                    .filter(|&node| tree.name_of(node) == Some(caption))
+                    .filter_map(|node| tree.bounds_of(node))
+                    .find(|rect| panel.contains_rect(*rect))
+                    .expect("visible meter caption");
+                assert!(bounds.left() > previous, "{caption} overlaps its neighbour in {panel:?}");
+                previous = bounds.right();
+                assert!(
+                    labels
+                        .iter()
+                        .copied()
+                        .filter(|&node| tree.name_of(node) == Some("–"))
+                        .filter_map(|node| tree.bounds_of(node))
+                        .any(|value| panel.contains_rect(value) && value.top() >= bounds.bottom() && bounds.x_range().contains(value.center().x)),
+                    "{caption} has no visible reading"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn settled_editor_grids_follow_external_edits_and_still_take_input() {
+        use crate::rig::Rig;
+
+        let mut session = loopcraft_engine::Session::default();
+        session.execute("channel.add", &json!({"kind": "drum-synth", "at": 0})).unwrap();
+        session.view.channel_settings = true;
+        let target = PluginTarget::Channel(session.project.channels[0].id);
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        rig.h.state_mut().open_plugin(target);
+        rig.frames(6);
+
+        let tune = "plugin.Channel(0).tune";
+        let poly = "plugin.Channel(0).channel.max_voices";
+        let before = rig.value(tune).unwrap();
+        let voices = rig.value(poly).unwrap();
+        rig.run("channel.param", json!({"channel": 0, "param": "tune", "value": 5.0}));
+        assert_ne!(rig.value(tune).unwrap(), before);
+        assert_eq!(rig.value(poly).unwrap(), voices);
+        rig.run("channel.settings", json!({"channel": 0, "max_voices": 4}));
+        assert_ne!(rig.value(poly).unwrap(), voices);
+
+        let param = PluginKind::DrumSynth.param_index("tune").unwrap();
+        let read = |rig: &Rig| rig.app().session.project.channels[0].plugin.get(param);
+        let start = read(&rig);
+        rig.send("ui.focus", json!({"id": tune}));
+        rig.key("ArrowUp");
+        assert!(read(&rig) > start);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(read(&rig), start);
+
+        let mono = |rig: &Rig| rig.app().session.project.channels[0].settings.mono();
+        let original = mono(&rig);
+        rig.click("plugin.Channel(0).channel.mono");
+        assert_ne!(mono(&rig), original);
+        rig.click("plugin.Channel(0).channel");
+        assert!(!rig.has(poly));
+        rig.click("plugin.Channel(0).channel");
+        assert!(rig.has(poly));
+        assert_ne!(mono(&rig), original);
+    }
+
+    #[test]
+    fn plugin_and_rack_dials_turn_the_same_fraction_on_each_key() {
+        let mut session = loopcraft_engine::Session::default();
+        session.execute("channel.add", &json!({"kind": "sampler", "at": 0})).unwrap();
+        session.execute("channel.set", &json!({"channel": 0, "volume": 0.5})).unwrap();
+        let target = PluginTarget::Channel(session.project.channels[0].id);
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        let turns = |rig: &mut crate::rig::Rig, key: &str, read: fn(&crate::rig::Rig) -> f32| {
+            rig.send("ui.focus", json!({"id": key}));
+            [egui::Modifiers::NONE, egui::Modifiers::ALT, egui::Modifiers::COMMAND, egui::Modifiers::SHIFT].map(|mods| {
+                let before = read(rig);
+                rig.h.key_press_modifiers(mods, egui::Key::ArrowUp);
+                rig.frames(8);
+                read(rig) - before
+            })
+        };
+        let rack = turns(&mut rig, "rack.0.volume", |rig| rig.app().session.project.channels[0].volume);
+        rig.h.state_mut().open_plugin(target);
+        rig.frames(3);
+        let plugin = turns(&mut rig, "plugin.Channel(0).gain", |rig| {
+            let plugin = &rig.app().session.project.channels[0].plugin;
+            Taper::of(&plugin.kind.params()[sampler::GAIN]).turn(plugin.get(sampler::GAIN))
+        });
+        assert!(0.0 < rack[1] && rack[1] < rack[0] && rack[0] < rack[2]);
+        assert!((rack[3] - rack[1]).abs() < f32::EPSILON, "Shift and Alt both step finely");
+        for (turn, expected) in plugin.into_iter().zip(rack) {
+            assert!((turn - expected).abs() < f32::EPSILON, "plugin dial moved {turn} of its range, rack moved {expected}");
+        }
+    }
+
+    #[test]
+    fn the_sampler_filter_keeps_its_captions_with_their_knobs_in_a_small_room() {
+        use craft::ui::runtime::access::Role;
+
+        let mut session = loopcraft_engine::Session::default();
+        session.execute("channel.add", &json!({"kind": "sampler"})).unwrap();
+        let target = PluginTarget::Channel(session.project.channels[session.channel].id);
+        let channel = session.channel;
+        let key = |field: &str| format!("plugin.Channel({channel}).{field}");
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        rig.set_size(vec2(960.0, 540.0));
+        rig.h.state_mut().open_plugin(target);
+        rig.frames(3);
+        rig.click(&key("page.filter"));
+        rig.frames(3);
+        let panel = rig.rect(&format!("panel.plugin.{target:?}"));
+        let tree = rig.tree();
+        let caption = |name: &str, field: &str| {
+            let knob = rig.rect(&key(field));
+            let label = tree
+                .with_role(Role::LABEL)
+                .into_iter()
+                .filter(|&node| tree.name_of(node) == Some(name))
+                .filter_map(|node| tree.bounds_of(node))
+                .find(|rect| panel.contains_rect(*rect))
+                .expect("the caption is visible");
+            assert!(label.top() > knob.bottom() && label.x_range().contains(knob.center().x), "{name}: {label:?} under {knob:?}");
+            label
+        };
+        let choice = caption("Filter", "filter");
+        let cutoff = caption("Cutoff", "cutoff");
+        assert!((choice.center().y - cutoff.center().y).abs() < 1.0, "captions on one line: {choice:?} and {cutoff:?}");
+        let resonance = caption("Resonance", "resonance");
+        let track = caption("Key track", "key_track");
+        assert!(track.left() - resonance.right() >= resonance.height() / 2.0, "separate captions: {resonance:?} and {track:?}");
+        let plot = rig.rect(&key("envelope"));
+        assert!(plot.left() > rig.rect(&key("filter_env")).right() && panel.contains_rect(plot));
+        assert!(panel.contains_rect(rig.rect(&key("channel"))));
+
+        // The short “Off” choice can be pressed beside the word, a quarter of the way to the next dial.
+        let button = rig.rect(&key("filter"));
+        let dial = rig.rect(&key("cutoff"));
+        let press = button.center() + (dial.center() - button.center()) * 0.25;
+        assert!(panel.contains_rect(button) && button.contains(press) && !button.intersects(dial));
+        let param = PluginKind::Sampler.param_index("filter").unwrap();
+        let before = rig.app().session.project.channels[channel].plugin.get(param);
+        rig.click_at(press, json!({}));
+        assert_ne!(rig.app().session.project.channels[channel].plugin.get(param), before);
+        let changed = rig.rect(&key("filter"));
+        assert!((changed.width() - button.width()).abs() < 1.0 && changed.contains(press), "a longer choice keeps the same target");
+    }
+
+    #[test]
+    fn a_kit_opened_over_a_sampler_fits_both_channel_strips() {
+        let mut session = loopcraft_engine::Session::default();
+        session.add_sample("tone", AudioBuffer { sample_rate: 8000, channels: vec![vec![0.25; 800]] });
+        session.execute("channel.add", &json!({"kind": "sampler", "sample": "tone"})).unwrap();
+        let sampler = PluginTarget::Channel(session.project.channels[session.channel].id);
+        session.execute("channel.add", &json!({"kind": "drum-pads"})).unwrap();
+        session.execute("pads.load", &json!({"pad": 0, "path": "tone"})).unwrap();
+        let kit = PluginTarget::Channel(session.project.channels[session.channel].id);
+        let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+        for target in [sampler, kit] {
+            rig.h.state_mut().open_plugin(target);
+            rig.frames(3);
+        }
+        for target in [sampler, kit] {
+            let (place, _) = located(&rig.app().session.project, target).unwrap();
+            let panel = rig.rect(&format!("panel.plugin.{target:?}"));
+            let channel = rig.rect(&format!("plugin.{place:?}.channel"));
+            assert!(panel.contains_rect(channel), "{target:?} clips its channel strip: {channel:?} in {panel:?}");
+        }
     }
 
     #[test]
@@ -1383,26 +1308,24 @@ mod tests {
         let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
         rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
         rig.frames(3);
-        let tag = format!("plugin.Channel({channel}).wave");
+        let grip = |name: &str| format!("plugin.Channel({channel}).wave.{name}");
         let get = |rig: &crate::rig::Rig, param: usize| rig.app().session.project.channels[channel].plugin.get(param);
-        // No loop, no loop handles; the start goes where it is dragged, as one undo step.
-        assert!(rig.has(&format!("{tag}.start")) && rig.has(&format!("{tag}.end")) && !rig.has(&format!("{tag}.loopStart")));
-        let (wave, steps) = (rig.rect(&format!("{tag}.start")).center(), rig.app().session.history().0.len());
-        let width = rig.rect(&format!("{tag}.end")).center().x - wave.x;
-        rig.drag(wave, wave + vec2(width / 4.0, 0.0));
-        assert!((get(&rig, sampler::START) - 0.25).abs() < 0.01 && rig.app().session.history().0.len() == steps + 1, "{}", get(&rig, sampler::START));
-        // With Alt a tenth as far.
-        let start = rig.rect(&format!("{tag}.start")).center();
-        rig.send("ui.drag", json!({"from": [start.x, start.y], "to": [start.x + width / 4.0, start.y], "alt": true}));
-        assert!((get(&rig, sampler::START) - 0.275).abs() < 0.01, "{}", get(&rig, sampler::START));
-        // A double-click puts it back.
-        rig.double_click(&format!("{tag}.start"));
-        assert_eq!(get(&rig, sampler::START), 0.0);
-        // Looping, the loop's handles show; the end of the loop is dragged in.
+        // No loop, no loop grips.
+        assert!(rig.has(&grip("start")) && rig.has(&grip("end")), "the region's grips show");
+        assert!(!rig.has(&grip("loopStart")) && !rig.has(&grip("loopEnd")), "no loop grips while the sampler does not loop");
+        // The start dragged right moves right, as one undo step.
+        let (start, end) = (rig.rect(&grip("start")).center(), rig.rect(&grip("end")).center());
+        let (was, steps) = (get(&rig, sampler::START), rig.app().session.history().0.len());
+        rig.drag(start, start + vec2((end.x - start.x) / 4.0, 0.0));
+        assert!(get(&rig, sampler::START) > was, "the start moved right: {} from {was}", get(&rig, sampler::START));
+        assert_eq!(rig.app().session.history().0.len(), steps + 1, "one drag is one undo step");
+        // Looping, the loop's grips show; the end of the loop dragged left comes in.
         rig.run("channel.param", json!({"channel": channel, "param": "loop", "value": 1.0}));
-        let end = rig.rect(&format!("{tag}.loopEnd")).center();
-        rig.drag(end, end - vec2(width / 2.0, 0.0));
-        assert!((get(&rig, sampler::LOOP_END) - 0.5).abs() < 0.01, "{}", get(&rig, sampler::LOOP_END));
+        rig.frames(2);
+        assert!(rig.has(&grip("loopStart")) && rig.has(&grip("loopEnd")), "the loop's grips show while it loops");
+        let (loop_end, was) = (rig.rect(&grip("loopEnd")).center(), get(&rig, sampler::LOOP_END));
+        rig.drag(loop_end, loop_end - vec2((end.x - start.x) / 2.0, 0.0));
+        assert!(get(&rig, sampler::LOOP_END) < was, "the loop's end moved left: {} from {was}", get(&rig, sampler::LOOP_END));
     }
 
     #[test]

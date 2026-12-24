@@ -239,7 +239,10 @@ impl Playhead {
     /// through the region an output frame goes.
     fn flip(&mut self, age: f64, left: f64, ratio: f64) {
         let step = self.step * ratio;
-        let begun = self.pos - age * step;
+        let mut begun = self.pos - age * step;
+        if begun < self.span.0 && self.span.0 - begun < 1e-6 {
+            begun = self.span.0;
+        }
         if (self.span.0..self.span.1).contains(&begun) {
             let end = (self.pos + left * step).clamp(self.span.0 - 1.0, self.span.1);
             self.span = if step > 0.0 { (begun, end) } else { (end + 1.0, begun + 1.0) };
@@ -562,7 +565,7 @@ pub(crate) struct Voice {
     /// Frames until note-off; infinite for held notes.
     pub gate: f64,
     /// The originating channel ID and key a player holds down for it; `None` for a note of the song.
-    pub played: Option<(u32, u8)>,
+    pub played: Option<crate::LiveKey>,
     /// The performance lane (playlist track) whose launched clip started it, counted from 1; 0
     /// for every other note ([`crate::perform`]).
     pub lane: usize,
@@ -1060,7 +1063,7 @@ impl Voice {
     /// Mono legato: instead of a new note starting at block frame `at`, this one is held for the
     /// new note's `gate`. The glide to the new note's pitch and its filter wait in the renderer
     /// for its frame ([`Voice::glide`], [`Voice::hand_over`]).
-    pub fn legato(&mut self, at: usize, gate: f64, played: Option<(u32, u8)>) {
+    pub fn legato(&mut self, at: usize, gate: f64, played: Option<crate::LiveKey>) {
         self.gate = at.saturating_sub(self.counted) as f64 + gate;
         self.played = played;
     }

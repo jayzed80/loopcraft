@@ -10,7 +10,7 @@ use hosted::{Loader, Plugin as Hosted, Touch, Transport};
 use loopcraft_project::{EffectSlot, Hosted as Entry, Note as Placed, Plugin};
 
 /// The stand-in instrument: the keys it holds, each with its level.
-struct Held(Vec<(u8, f32)>);
+struct Held(Vec<(i32, f32)>);
 
 /// One pulse per note-on, adding simultaneous starts so duplicates are audible.
 struct Pulse;
@@ -28,9 +28,9 @@ impl Hosted for Held {
         let mut next = notes.iter().peekable();
         for (i, (l, r)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
             while let Some(n) = next.next_if(|n| n.at as usize <= i) {
-                self.0.retain(|(key, _)| *key != n.key);
+                self.0.retain(|(id, _)| *id != n.note_id);
                 if n.vel > 0.0 {
-                    self.0.push((n.key, n.vel));
+                    self.0.push((n.note_id, n.vel));
                 }
             }
             let level: f32 = self.0.iter().map(|(_, v)| v * 0.5).sum();
@@ -888,9 +888,12 @@ fn the_time_a_hosted_plugin_is_told_never_runs_back_under_a_pulsing_tempo() {
     let told = clocked(65);
     let start = told.first().map_or(f64::NAN, |(_, t)| t.seconds);
     assert!((start - TempoMap::of(&p).secs(&p, 17.0)).abs() < 1e-9, "it starts where the map has tick 17: {start}");
-    for (n, (_, t)) in told.iter().enumerate() {
-        assert!((t.seconds - start - (n * 128) as f64 / 8000.0).abs() < 1e-9, "block {n} runs on by the frames played: {t:?}");
+    let mut played = 0;
+    for (frames, t) in &told {
+        assert!((t.seconds - start - played as f64 / 8000.0).abs() < 1e-9, "after {played} frames: {t:?}");
+        played += frames;
     }
+    assert_eq!(played, 40 * 128);
     assert!(told.last().is_some_and(|(_, t)| t.quarters > 36.0 / f64::from(PPQ)), "it played through the pulse");
 }
 
@@ -1112,6 +1115,37 @@ fn a_held_note_ends_with_its_note_off_and_the_copies_survive_a_new_build() {
     let mut stored = (*p).clone();
     assert_eq!(r.hosts().store(&mut stored), 1);
     assert_eq!(stored.channels[0].plugin.hosted.as_ref().unwrap().state_bytes(), vec![0]);
+}
+
+#[test]
+fn a_sub_frame_arpeggio_step_leaves_the_hosted_instrument_silent() {
+    let mut p = project();
+    let ch = &mut p.channels[0];
+    ch.settings.gate = 0.1;
+    ch.settings.arp = 1.0;
+    ch.settings.arp_rate = 2.0;
+    p.patterns[0].notes.insert(ch.id, vec![Placed { start: 0, len: 120, vel: 1.0, ..Placed::default() }]);
+    let out = render_offline(Arc::new(p), Arc::new(SampleBank::new()), 8000, PlayMode::Pattern(0), 0.0);
+    assert!(out.channels[0][100] > 0.0);
+    assert!(out.channels[0][500..].iter().all(|s| *s == 0.0));
+}
+
+#[test]
+fn hosted_strikes_on_the_same_pitch_release_independently() {
+    let mut r = Renderer::new(Arc::new(project()), Arc::new(SampleBank::new()), 8000.0);
+    let mut out = [0.0; 128];
+    r.strike_on(0, 60, 0.5, 1);
+    r.render(&mut out);
+    let first = out[0];
+    r.strike_on(0, 60, 0.25, 2);
+    r.render(&mut out);
+    assert!(first > 0.0 && out[0] > first);
+    r.strike_off(0, 60, 1);
+    r.render(&mut out);
+    assert!(out[0] > 0.0 && out[0] < first, "only the quieter strike is still sounding");
+    r.strike_off(0, 60, 2);
+    r.render(&mut out);
+    assert!(out.iter().all(|s| *s == 0.0));
 }
 
 #[test]

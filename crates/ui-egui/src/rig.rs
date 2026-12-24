@@ -1,14 +1,23 @@
 //! The app in the headless harness, driven as an agent drives it: every step is a request on the
-//! control channel, and the frames its input takes to play back.
+//! control channel, and the frames its input takes to play back. What is on screen is read from
+//! the root viewport's access tree, and file dialogs are answered from a scripted file service.
 
-use std::sync::mpsc::{Sender, channel};
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
 
-use egui::{Pos2, Rect, vec2};
+use craft::automation::control::{ControlChannel, ControlRequest};
+use craft::host::ScriptedFiles;
+use craft::ui::runtime::egui::access::AccessTree;
+use craft::ui::runtime::windows::WindowHost;
+use egui::{Pos2, Rect, Vec2, ViewportId, vec2};
 use egui_kittest::Harness;
 use loopcraft_engine::{Session, scope};
 use serde_json::{Value, json};
 
-use crate::{ControlRequest, LoopcraftApp};
+use crate::LoopcraftApp;
+
+/// The default workspace for a desktop test with no special size requirement.
+const TEST_DESK: Vec2 = vec2(1400.0, 900.0);
 
 /// The preferences, the browser's library and the user's presets of a test are its own (never the
 /// real user's, never another test's), starting from the defaults. Every app made in a test asks
@@ -39,9 +48,19 @@ pub(crate) fn sandbox(name: &str) -> std::path::PathBuf {
     dir
 }
 
+/// The app in the harness with its control channel, its file service and the window size it was
+/// given.
 pub(crate) struct Rig {
-    pub h: Harness<'static, LoopcraftApp>,
+    /// Boxed: the harness holds the app (some 13 KB), and a rig held by value would keep that much
+    /// of every frame's stack in its caller's.
+    pub h: Box<Harness<'static, LoopcraftApp>>,
     tx: Sender<ControlRequest>,
+    files: Arc<ScriptedFiles>,
+    size: Vec2,
+    /// Seconds from one frame to the next.
+    pub step: f32,
+    /// The time the next frame runs at, in seconds.
+    clock: f64,
 }
 
 impl Rig {
@@ -58,46 +77,59 @@ impl Rig {
 
     /// As [`Rig::hosted`], on the desk `session` has (the windows layout, when it was switched to).
     pub fn windows(session: Session, step: f32, host: impl FnOnce(LoopcraftApp) -> LoopcraftApp + 'static) -> Rig {
-        Rig::sized(session, step, vec2(1400.0, 900.0), 1.0, host)
+        Rig::sized(session, step, TEST_DESK, 1.0, host)
     }
 
     /// As [`Rig::windows`], in a window of `size` points shown at `scale` pixels a point.
     pub fn sized(session: Session, step: f32, size: egui::Vec2, scale: f32, host: impl FnOnce(LoopcraftApp) -> LoopcraftApp + 'static) -> Rig {
         let (tx, rx) = channel();
+        let files = Arc::new(ScriptedFiles::new());
+        let given: Arc<dyn craft::host::Files> = files.clone();
         let harness = Harness::builder().with_size(size).with_pixels_per_point(scale).with_step_dt(step);
-        let mut rig = Rig { h: harness.build_eframe(|_| host(LoopcraftApp::new(session).with_control(rx))), tx };
+        let h = harness.build_eframe(move |cc| {
+            // The tree is kept from the first frame on, so every read below has one.
+            WindowHost::of(&cc.egui_ctx).keep_access_tree();
+            // No system to follow: every machine draws the tests alike.
+            let mut app = host(LoopcraftApp::new(session).install(cc, crate::SystemReader::unwatched()).expect("the framework installs on a fresh context"));
+            app.attach_control(ControlChannel::new(rx), None);
+            app.attach_files(given);
+            app
+        });
+        // The clock goes on from the frames the harness ran while it was built.
+        let clock = h.ctx.input(|input| input.time) + f64::from(step);
+        let mut rig = Rig { h: Box::new(h), tx, files, size, step, clock };
         rig.frames(3);
         rig
     }
 
-    /// Runs `n` frames, feeding each the synthetic input that is due, as the app's
-    /// `raw_input_hook` does in a window (the harness does not call it). The events of a frame go
-    /// in together: handed to the harness one by one, each would get a frame of its own.
+    /// Run each frame with its events together. The eframe harness calls the app's raw input
+    /// hook before the first pass. Queuing events one at a time would give each its own frame
+    /// and pull the clicks of a double-click apart.
     pub fn frames(&mut self, n: usize) {
         for _ in 0..n {
-            // The batch as `raw_input_hook` hands it on: with the synthetic input, paced a release
-            // a frame, then the clipboard's keys with it.
-            let ctx = self.h.ctx.clone();
-            let mut events = std::mem::take(&mut self.h.input_mut().events);
-            let app = self.h.state_mut();
-            events.extend(app.take_synthetic_input());
-            let mut events = app.pace_input(events);
-            app.clipboard_input(&ctx, &mut events);
-            self.h.input_mut().events = events;
+            // A second pass in one frame must not age the input clock.
+            self.h.input_mut().time = Some(self.clock);
+            self.clock += f64::from(self.step);
             self.h.step();
         }
     }
 
-    /// Sends a control request; its reply comes once frames have run.
-    pub fn post(&self, method: &str, params: Value) -> std::sync::mpsc::Receiver<Value> {
-        let (reply, replies) = channel();
-        self.tx.send(ControlRequest::new(method, params, reply)).unwrap();
-        replies
+    /// The window at another size, in points; [`Rig::size`] reads it back.
+    pub fn set_size(&mut self, size: Vec2) {
+        self.size = size;
+        self.h.set_size(size);
     }
 
-    /// The control channel, for a requester on another thread (as the desktop app's are).
-    pub fn requests(&self) -> Sender<ControlRequest> {
-        self.tx.clone()
+    /// The window size the rig last set, in points.
+    pub fn size(&self) -> Vec2 {
+        self.size
+    }
+
+    /// Sends a control request; its reply comes once frames have run.
+    pub fn post(&self, method: &str, params: Value) -> Receiver<Value> {
+        let (request, replies) = ControlRequest::new(method, params);
+        self.tx.send(request).expect("the app holds the control channel");
+        replies
     }
 
     /// A control request, then the frames its pointer events take to play back. The reply, whole.
@@ -122,13 +154,16 @@ impl Rig {
         self.h.state()
     }
 
+    /// Whether a control keyed `id` is in the access tree.
     pub fn has(&self, id: &str) -> bool {
-        self.app().last_widgets.iter().any(|(widget, _)| widget == id)
+        !self.tree().find_key(id).is_empty()
     }
 
+    /// The bounds of the control keyed `id`: of the last node with that key, the one painted last.
     pub fn rect(&self, id: &str) -> Rect {
-        let found = self.app().last_widgets.iter().rev().find(|(widget, _)| widget == id);
-        found.unwrap_or_else(|| panic!("no control '{id}' on screen ({})", self.app().status)).1
+        let tree = self.tree();
+        let found = tree.find_key(id).into_iter().rev().find_map(|node| tree.bounds_of(node));
+        found.unwrap_or_else(|| panic!("no control '{id}' on screen ({})", self.app().status))
     }
 
     pub fn click(&mut self, id: &str) {
@@ -167,5 +202,79 @@ impl Rig {
             self.click(&format!("{menu}.{parent}"));
         }
         self.click(&format!("{menu}.{item}"));
+    }
+
+    /// The keys that start with `prefix`, each once, in the order the access tree reports them. A
+    /// key whose node a scroll area cuts is listed too (`click` scrolls it in first); whether it
+    /// is cut is [`AccessTree::clipped`] over [`Rig::tree`].
+    pub fn keys(&self, prefix: &str) -> Vec<String> {
+        let tree = self.tree();
+        let mut keys: Vec<String> = Vec::new();
+        for key in tree.keys().into_iter().filter_map(|node| tree.key_of(node)).filter(|key| key.starts_with(prefix)) {
+            if !keys.iter().any(|seen| seen == key) {
+                keys.push(key.to_owned());
+            }
+        }
+        keys
+    }
+
+    /// The key of the control with keyboard focus; `None` when the focused node has no key.
+    pub fn focused(&self) -> Option<String> {
+        let tree = self.tree();
+        tree.key_of(tree.focused_key()).map(str::to_owned)
+    }
+
+    /// The shapes the last frame painted, each with its clip, those of a replayed view among them.
+    pub fn painted(&self) -> Vec<egui::epaint::ClippedShape> {
+        fn unpack(painted: &egui::epaint::ClippedShape, out: &mut Vec<egui::epaint::ClippedShape>) {
+            let egui::Shape::PaintChunk(parts) = &painted.shape else { return out.push(painted.clone()) };
+            for part in parts.iter() {
+                unpack(&egui::epaint::ClippedShape { clip_rect: part.clip_rect.intersect(painted.clip_rect), ..part.clone() }, out);
+            }
+        }
+        let mut out = Vec::new();
+        self.h.output().shapes.iter().for_each(|painted| unpack(painted, &mut out));
+        out
+    }
+
+    /// The colour of the last filled box painted at `at`.
+    pub fn fill_at(&self, at: Pos2) -> Option<egui::Color32> {
+        fn fill(shape: &egui::Shape, at: Pos2) -> Option<egui::Color32> {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().rev().find_map(|shape| fill(shape, at)),
+                egui::Shape::Rect(rect) if rect.rect.contains(at) && rect.fill.a() > 0 => Some(rect.fill),
+                _ => None,
+            }
+        }
+        self.painted().iter().rev().filter(|shape| shape.clip_rect.contains(at)).find_map(|shape| fill(&shape.shape, at))
+    }
+
+    /// The value the control `key` tells (what a screen reader reads of it), of the last node with
+    /// that key.
+    pub fn value(&self, key: &str) -> Option<String> {
+        let tree = self.tree();
+        tree.find_key(key).into_iter().rev().find_map(|node| tree.value_of(node)).map(str::to_owned)
+    }
+
+    /// Text shown in the desk's hint well in the last rendered frame.
+    pub fn rendered_hint(&self) -> String {
+        self.value("hint").expect("the desk shows its hint well")
+    }
+
+    /// How many nodes the access tree reports.
+    pub fn nodes(&self) -> usize {
+        self.tree().node_count()
+    }
+
+    /// The scripted file service the app was given: a test queues the answer to a pick on it
+    /// before the step that asks, and a pick nobody answered is cancelled.
+    pub fn files(&self) -> &ScriptedFiles {
+        &self.files
+    }
+
+    /// The root viewport's access tree of the last frame, for what the reads above do not cover
+    /// (whether a node is clipped, its role, the bounds of every node of a key).
+    pub fn tree(&self) -> AccessTree {
+        WindowHost::of(&self.h.ctx).access_tree_view(ViewportId::ROOT).expect("the rig keeps the access tree from its first frame")
     }
 }

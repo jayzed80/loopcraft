@@ -2,7 +2,7 @@
 //!
 //! The project's own signature (`beats_per_bar`, `beat_unit`) is in force from tick 0; a marker of
 //! the kind [`MarkerKind::Signature`] puts another in force from its tick on, which is a bar line of
-//! the one before it. Everything that speaks of a place in the *song* (the playlist's ruler and
+//! the one before it (one at tick 0 opens that arrangement in its own). Everything that speaks of a place in the *song* (the playlist's ruler and
 //! snap, the transport's read-out, the metronome, MIDI files) asks [`Project::bars`]. A *pattern* is
 //! written in the base metre, wherever its clips lie: the channel rack and the piano roll keep to
 //! [`Project::bar_ticks`] and [`Project::beat_ticks`].
@@ -67,7 +67,8 @@ impl Section {
 /// The bar map of a project ([`Project::bars`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bars {
-    /// The project's own signature, in force from tick 0: the metre patterns are written in.
+    /// The project's own signature: the metre patterns are written in, and the song's from tick 0
+    /// unless a change at tick 0 opens the arrangement in another.
     pub base: Section,
     /// The sections the signature markers open, in order.
     changes: Vec<Section>,
@@ -84,9 +85,10 @@ impl Bars {
         self.changes.last().copied().unwrap_or(self.base)
     }
 
-    /// Every section, from the start of the song.
+    /// Every section, from the start of the song: the base only when no change opens it.
     pub fn sections(&self) -> impl Iterator<Item = &Section> {
-        std::iter::once(&self.base).chain(&self.changes)
+        let opened = self.changes.first().is_some_and(|s| s.tick == 0);
+        std::iter::once(&self.base).chain(&self.changes).skip(usize::from(opened))
     }
 
     /// The section in force at `tick`.
@@ -187,9 +189,9 @@ impl Project {
             // A marker off the bar line (a file not yet repaired) counts from the next one.
             let last = bars.last();
             let section = last.then(last.ceil(marker.tick), marker);
-            match bars.changes.last_mut().filter(|_| section.tick == last.tick) {
+            // One at tick 0 opens this arrangement in its own metre; the base stays the patterns' one.
+            match bars.changes.last_mut().filter(|same| section.tick == same.tick) {
                 Some(same) => *same = section,
-                None if section.tick == 0 => bars.base = section,
                 None => bars.changes.push(section),
             }
         }
@@ -198,8 +200,8 @@ impl Project {
 
     /// Brings the signature markers to what the bar map takes them for, after an edit to them or to
     /// the base signature, and answers with how many it changed: each is moved onto a bar line of
-    /// the metre before it (it keeps its tick when that still is one, else moves to the next), of two
-    /// at one tick the later stays, and one at the start of the song becomes the project's own.
+    /// the metre before it (it keeps its tick when that still is one, else moves to the next), and of
+    /// two at one tick the later stays. One at the start of the song stays: the arrangement opens in it.
     pub fn settle_signatures(&mut self) -> usize {
         let is = |m: &Marker| m.kind == MarkerKind::Signature;
         if !self.markers.iter().any(is) {
@@ -215,24 +217,16 @@ impl Project {
             (marker.tick, marker.numerator, marker.denominator) = settled;
         }
         self.markers.sort_by_key(|m| m.tick);
-        // Of the signature markers at one tick the last is in force; the one at 0 is the base.
+        // Of the signature markers at one tick the last is in force.
         let ticks: Vec<Tick> = self.markers.iter().filter(|m| is(m)).map(|m| m.tick).collect();
         let (mut nth, before) = (0, self.markers.len());
-        let mut base = None;
         self.markers.retain(|m| {
             if !is(m) {
                 return true;
             }
             nth += 1;
-            let stays = ticks.get(nth) != Some(&m.tick);
-            if stays && m.tick == 0 {
-                base = Some((m.numerator, m.denominator));
-            }
-            stays && m.tick > 0
+            ticks.get(nth) != Some(&m.tick)
         });
-        if let Some(signature) = base {
-            (self.beats_per_bar, self.beat_unit) = signature;
-        }
         fixed + before - self.markers.len()
     }
 }
@@ -280,12 +274,13 @@ mod tests {
         // Without the first, the second is no longer on a bar line (1344 is 3.5 bars of 4/4): on to 1536.
         p.markers.remove(0);
         assert_eq!((p.settle_signatures(), p.markers[0].tick, p.bars().locate(1536)), (1, 1536, (4, 0, 0)));
-        // Two at one bar: the later stays. One at the start is the project's own signature.
+        // Two at one bar: the later stays. One at the start opens the arrangement; patterns keep the base.
         let mut p = song(&[(0, 5, 4), (760, 3, 4), (960, 6, 8), (960, 2, 2)]);
         p.markers.push(Marker { tick: 100, name: "Verse".into(), ..Marker::default() });
-        assert_eq!(p.settle_signatures(), 4, "one moved, two doubled, one folded into the base");
-        assert_eq!(p.markers.iter().map(|m| (m.tick, m.name.as_str())).collect::<Vec<_>>(), [(100, "Verse"), (960, "2/2")]);
-        assert_eq!((p.beats_per_bar, p.beat_unit, p.bars().locate(960)), (5, 4, (2, 0, 0)));
+        assert_eq!(p.settle_signatures(), 3, "one moved, two doubled");
+        assert_eq!(p.markers.iter().map(|m| (m.tick, m.name.as_str())).collect::<Vec<_>>(), [(0, "5/4"), (100, "Verse"), (960, "2/2")]);
+        assert_eq!((p.beats_per_bar, p.beat_unit, p.bars().base.len, p.bars().locate(960)), (4, 4, 384, (2, 0, 0)));
+        assert_eq!(p.bars().sections().map(|s| (s.tick, s.len)).collect::<Vec<_>>(), [(0, 480), (960, 384)]);
         // What no signature is becomes one; at the end of time it steps back onto a bar line.
         let mut p = song(&[(MAX_TICK, 99, 3)]);
         assert_eq!(p.settle_signatures(), 1);

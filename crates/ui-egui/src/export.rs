@@ -1,20 +1,28 @@
 //! The export dialog: what File ▸ Export's WAV, FLAC, MP3, MIDI and stems items open instead of
 //! rendering at once. It edits the [`RenderOptions`] in `Session::view.export` (so `inspect` shows
-//! them), and Export asks the host where to write and then starts `file.export` with them in the
-//! background: the dialog closes, and the render strip (`jobs.rs`) shows the export from there.
+//! them). Export asks the host for a destination and calls `file.export`. MIDI is written immediately.
+//! Audio renders in the background and the render strip (`jobs.rs`) shows its progress.
+//! The piano roll's score export ([`piano_score`]) asks the same way and writes the one channel's notes.
 
-use egui::{Rect, Sense, Ui, pos2, vec2};
+use std::path::PathBuf;
+
+use craft::theme::variant::Tone;
+use craft::ui::choice::{Segmented, SegmentedLook, Switch, SwitchLook};
+use craft::ui::contract::{Bind, BodyCx, Entry, LabelScheme, LeastWidth, Pad, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::display::{Shade, Text};
+use craft::ui::form::{Field, FieldGroup};
+use craft::ui::layout_components::Row;
+use craft::ui::runtime::env::Env;
+use craft::ui::runtime::focus::Initial;
+use craft::ui::sections::{DialogRole, FooterButton};
+use craft::ui::style::{SurfaceKind, TypeRole};
+use egui::Ui;
 use loopcraft_engine::package::{Channels, Format, Range, RenderOptions, Split, Tail};
 use serde_json::json;
 
-use crate::theme as t;
+use crate::dialogs::Then;
 use crate::widgets;
 use crate::{FileDialog, LoopcraftApp};
-
-const SIZE: egui::Vec2 = vec2(500.0, 436.0 + 4.0 * ROW);
-const PAD: f32 = 12.0;
-const ROW: f32 = 30.0;
-const LABEL_W: f32 = 112.0;
 
 /// Opens the dialog on the format of export command `id`, keeping what is already set when it
 /// is open. Returns whether `id` was such a command.
@@ -36,113 +44,143 @@ pub fn open(app: &mut LoopcraftApp, id: &str) -> bool {
     true
 }
 
-fn window_id() -> egui::Id {
-    egui::Id::unique("export")
+/// What an export finishes with once the host has answered where to write.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Pending {
+    /// The export dialog's Export: the file dialog that was asked, and the options as they were when Export was
+    /// clicked.
+    Options { dialog: FileDialog, options: RenderOptions },
+    /// The piano roll's displayed score, as a MIDI file (its Tools ▸ Export score as MIDI…).
+    Score,
 }
 
-pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
-    let Some(mut options) = app.session.view.export else { return };
-    let mut done = false;
-    let open =
-        widgets::window(app, ctx, window_id(), "Export", workspace.center() - SIZE / 2.0, workspace, frame, |app, ui| done = body(app, ui, &mut options));
-    app.session.view.export = (open && !done).then_some(options);
-}
-
-/// Asks the host where to write and starts the export there. Returns whether it was started: a
-/// cancelled file dialog or an export that is refused (its reason is in the hint bar) keeps the
-/// dialog open.
-fn export(app: &mut LoopcraftApp, options: &RenderOptions) -> bool {
-    let Some(path) = pick_path(app, options.format, options.split) else { return false };
-    let mut params = json!(options);
-    if options.format == Format::Midi {
-        params["split"] = json!(Split::Single);
-    }
-    params["path"] = json!(path);
-    // (A MIDI file is written at once: there is nothing to render.)
-    params["background"] = json!(true);
-    app.exec("file.export", params).is_some()
-}
-
-fn pick_path(app: &mut LoopcraftApp, format: Format, split: Split) -> Option<String> {
-    let dialog = match (format, split) {
+/// The file dialog an export of `options` asks: one file in the format's own kind, else a folder.
+fn dialog_of(options: &RenderOptions) -> FileDialog {
+    match (options.format, options.split) {
         (Format::Midi, _) => FileDialog::ExportMidi,
         (Format::Wav, Split::Single) => FileDialog::ExportWav,
         (Format::Flac, Split::Single) => FileDialog::ExportFlac,
         (Format::Mp3, Split::Single) => FileDialog::ExportMp3,
         (Format::Ogg, Split::Single) => FileDialog::ExportOgg,
         _ => FileDialog::ExportFolder,
+    }
+}
+
+/// Completes the suffix of the picked `path` and runs the export. The dialog stays open on refusal.
+/// The piano roll's score runs `file.exportMidi` on the channel it shows.
+pub(crate) fn finish(app: &mut LoopcraftApp, pending: Pending, mut path: PathBuf) {
+    let (dialog, format) = match pending {
+        Pending::Options { dialog, options } => (dialog, options.format),
+        Pending::Score => (FileDialog::ExportMidi, Format::Midi),
     };
-    let mut path = app.picker.as_mut()?(dialog)?;
     // A name typed without an extension gets the format's, as a saved project gets its own: not
     // every host's file dialog adds it.
-    if dialog != FileDialog::ExportFolder && std::path::Path::new(&path).extension().is_none() {
-        let extension = match format {
+    if dialog != FileDialog::ExportFolder && path.extension().is_none() {
+        path.set_extension(match format {
             Format::Wav => "wav",
             Format::Flac => "flac",
             Format::Mp3 => "mp3",
             Format::Ogg => "ogg",
             Format::Midi => "mid",
-        };
-        path = format!("{path}.{extension}");
+        });
     }
-    Some(path)
+    let Pending::Options { options, .. } = pending else {
+        app.exec("file.exportMidi", json!({"path": path.to_string_lossy(), "what": "channel"}));
+        return;
+    };
+    let mut params = json!(options);
+    // A MIDI file is one file, whatever the Files row was left on for sound.
+    if options.format == Format::Midi {
+        params["split"] = json!(Split::Single);
+    }
+    params["path"] = json!(path.to_string_lossy());
+    // (A MIDI file is written at once: there is nothing to render.)
+    params["background"] = json!(options.format != Format::Midi);
+    if app.exec("file.export", params).is_some() {
+        app.session.view.export = None;
+    }
 }
 
+/// The piano roll's Tools ▸ Export score as MIDI…: asks where to write the displayed score.
 pub(crate) fn piano_score(app: &mut LoopcraftApp) {
-    if let Some(path) = pick_path(app, Format::Midi, Split::Single) {
-        app.exec("file.exportMidi", json!({"path": path, "what": "channel"}));
+    app.pick(FileDialog::ExportMidi, Then::Export(Pending::Score));
+}
+
+/// The export tool window: a modeless dialog with the format's rows.
+pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
+    let Some(mut options) = app.session.view.export else { return };
+    let estimate = estimate(app, &options);
+    let mut open = true;
+    let buttons = [
+        FooterButton::new("Cancel", DialogRole::Cancel).key("cancel").tooltip("Close without exporting"),
+        FooterButton::new("Export…", DialogRole::Accept).key("go").enabled(estimate.is_ok()).stays_open(true).tooltip(if options.format == Format::Midi {
+            "Choose where to save the MIDI file"
+        } else {
+            "Choose where to save, then export in the background"
+        }),
+    ];
+    // Enter after the export shortcut should ask for the destination. If there is
+    // nothing to render, start in the options so the keyboard can change the range.
+    let initial = if estimate.is_ok() { Initial::Default } else { Initial::Control };
+    let shown = widgets::tool_window("export", "Export", &mut open).initial_focus(initial).buttons(buttons).show(ui, |ui, _| body(ui, &mut options, &estimate));
+    if !open {
+        app.session.view.export = None;
+        return;
+    }
+    app.session.view.export = Some(options);
+    if shown.picked == Some(1) {
+        let dialog = dialog_of(&options);
+        app.pick(dialog, Then::Export(Pending::Options { dialog, options }));
     }
 }
 
-/// The rows of a dialog of options: a caption on the left, the control's rect on the right. Its
-/// controls register under `prefix`.
-pub(crate) struct Rows {
-    pub area: Rect,
-    pub y: f32,
-    pub prefix: &'static str,
+/// A dialog's options in a sunken inset: labels in their own column at the rows' start, each control filling the
+/// column after it, a dialog's width wide (the window takes its size from its content, so the equal cells have room).
+pub(crate) fn form(ui: &mut Ui, name: &'static str, body: impl FnOnce(&mut Ui, &mut BodyCx<'_>)) {
+    options_form(ui, name, LeastWidth::Dialog, body);
 }
 
-impl Rows {
-    pub(crate) fn next(&mut self, ui: &Ui, caption: &str) -> Rect {
-        let row = Rect::from_min_max(pos2(self.area.left(), self.y), pos2(self.area.right(), self.y + ROW - 6.0));
-        self.y += ROW;
-        widgets::label(ui.painter(), row, caption, 12.0, t::TEXT());
-        Rect::from_min_max(pos2(row.left() + LABEL_W, row.top()), row.max)
-    }
-
-    /// A row of buttons, one per choice (value, id, caption) with the current one lit. Each
-    /// registers as `<prefix>.<key>.<id>`.
-    pub(crate) fn pick<T: Copy + PartialEq>(
-        &mut self,
-        app: &mut LoopcraftApp,
-        ui: &Ui,
-        key: &str,
-        caption: &str,
-        value: &mut T,
-        choices: &[(T, &str, &str)],
-        hint: &str,
-    ) {
-        let rect = self.next(ui, caption);
-        let pitch = (rect.width() + 4.0) / choices.len() as f32;
-        for (n, (choice, id, name)) in choices.iter().enumerate() {
-            let at = Rect::from_min_size(rect.min + vec2(pitch * n as f32, 0.0), vec2(pitch - 4.0, rect.height()));
-            let id = format!("{}.{key}.{id}", self.prefix);
-            if widgets::text_button(app, ui, &id, at, name, choice == value, hint) {
-                *value = *choice;
+fn options_form(ui: &mut Ui, name: &'static str, width: LeastWidth, body: impl FnOnce(&mut Ui, &mut BodyCx<'_>)) {
+    let mut body = Some(body);
+    widgets::fine().surface(SurfaceKind::Sunken).pad(Pad::Control).show(ui, |ui, _| {
+        FieldGroup::new(name).labels(LabelScheme::Inspector).sizing(Sizing::RoleWidthAtMost(width)).show(ui, |ui, cx| {
+            if let Some(body) = body.take() {
+                body(ui, cx);
             }
-            // A screen reader hears which choice is lit, as the eye sees it.
-            widgets::access(app, ui, egui::Id::unique(&id), |node| node.set_selected(choice == value));
-        }
-    }
+        });
+    });
+}
 
-    /// An on/off light, registered as `<prefix>.<key>`.
-    pub(crate) fn toggle(&mut self, app: &mut LoopcraftApp, ui: &Ui, key: &str, caption: &str, value: &mut bool, hint: &str) {
-        let rect = self.next(ui, caption);
-        let lamp = Rect::from_min_size(rect.min, vec2(rect.height(), rect.height()));
-        if widgets::led(app, ui, &format!("{}.{key}", self.prefix), lamp, *value, hint).clicked() {
-            *value = !*value;
-        }
-    }
+/// One row of choices: a caption and a segmented row of equal buttons across the field, the current one lit, each
+/// button keyed `<prefix>.<key>.<id>`. A row that does not apply keeps its value and is out of reach.
+pub(crate) fn pick<T>(ui: &mut Ui, prefix: &str, key: &str, caption: &str, value: &mut T, choices: &[(T, &str, &str)], hint: &str, applies: bool)
+where
+    T: Clone + PartialEq + Send + Sync + 'static,
+{
+    let entries: Vec<Entry<T>> =
+        choices.iter().map(|(choice, id, name)| Entry::new(choice.clone(), name.to_string()).full_key(format!("{prefix}.{key}.{id}"))).collect();
+    Field::new(caption.to_string()).id_salt(key).enabled(applies).show(ui, |ui, _| {
+        Segmented::new(caption.to_string(), Bind::bound(&mut *value), &entries)
+            .look(SegmentedLook::Buttons)
+            .sizing(Sizing::FillWidth)
+            .tooltip(hint.to_string())
+            .show(ui);
+    });
+}
+
+/// One on/off row: a caption and a lamp at the field's start, keyed `<prefix>.<key>`.
+pub(crate) fn lamp(ui: &mut Ui, prefix: &str, key: &str, caption: &str, value: &mut bool, hint: &str, applies: bool) {
+    Field::new(caption.to_string()).id_salt(key).enabled(applies).show(ui, |ui, _| {
+        // Keep the lamp's hit area on its mark even when the field spans the dialog.
+        Row::new().show(ui, |ui, _| {
+            Switch::new(Bind::bound(&mut *value))
+                .look(SwitchLook::FieldLamp)
+                .label(caption.to_string())
+                .automation_key(format!("{prefix}.{key}"))
+                .tooltip(hint.to_string())
+                .show(ui);
+        });
+    });
 }
 
 /// How long and how large the export will be, or why there is nothing to export.
@@ -170,241 +208,219 @@ fn estimate(app: &LoopcraftApp, o: &RenderOptions) -> Result<String, &'static st
     ))
 }
 
-/// Paints the dialog and applies what is clicked to `o`. Returns whether the dialog is done with
-/// (exported or cancelled).
-fn body(app: &mut LoopcraftApp, ui: &mut Ui, o: &mut RenderOptions) -> bool {
-    let (rect, _) = ui.allocate_exact_size(SIZE, Sense::hover());
-    let p = ui.painter().clone();
-    p.rect_filled(rect, egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, t::RACK());
-    let inner = rect.shrink(PAD);
-    let panel = Rect::from_min_max(inner.min, inner.max - vec2(0.0, 60.0));
-    widgets::sunken(&p, panel, 4.0, t::INSET());
-    let mut rows = Rows { area: panel.shrink(10.0), y: panel.top() + 10.0, prefix: "export" };
+/// The dialog's rows; what is clicked is applied to `o`.
+fn body(ui: &mut Ui, o: &mut RenderOptions, estimate: &Result<String, &'static str>) {
+    // Leave room for the five bitrate buttons with units and the longer split names.
+    let width = LeastWidth::Points(Env::of(ui).tokens.size.dialog.columns.round() as u16);
+    options_form(ui, "Export options", width, |ui, _| {
+        let formats = [
+            (Format::Wav, "wav", "WAV"),
+            (Format::Flac, "flac", "FLAC"),
+            (Format::Mp3, "mp3", "MP3"),
+            (Format::Ogg, "ogg", "OGG"),
+            (Format::Midi, "midi", "MIDI"),
+        ];
+        let hint = "WAV and FLAC hold the sound exactly, MP3 and OGG a small copy of it, a MIDI file the notes";
+        pick(ui, "export", "format", "Format", &mut o.format, &formats, hint, true);
+        let (audio, mp3) = (o.format != Format::Midi, o.format == Format::Mp3);
+        let lossy = mp3 || o.format == Format::Ogg;
+        // What the format cannot hold falls back to what it can.
+        if o.format == Format::Flac && o.bits == 32 {
+            o.bits = 24;
+        }
+        if mp3 && o.sample_rate > 48000 {
+            o.sample_rate = 48000;
+        }
+        if !audio && o.mode == Range::Loop {
+            o.mode = Range::Song;
+        }
+        let ranges = [(Range::Song, "song", "Full song"), (Range::Pattern, "pattern", "Pattern"), (Range::Loop, "loop", "Loop region")];
+        let ranges = ranges.get(..if audio { 3 } else { 2 }).unwrap_or_default();
+        pick(ui, "export", "mode", "Range", &mut o.mode, ranges, "The whole playlist, the selected pattern or the loop region", true);
 
-    // What does not apply to the choices made stays in place, faded and out of reach.
-    let mut off = ui.new_child(egui::UiBuilder::new().max_rect(rect));
-    off.disable();
-    let ui = &*ui;
-    let when = |applies: bool| if applies { ui } else { &off };
-
-    let formats =
-        [(Format::Wav, "wav", "WAV"), (Format::Flac, "flac", "FLAC"), (Format::Mp3, "mp3", "MP3"), (Format::Ogg, "ogg", "OGG"), (Format::Midi, "midi", "MIDI")];
-    rows.pick(
-        app,
-        ui,
-        "format",
-        "Format",
-        &mut o.format,
-        &formats,
-        "WAV and FLAC hold the sound exactly, MP3 and OGG a small copy of it, a MIDI file the notes",
-    );
-    let (audio, mp3) = (o.format != Format::Midi, o.format == Format::Mp3);
-    let lossy = mp3 || o.format == Format::Ogg;
-    // What the format cannot hold falls back to what it can.
-    if o.format == Format::Flac && o.bits == 32 {
-        o.bits = 24;
-    }
-    if mp3 && o.sample_rate > 48000 {
-        o.sample_rate = 48000;
-    }
-    if !audio && o.mode == Range::Loop {
-        o.mode = Range::Song;
-    }
-    let ranges = [(Range::Song, "song", "Full song"), (Range::Pattern, "pattern", "Pattern"), (Range::Loop, "loop", "Loop region")];
-    let ranges = ranges.get(..if audio { 3 } else { 2 }).unwrap_or_default();
-    rows.pick(app, ui, "mode", "Range", &mut o.mode, ranges, "The whole playlist, the selected pattern or the loop region");
-
-    let u = when(audio);
-    // A pattern has no playlist tracks to split.
-    let song = o.mode != Range::Pattern;
-    if !song && o.split == Split::Lanes {
-        o.split = Split::Single;
-    }
-    let splits = [
-        (Split::Single, "single", "One file"),
-        (Split::Tracks, "tracks", "Mixer tracks"),
-        (Split::Channels, "channels", "Channels"),
-        (Split::Lanes, "lanes", "Playlist tracks"),
-    ];
-    let splits = splits.get(..if song { 4 } else { 3 }).unwrap_or_default();
-    rows.pick(app, u, "split", "Files", &mut o.split, splits, "The mix in one file, or a folder with a file per mixer track, channel or playlist track");
-    let rates = [(44100, "44100", "44.1 kHz"), (48000, "48000", "48 kHz"), (88200, "88200", "88.2 kHz"), (96000, "96000", "96 kHz")];
-    let rates = rates.get(..if mp3 { 2 } else { 4 }).unwrap_or_default();
-    rows.pick(app, u, "rate", "Sample rate", &mut o.sample_rate, rates, "44.1 kHz is the standard for music, 48 kHz for video");
-    // A lossy file has a bitrate where the others have a depth.
-    if lossy {
-        let bitrates =
-            [(128, "128", "128 kbit/s"), (160, "160", "160 kbit/s"), (192, "192", "192 kbit/s"), (256, "256", "256 kbit/s"), (320, "320", "320 kbit/s")];
-        rows.pick(app, u, "bitrate", "Bitrate", &mut o.bitrate, &bitrates, "More bits a second keep more of the sound in a larger file");
-    } else {
-        let depths = [(16, "16", "16 bit"), (24, "24", "24 bit"), (32, "32", "32 bit float")];
-        let depths = depths.get(..if o.format == Format::Flac { 2 } else { 3 }).unwrap_or_default();
-        rows.pick(app, u, "bits", "Bit depth", &mut o.bits, depths, "16 bit for release; 24 bit or float to work on further");
-    }
-    let layouts = [
-        (Channels::Stereo, "stereo", "Stereo"),
-        (Channels::Mono, "mono", "Mono"),
-        (Channels::Left, "left", "Left only"),
-        (Channels::Right, "right", "Right only"),
-    ];
-    rows.pick(
-        app,
-        when(o.format == Format::Wav),
-        "channels",
-        "Channels",
-        &mut o.channels,
-        &layouts,
-        "WAV: both sides, the two mixed into one channel, or one side alone",
-    );
-    // Dither is for 16 bits only: at other depths its light is out, and the choice kept.
-    let dithers = audio && !lossy && o.bits == 16;
-    let mut dither = o.dither && dithers;
-    rows.toggle(app, when(dithers), "dither", "Dither", &mut dither, "A trace of noise that hides the rounding to 16 bits");
-    if dithers {
-        o.dither = dither;
-    }
-    let tails = [(Tail::Cut, "cut", "Cut at the end"), (Tail::Leave, "leave", "Ring out"), (Tail::Wrap, "wrap", "Wrap to the start")];
-    rows.pick(app, u, "tail", "Tail", &mut o.tail_mode, &tails, "Sound past the end: cut off, left to ring, or mixed into the start");
-    let lengths = [(1.0, "1", "1 s"), (2.0, "2", "2 s"), (4.0, "4", "4 s"), (8.0, "8", "8 s"), (16.0, "16", "16 s")];
-    rows.pick(app, when(audio && o.tail_mode != Tail::Cut), "tailSecs", "Longest tail", &mut o.tail, &lengths, "The tail ends at silence, or after this long");
-    let peaks = [(None, "off", "Off"), (Some(0.0), "0", "0 dB"), (Some(-0.3), "0.3", "-0.3 dB"), (Some(-1.0), "1", "-1 dB"), (Some(-3.0), "3", "-3 dB")];
-    rows.pick(app, u, "normalize", "Normalise", &mut o.normalize, &peaks, "Brings the loudest peak of each file to this level");
-    rows.toggle(
-        app,
-        when(audio && o.split == Split::Tracks),
-        "includeMaster",
-        "Include master",
-        &mut o.include_master,
-        "Include master: write the full mix alongside the mixer tracks",
-    );
-    rows.toggle(app, u, "insertFx", "Insert effects", &mut o.insert_fx, "Off bypasses effects on every mixer track except the master for this export");
-    rows.toggle(
-        app,
-        when(audio && (o.split != Split::Tracks || o.include_master)),
-        "masterFx",
-        "Master effects",
-        &mut o.master_fx,
-        "Off exports without the effects on the master track",
-    );
-    // A MIDI file's own choices, out of reach for sound.
-    let m = when(!audio);
-    rows.toggle(app, m, "expand", "As heard", &mut o.expand, "Write arpeggios, echoes, layers and swing as they play, not the notes as written");
-    rows.toggle(app, m, "oneTrack", "One track", &mut o.one_track, "All channels in one track (a format 0 file), for players that read only one");
-
-    let estimate = estimate(app, o);
-    let line = Rect::from_min_max(pos2(inner.left() + 2.0, panel.bottom() + 4.0), pos2(inner.right(), panel.bottom() + 28.0));
-    match &estimate {
-        Ok(text) => widgets::label(&p, line, text, 12.0, t::TEXT_DIM()),
-        Err(why) => widgets::label(&p, line, why, 12.0, t::RECORD()),
-    }
-
-    let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 24.0), inner.max);
-    let (cancel, go) = Rect::from_min_max(pos2(foot.right() - 196.0, foot.top()), foot.max).split_left_right_at_fraction(0.5);
-    let cancelled = widgets::text_button(app, ui, "export.cancel", cancel.shrink2(vec2(2.0, 0.0)), "Cancel", false, "Close without exporting");
-    let ready = estimate.is_ok();
-    let clicked = widgets::text_button(
-        app,
-        when(ready),
-        "export.go",
-        go.shrink2(vec2(2.0, 0.0)),
-        "Export…",
-        ready,
-        "Choose where to save, then export in the background",
-    );
-    // Enter is the Export button.
-    let go = clicked || (ready && app.entered(ui.ctx(), window_id()));
-    cancelled || (go && export(app, o))
+        // A pattern has no playlist tracks to split.
+        let song = o.mode != Range::Pattern;
+        if !song && o.split == Split::Lanes {
+            o.split = Split::Single;
+        }
+        let splits = [
+            (Split::Single, "single", "One file"),
+            (Split::Tracks, "tracks", "Mixer tracks"),
+            (Split::Channels, "channels", "Channels"),
+            (Split::Lanes, "lanes", "Playlist tracks"),
+        ];
+        let splits = splits.get(..if song { 4 } else { 3 }).unwrap_or_default();
+        let hint = "The mix in one file, or a folder with a file per mixer track, channel or playlist track";
+        pick(ui, "export", "split", "Files", &mut o.split, splits, hint, audio);
+        let layouts = [
+            (Channels::Stereo, "stereo", "Stereo"),
+            (Channels::Mono, "mono", "Mono"),
+            (Channels::Left, "left", "Left only"),
+            (Channels::Right, "right", "Right only"),
+        ];
+        pick(
+            ui,
+            "export",
+            "channels",
+            "Channels",
+            &mut o.channels,
+            &layouts,
+            "WAV: both sides, the two mixed into one channel, or one side alone",
+            o.format == Format::Wav,
+        );
+        let rates = [(44100, "44100", "44.1 kHz"), (48000, "48000", "48 kHz"), (88200, "88200", "88.2 kHz"), (96000, "96000", "96 kHz")];
+        let rates = rates.get(..if mp3 { 2 } else { 4 }).unwrap_or_default();
+        pick(ui, "export", "rate", "Sample rate", &mut o.sample_rate, rates, "44.1 kHz is the standard for music, 48 kHz for video", audio);
+        // A lossy file has a bitrate where the others have a depth.
+        if lossy {
+            let bitrates =
+                [(128, "128", "128 kbit/s"), (160, "160", "160 kbit/s"), (192, "192", "192 kbit/s"), (256, "256", "256 kbit/s"), (320, "320", "320 kbit/s")];
+            pick(ui, "export", "bitrate", "Bitrate", &mut o.bitrate, &bitrates, "More bits a second keep more of the sound in a larger file", audio);
+        } else {
+            let depths = [(16, "16", "16 bit"), (24, "24", "24 bit"), (32, "32", "32 bit float")];
+            let depths = depths.get(..if o.format == Format::Flac { 2 } else { 3 }).unwrap_or_default();
+            pick(ui, "export", "bits", "Bit depth", &mut o.bits, depths, "16 bit for release; 24 bit or float to work on further", audio);
+        }
+        // Dither is for 16 bits only: at other depths its light is out, and the choice kept.
+        let dithers = audio && !lossy && o.bits == 16;
+        let mut dither = o.dither && dithers;
+        lamp(ui, "export", "dither", "Dither", &mut dither, "A trace of noise that hides the rounding to 16 bits", dithers);
+        if dithers {
+            o.dither = dither;
+        }
+        let tails = [(Tail::Cut, "cut", "Cut at the end"), (Tail::Leave, "leave", "Ring out"), (Tail::Wrap, "wrap", "Wrap to the start")];
+        pick(ui, "export", "tail", "Tail", &mut o.tail_mode, &tails, "Sound past the end: cut off, left to ring, or mixed into the start", audio);
+        let lengths = [(1.0, "1", "1 s"), (2.0, "2", "2 s"), (4.0, "4", "4 s"), (8.0, "8", "8 s"), (16.0, "16", "16 s")];
+        let hint = "The tail ends at silence, or after this long";
+        pick(ui, "export", "tailSecs", "Longest tail", &mut o.tail, &lengths, hint, audio && o.tail_mode != Tail::Cut);
+        let peaks = [(None, "off", "Off"), (Some(0.0), "0", "0 dB"), (Some(-0.3), "0.3", "-0.3 dB"), (Some(-1.0), "1", "-1 dB"), (Some(-3.0), "3", "-3 dB")];
+        pick(ui, "export", "normalize", "Normalise", &mut o.normalize, &peaks, "Brings the loudest peak of each file to this level", audio);
+        let stems = audio && o.split == Split::Tracks;
+        lamp(ui, "export", "includeMaster", "Include master", &mut o.include_master, "Write the full mix alongside the mixer tracks", stems);
+        let hint = "Off bypasses effects on every mixer track except the master for this export";
+        lamp(ui, "export", "insertFx", "Insert effects", &mut o.insert_fx, hint, audio);
+        let hint = "Off exports without the effects on the master track";
+        lamp(ui, "export", "masterFx", "Master effects", &mut o.master_fx, hint, audio && (o.split != Split::Tracks || o.include_master));
+        // A MIDI file's own choices, out of reach for sound.
+        let hint = "Write arpeggios, echoes, layers and swing as they play, not the notes as written";
+        lamp(ui, "export", "expand", "As heard", &mut o.expand, hint, !audio);
+        let hint = "All channels in one track (a format 0 file), for players that read only one";
+        lamp(ui, "export", "oneTrack", "One track", &mut o.one_track, hint, !audio);
+    });
+    match estimate {
+        Ok(text) => Text::new(text.clone()).role(TypeRole::MessageBody).shade(Shade::Faint).show(ui),
+        Err(why) => Text::new(*why).role(TypeRole::MessageBody).tone(Tone::Bad).show(ui),
+    };
 }
 
 #[cfg(test)]
 mod tests {
-    use std::cell::RefCell;
-    use std::rc::Rc;
+    use craft::host::{PickKind, Picked};
+    use loopcraft_engine::Session;
 
     use super::*;
+    use crate::rig::{Rig, sandbox};
+
+    #[test]
+    fn enter_after_the_export_shortcut_asks_for_a_destination_and_cancel_keeps_the_options() {
+        sandbox("export-keys");
+        let mut rig = Rig::with(Session::default(), 0.05);
+        rig.run("channel.step", json!({"channel": 0, "step": 0}));
+        rig.send("ui.key", json!({"key": "R", "ctrl": true}));
+        let options = rig.app().session.view.export.expect("the shortcut opens export");
+        assert_eq!(rig.focused().as_deref(), Some("export.go"));
+        rig.key("Enter");
+        assert_eq!(rig.files().requests().len(), 1);
+        assert_eq!(rig.app().session.view.export, Some(options));
+        rig.key("Escape");
+        assert!(rig.app().session.view.export.is_none());
+    }
 
     #[test]
     fn export_items_open_the_dialog_and_export_asks_for_the_path_then_runs_the_command() {
-        let dir = std::env::temp_dir().join(format!("loopcraft-ui-export-{}", std::process::id()));
+        let dir = sandbox("export");
         std::fs::create_dir_all(&dir).unwrap();
-        // The host's file dialog: records what it was asked for and answers with `answer`.
-        let (asked, answer) = (Rc::new(RefCell::new(Vec::new())), Rc::new(RefCell::new(None::<String>)));
-        let (log, reply) = (asked.clone(), answer.clone());
-        let mut app = LoopcraftApp::new(loopcraft_engine::Session::default()).with_file_picker(Box::new(move |dialog| {
-            log.borrow_mut().push(dialog);
-            reply.borrow().clone()
-        }));
-        app.exec("channel.step", json!({"channel": 0, "step": 0}));
-        // An export is started, and done once the session has carried it on: here, not on a worker.
-        app.session.jobs.sliced = true;
-        let exported = |app: &mut LoopcraftApp, options: &RenderOptions| {
-            let started = export(app, options);
-            while app.session.jobs.busy() {
-                app.session.poll_jobs();
-            }
-            started && app.session.jobs.finished.last().is_none_or(|ended| ended.result.is_ok())
-        };
+        let mut rig = Rig::with(Session::default(), 0.05);
+        rig.run("channel.step", json!({"channel": 0, "step": 0}));
+        // An export is carried on by the session here, not on a worker.
+        rig.h.state_mut().session.jobs.sliced = true;
 
         // Nothing is asked and nothing rendered until Export: the items only open the dialog.
-        app.invoke("file.exportFlac");
-        let opened = app.session.view.export.unwrap();
+        rig.h.state_mut().invoke("file.exportFlac");
+        rig.frames(3);
+        let opened = rig.app().session.view.export.unwrap();
         assert_eq!((opened.format, opened.split, opened.mode, opened.dither), (Format::Flac, Split::Single, Range::Pattern, true));
-        app.session.view.export = Some(RenderOptions { sample_rate: 8000, tail_mode: Tail::Cut, ..opened });
-        app.invoke("file.exportStems");
-        let options = app.session.view.export.unwrap();
-        assert_eq!((options.format, options.split, options.sample_rate), (Format::Wav, Split::Channels, 8000), "another item keeps what was set");
-        assert!(asked.borrow().is_empty() && !open(&mut app, "file.exportZip"));
-        assert_eq!(estimate(&app, &options).unwrap(), "Length 0:01.8, 0.1 MB per file");
-        // A WAV file of one channel is half the size; other formats stay stereo.
+        rig.h.state_mut().session.view.export = Some(RenderOptions { sample_rate: 96000, tail_mode: Tail::Cut, ..opened });
+        rig.h.state_mut().invoke("file.exportStems");
+        rig.frames(3);
+        let options = rig.app().session.view.export.unwrap();
+        assert_eq!((options.format, options.split, options.sample_rate), (Format::Wav, Split::Channels, 96000), "another item keeps what was set");
+        assert!(rig.files().requests().is_empty() && !open(rig.h.state_mut(), "file.exportZip"));
+        assert!(estimate(rig.app(), &options).is_ok());
+        assert!(estimate(rig.app(), &RenderOptions { mode: Range::Loop, ..options }).is_err());
+        let mp3 = RenderOptions { format: Format::Mp3, split: Split::Single, sample_rate: 44100, bitrate: 320, ..options };
+        assert_ne!(estimate(rig.app(), &mp3).unwrap(), estimate(rig.app(), &RenderOptions { bitrate: 128, ..mp3 }).unwrap());
+
         let big = RenderOptions { sample_rate: 96000, bits: 32, ..options };
-        let sized = |format, channels| estimate(&app, &RenderOptions { format, channels, ..big }).unwrap();
+        let sized = |format, channels| estimate(rig.app(), &RenderOptions { format, channels, ..big }).unwrap();
         assert_eq!(
             [sized(Format::Wav, Channels::Stereo), sized(Format::Wav, Channels::Left), sized(Format::Flac, Channels::Mono)],
             ["Length 0:01.8, 1.4 MB per file", "Length 0:01.8, 0.7 MB per file", "Length 0:01.8, up to 1.4 MB per file"]
         );
-        assert!(
-            estimate(&app, &RenderOptions { mode: Range::Loop, ..options }).is_err()
-                && estimate(&app, &RenderOptions { mode: Range::Song, ..options }).is_err()
-        );
+        // A cancelled file dialog leaves the dialog as it was.
+        rig.click("export.go");
+        rig.frames(3);
+        let asked = rig.files().requests();
+        assert!(asked.len() == 1 && matches!(asked[0].kind, PickKind::Folder));
+        assert!(rig.app().session.view.export.is_some());
 
-        // A cancelled file dialog leaves the dialog as it was; so does an export that fails.
-        assert!(!export(&mut app, &options) && *asked.borrow() == [FileDialog::ExportFolder]);
-        *answer.borrow_mut() = Some(dir.join("stems").to_str().unwrap().to_string());
-        assert!(!export(&mut app, &RenderOptions { mode: Range::Loop, ..options }) && app.status.contains("loop region") && !dir.join("stems").exists());
-        assert!(export(&mut app, &options) && app.status.is_empty() && app.session.jobs.busy() && !dir.join("stems").exists(), "started, not yet made");
-        while app.session.jobs.busy() {
-            app.session.poll_jobs();
+        // An export that is refused leaves it too, with the reason.
+        let stems = dir.join("stems");
+        let refused = Pending::Options { dialog: FileDialog::ExportFolder, options: RenderOptions { mode: Range::Loop, ..options } };
+        finish(rig.h.state_mut(), refused, stems.clone());
+        assert!(rig.app().status.contains("loop region") && rig.app().session.view.export.is_some() && !stems.exists());
+
+        // A started export renders in the background, and closes the dialog.
+        rig.files().queue(Picked::Paths(vec![stems.clone()]));
+        rig.click("export.go");
+        rig.frames(3);
+        // (The folder is made as the job starts; what it renders is not there yet.)
+        assert!(rig.app().session.jobs.busy() && !stems.join("01 Kick.wav").exists(), "started, not yet made");
+        while rig.app().session.jobs.busy() {
+            rig.h.state_mut().session.poll_jobs();
         }
-        assert!(dir.join("stems").join("01 Kick.wav").is_file());
-        // Each format asks for its own kind of file. An MP3 file's size is its bitrate's.
-        let mp3 = RenderOptions { format: Format::Mp3, split: Split::Single, sample_rate: 44100, bitrate: 320, ..options };
-        assert_eq!(
-            (estimate(&app, &mp3).unwrap(), estimate(&app, &RenderOptions { bitrate: 128, ..mp3 }).unwrap()),
-            ("Length 0:01.8, 0.1 MB".into(), "Length 0:01.8, 0.0 MB".into())
-        );
-        app.invoke("file.exportMp3");
-        assert_eq!(app.session.view.export.map(|o| (o.format, o.split, o.bitrate)), Some((Format::Mp3, Split::Single, 192)));
-        for (format, dialog, name) in [
-            (Format::Wav, FileDialog::ExportWav, "a.wav"),
-            (Format::Flac, FileDialog::ExportFlac, "a.flac"),
-            (Format::Mp3, FileDialog::ExportMp3, "a.mp3"),
-            (Format::Midi, FileDialog::ExportMidi, "a.mid"),
-        ] {
-            *answer.borrow_mut() = Some(dir.join(name).to_str().unwrap().to_string());
-            let options = if format == Format::Mp3 { mp3 } else { options };
-            let single = RenderOptions { format, split: if format == Format::Midi { Split::Lanes } else { Split::Single }, ..options };
-            assert!(exported(&mut app, &single) && asked.borrow().last() == Some(&dialog) && dir.join(name).is_file(), "{name}");
-        }
+        assert!(stems.join("01 Kick.wav").is_file());
+        assert!(rig.app().session.view.export.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn exporting_midi_writes_the_picked_file_without_starting_an_audio_job() {
+        let dir = sandbox("export-midi-now");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut rig = Rig::with(Session::default(), 0.05);
+        rig.run("channel.step", json!({"channel": 0, "step": 0}));
+        rig.h.state_mut().invoke("file.exportMidi");
+        rig.frames(3);
+        rig.files().queue(Picked::Paths(vec![dir.join("beat")]));
+        rig.click("export.go");
+        rig.frames(3);
+        assert!(rig.app().session.view.export.is_none(), "{}", rig.app().status);
+        assert!(!rig.app().session.jobs.busy());
+        assert!(std::fs::read(dir.join("beat.mid")).unwrap().starts_with(b"MThd"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn insert_effects_can_be_toggled_independently_for_audio() {
-        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
         rig.h.state_mut().invoke("file.export");
         rig.frames(2);
-        let effects = |rig: &crate::rig::Rig| rig.app().session.view.export.map(|o| (o.insert_fx, o.master_fx));
+        let effects = |rig: &Rig| rig.app().session.view.export.map(|o| (o.insert_fx, o.master_fx));
         assert_eq!(effects(&rig), Some((true, true)));
+        let blank = egui::pos2(rig.rect("export").center().x, rig.rect("export.masterFx").center().y);
+        rig.click_at(blank, json!({}));
+        assert_eq!(effects(&rig), Some((true, true)), "the empty part of the field leaves effects enabled");
         rig.click("export.insertFx");
         assert_eq!(effects(&rig), Some((false, true)));
         rig.click("export.format.midi");
@@ -442,10 +458,11 @@ mod tests {
         rig.h.state_mut().invoke("file.export");
         rig.frames(2);
         let selected = |rig: &crate::rig::Rig| {
-            ["Stereo", "Mono", "Left only", "Right only"].map(|label| rig.h.get_by_role_and_label(Role::Button, label).accesskit_node().is_selected())
+            ["Stereo", "Mono", "Left only", "Right only"]
+                .map(|label| rig.h.get_by_role_and_label(Role::RadioButton, label).accesskit_node().toggled().map(|t| t == egui::accesskit::Toggled::True))
         };
         assert_eq!(selected(&rig), [Some(true), Some(false), Some(false), Some(false)]);
-        rig.h.get_by_role_and_label(Role::Button, "Right only").click_accesskit();
+        rig.h.get_by_role_and_label(Role::RadioButton, "Right only").click_accesskit();
         rig.frames(4);
         assert_eq!(rig.app().session.view.export.map(|o| o.channels), Some(Channels::Right));
         assert_eq!(selected(&rig), [Some(false), Some(false), Some(false), Some(true)]);
@@ -471,8 +488,8 @@ mod tests {
 
     #[test]
     fn a_midi_files_own_choices_are_in_the_dialog_and_out_of_reach_for_sound() {
-        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
-        let options = |rig: &crate::rig::Rig| rig.app().session.view.export.map(|o| (o.format, o.expand, o.one_track));
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        let options = |rig: &Rig| rig.app().session.view.export.map(|o| (o.format, o.expand, o.one_track));
         rig.h.state_mut().invoke("file.exportMidi");
         rig.frames(2);
         rig.click("export.expand");

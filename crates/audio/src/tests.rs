@@ -175,6 +175,35 @@ fn metronome_clicks_on_beats_but_stays_out_of_the_meters() {
 }
 
 #[test]
+fn a_metronome_given_a_track_plays_through_its_fader_and_mute_only() {
+    let mut p = kick_pattern();
+    (p.tempo, p.channels[0].insert, p.channels[0].volume) = (120.0, 1, 0.3);
+    let play = |p: &Project, track: Option<usize>, metronome: bool| {
+        let mut r = Renderer::new(Arc::new(p.clone()), bank(), 8000.0);
+        (r.metronome, r.metronome_track) = (metronome, track);
+        r.play();
+        let mut block = vec![0.0f32; 16000];
+        r.render(&mut block);
+        (block, r.peaks.clone())
+    };
+    let (music, _) = play(&p, None, false);
+    let click = |block: &[f32]| block.iter().zip(&music).map(|(a, b)| (a - b).powi(2)).sum::<f32>();
+    let (full, peaks) = play(&p, Some(2), true);
+    assert!(click(&full) > 0.5 && peaks[2][0] > 0.1, "heard, and on its track's meter");
+    p.mixer[2].volume = 0.25;
+    let (low, peaks) = play(&p, Some(2), true);
+    assert!((click(&low) / click(&full) - 0.0625).abs() < 0.01, "{}", click(&low) / click(&full));
+    assert!(peaks[1][0] > 0.01 && peaks[2][0] < 0.1, "the music on its own track, the click turned down on its");
+    p.mixer[2].muted = true;
+    assert_eq!(play(&p, Some(2), true).0, music, "muted, only the music is left");
+    // A track that is not there plays the click straight out, as without one.
+    assert_eq!(play(&p, Some(999), true).0, play(&p, None, true).0);
+    p.mixer[0].volume = 0.0;
+    assert!(play(&p, Some(0), true).0.iter().all(|&s| s == 0.0), "the master fader controls a click routed to Master");
+    assert!(play(&p, None, true).0.iter().any(|s| s.abs() > 0.01), "Output bypasses the master fader");
+}
+
+#[test]
 fn swing_delays_the_off_beat_sixteenths() {
     let onset = |swing: f32| {
         let mut p = Project { tempo: 120.0, swing, ..Project::default() };

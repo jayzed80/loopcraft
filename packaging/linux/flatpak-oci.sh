@@ -16,7 +16,7 @@ HERE="$ROOT/packaging/linux"
 
 PUSH=0
 TARBALL=""
-while [ $# -gt 0 ]; do
+while [[ $# -gt 0 ]]; do
   case "$1" in
     --push) PUSH=1; shift ;;
     -h | --help) sed -n '2,12p' "$0"; exit 0 ;;
@@ -38,18 +38,18 @@ OUT_OCI="$DIST/$BASENAME-oci"
 echo "==> Building Flatpak OCI layout for $BASENAME"
 "$HERE/flatpak-bundle.sh" --oci --no-test "${TARBALL:-}"
 
-[ -d "$OUT_OCI" ] || { echo "error: $OUT_OCI layout not generated" >&2; exit 1; }
+[[ -d "$OUT_OCI" ]] || { echo "error: $OUT_OCI layout not generated" >&2; exit 1; }
 
 REGISTRY="${REGISTRY:-ghcr.io/${GITHUB_REPOSITORY:-storytold/loopcraft}}"
 TAG="${TAG:-$VERSION-$ARCH}"
 
 echo "==> OCI layout ready at $OUT_OCI (Target: $REGISTRY:$TAG)"
 
-if [ "$PUSH" = 1 ]; then
+if [[ "$PUSH" = 1 ]]; then
   command -v skopeo >/dev/null || { echo "error: skopeo is required to push OCI images (apt install skopeo)" >&2; exit 1; }
 
   AUTH_ARGS=()
-  if [ -n "${GITHUB_TOKEN:-}" ]; then
+  if [[ -n "${GITHUB_TOKEN:-}" ]]; then
     AUTH_ARGS=(--dest-creds "${GITHUB_ACTOR:-dylanmtaylor}:$GITHUB_TOKEN")
   fi
 

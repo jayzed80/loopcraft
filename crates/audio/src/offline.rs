@@ -8,8 +8,9 @@ use loopcraft_dsp::AudioBuffer;
 use loopcraft_project::{EffectSlot, Project, Tick};
 
 use crate::fx::{FxChain, latency};
+use crate::hosted::Place;
 use crate::more::Song;
-use crate::{Hosts, Impulses, MAX_RENDER_FRAMES, PlayMode, Renderer, SampleBank};
+use crate::{Hosts, Impulses, MAX_RENDER_FRAMES, PlayMode, Renderer, SampleBank, Unloaded};
 
 const BLOCK: usize = 1024;
 
@@ -17,7 +18,7 @@ const BLOCK: usize = 1024;
 const QUIET: f32 = 1e-5;
 
 /// An effect chain run over a buffer offline, as the mixer runs the effects of an insert (the
-/// same [`FxChain`]): what the audio editor applies to a selection. Like [`Offline`], it can be
+/// same `FxChain`): what the audio editor applies to a selection. Like [`Offline`], it can be
 /// put down and picked up again, a block at a time.
 pub struct FxRender {
     slots: Vec<EffectSlot>,
@@ -159,6 +160,7 @@ impl Offline {
         let mut r = Renderer::new(project, bank, sample_rate as f32);
         r.mode = mode;
         r.looping = false;
+        r.unloaded = Some(Unloaded::default());
         let tail = (max_tail_secs.max(0.0) * sample_rate as f32) as usize;
         Offline { late: r.latency(), r, out: AudioBuffer { sample_rate, channels: vec![Vec::new(), Vec::new()] }, body: 0, tail, phase: Phase::Body }
     }
@@ -248,7 +250,7 @@ impl Offline {
                     }
                     Phase::Held(if self.body == 0 { 0 } else { self.r.latency() })
                 } else {
-                    let frames = (left as usize).min(BLOCK);
+                    let frames = self.r.turn((left as usize).min(BLOCK));
                     self.more(frames);
                     self.body += frames;
                     Phase::Body
@@ -279,6 +281,15 @@ impl Offline {
             self.block();
         }
         !matches!(self.phase, Phase::Done)
+    }
+
+    /// The installed plugins that did not load where this render would have heard them so far:
+    /// each place once, in the order first missed, with why it did not load ([`Hosts::failure`]).
+    /// An instrument is missed where it held notes, an effect where it was switched on, as
+    /// automation had it, on a mixer track whose sound reaches the output.
+    pub fn unloaded(&self) -> impl Iterator<Item = (Place, &str)> {
+        let places = self.r.unloaded.iter().flat_map(|unloaded| &unloaded.places);
+        places.filter_map(|(place, uid)| Some((*place, self.r.hosts.failure(*uid)?)))
     }
 
     /// Frames made so far: what tells how far along the render is.

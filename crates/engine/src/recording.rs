@@ -53,7 +53,7 @@ use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
     cmd("options.recordAudio", "Record audio input", "Options/Record audio input", "", "on? (toggles when omitted)", |s, p| {
-        s.record_audio = flag(p, "on").unwrap_or(!s.record_audio);
+        s.record_audio = flag(p, "on")?.unwrap_or(!s.record_audio);
         Ok(json!({"on": s.record_audio}))
     }),
     cmd(
@@ -65,7 +65,7 @@ pub const COMMANDS: &[Command] = &[
         record_import,
     ),
     no_history(cmd("options.monitorInput", "Monitor input", "Options/Monitor input", "", "on? (toggles when omitted)", |s, p| {
-        s.monitor_input = flag(p, "on").unwrap_or(!s.monitor_input);
+        s.monitor_input = flag(p, "on")?.unwrap_or(!s.monitor_input);
         Ok(json!({"on": s.monitor_input}))
     })),
     no_history(cmd(
@@ -385,7 +385,7 @@ fn lone_insert(project: &Project, track: usize) -> Option<usize> {
 fn arm_track(s: &mut Session, p: &Value) -> Result<Value> {
     let track = index(p, "track", s.view.arrange.armed.unwrap_or(0))?;
     let found = s.project.tracks.get(track).ok_or_else(|| missing("track", track))?;
-    let on = flag(p, "on").unwrap_or(s.view.arrange.armed != Some(track));
+    let on = flag(p, "on")?.unwrap_or(s.view.arrange.armed != Some(track));
     if on && found.locked {
         return Err(Error::BadParam(format!("track {track} is locked to its content: unlock it to record onto it")));
     }
@@ -442,6 +442,7 @@ pub(crate) fn core(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 /// and an audio clip of it in the playlist. The file is used where it is.
 fn record_import(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
+    let muted = flag(p, "muted")?.unwrap_or(false);
     let name = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("Take");
     let added = core(s, "channel.add", &json!({"kind": "sampler", "sample": path, "name": name}))?;
     if s.sample(path).is_none() {
@@ -464,7 +465,7 @@ fn record_import(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let clip = core(s, "playlist.addClip", &json!({"audio": channel, "track": track, "start": tick(p, "tick").unwrap_or(0)}))?;
     if let Some(added) = s.edit().clips.last_mut() {
-        added.muted = flag(p, "muted").unwrap_or(false);
+        added.muted = muted;
         added.group = p.get("group").and_then(Value::as_u64).and_then(|group| u32::try_from(group).ok()).unwrap_or(0);
     }
     Ok(json!({"channel": channel, "clip": clip["clip"], "track": track, "path": path}))
@@ -483,9 +484,10 @@ impl Session {
 
     /// Keeps a recorded take that capture began at `start_tick`: cuts the latency it is handed
     /// from its head ([`Take::compensation`], recorded in the result), cuts it into its passes
-    /// (see the module), and for each writes a WAV file (24-bit, `Take <n>.wav`, or named after
-    /// the armed track), then adds its channel and its playlist clip: on the armed track, else
-    /// the one `free_track` picks. All of it is one undo step. Undo leaves the files on disk.
+    /// (see the module), and for each writes a WAV file (in the format of the `record_bits`
+    /// preference, `Take <n>.wav`, or named after the armed track), then adds its channel and its
+    /// playlist clip: on the armed track, else the one `free_track` picks. All of it is one undo
+    /// step. Undo leaves the files on disk.
     pub fn commit_take(&mut self, mut audio: AudioBuffer, start_tick: u32, take: &Take) -> Result<Value> {
         if audio.frames() == 0 || audio.sample_rate == 0 {
             return Err(Error::BadParam("the take is empty: nothing was recorded".into()));
@@ -495,13 +497,15 @@ impl Session {
         if late >= audio.frames() {
             return Err(Error::BadParam("the take is shorter than the latency it was recorded with: nothing was kept".into()));
         }
+        let format = WavFormat::from_bits(u64::from(crate::prefs::stored().record_bits)).unwrap_or(WavFormat::Pcm24);
+        let full_scale = if format == WavFormat::Float32 { f32::MAX } else { 1.0 };
         for channel in &mut audio.channels {
             channel.drain(..late.min(channel.len()));
             channel.splice(0..0, std::iter::repeat_n(0.0, pad));
-            // What plays now is what the file will play: PCM clips at full scale, and a broken
-            // driver's NaN is silence.
+            // What plays now is what the file will play: PCM clips at full scale (float keeps
+            // what is above it), and a broken driver's NaN is silence.
             for s in channel.iter_mut() {
-                *s = if s.is_finite() { s.clamp(-1.0, 1.0) } else { 0.0 };
+                *s = if s.is_finite() { s.clamp(-full_scale, full_scale) } else { 0.0 };
             }
         }
         let passes = passes(&self.project, audio.frames(), audio.sample_rate, start_tick, take);
@@ -528,7 +532,8 @@ impl Session {
             let piece = AudioBuffer { sample_rate: audio.sample_rate, channels: piece };
             let rate = kept_rate(piece.frames(), piece.sample_rate, take.rate);
             let kept = if rate == piece.sample_rate { piece } else { loopcraft_dsp::resample(&piece, rate) };
-            let path = self.keep_wav(&kept, |n| name.as_ref().map_or_else(|| format!("Take {n}.wav"), |name| format!("{name} take {n}.wav")))?;
+            let path =
+                self.keep_bytes(&encode_wav(&kept, format), |n| name.as_ref().map_or_else(|| format!("Take {n}.wav"), |name| format!("{name} take {n}.wav")))?;
             // Saves decoding it again, and replaces audio the bank may still hold under a reused name.
             self.add_sample(&path, kept);
             if step.is_empty() {
@@ -721,6 +726,44 @@ mod tests {
         assert!(file.exists(), "undo keeps the recording");
         assert_eq!(s.commit_take(sine(100), 0, &Take::default()).unwrap()["path"], dir.join("recordings").join("Take 2.wav").to_str().unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_take_is_written_in_the_chosen_format_and_float_keeps_its_peaks() {
+        let (mut s, dir) = session("bits");
+        // The format (1 PCM, 3 float) and the bits of a WAV file's `fmt ` chunk; an extensible
+        // one (0xFFFE) names its format at the head of its sub-format.
+        let header = |out: &Value| {
+            let wav = std::fs::read(out["path"].as_str().unwrap()).unwrap();
+            let at = wav.windows(4).position(|id| id == b"fmt ").unwrap() + 8;
+            let word = |at: usize| u16::from_le_bytes([wav[at], wav[at + 1]]);
+            let (tag, bits) = (if word(at) == 0xFFFE { word(at + 24) } else { word(at) }, word(at + 14));
+            (tag, bits, wav)
+        };
+        let loud = || {
+            let mut audio = sine(4800);
+            audio.channels[0][100] = 1.5;
+            audio.channels[1][100] = f32::NAN;
+            audio
+        };
+        let (tag, bits, _) = header(&s.commit_take(loud(), 0, &Take::default()).unwrap());
+        assert_eq!((tag, bits), (1, 24), "24-bit PCM, as before");
+
+        s.execute("options.set", &json!({"record_bits": 32})).unwrap();
+        let (tag, bits, wav) = header(&s.commit_take(loud(), 0, &Take::default()).unwrap());
+        assert_eq!((tag, bits), (3, 32));
+        let disk = loopcraft_audiofile::decode(wav, Some("wav")).unwrap();
+        assert!((disk.peak() - 1.5).abs() < 1e-6 && disk.channels[1][100] == 0.0, "the peak above full scale is kept; NaN is silence");
+
+        s.execute("options.set", &json!({"record_bits": 16})).unwrap();
+        let (tag, bits, wav) = header(&s.commit_take(loud(), 0, &Take::default()).unwrap());
+        assert_eq!((tag, bits), (1, 16));
+        assert!(loopcraft_audiofile::decode(wav, Some("wav")).unwrap().peak() <= 1.0, "PCM clips at full scale");
+
+        // Any other depth is refused and changes nothing.
+        assert!(s.execute("options.set", &json!({"record_bits": 20})).is_err());
+        assert_eq!(s.prefs().record_bits, 16);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

@@ -149,6 +149,15 @@ impl Default for RecordOptions {
     }
 }
 
+/// The destination row and the MIDI input whose pitches sound independently there.
+type InputGroup = (u32, Option<(Arc<str>, u8)>);
+
+#[derive(Default)]
+struct HeldInput {
+    keys: InputKeys,
+    strikes: BTreeMap<u8, u64>,
+}
+
 /// What is being played and recorded right now. Not saved.
 #[derive(Default)]
 pub struct Live {
@@ -163,7 +172,8 @@ pub struct Live {
     pub start: f64,
     /// The keys that are down.
     held: u32,
-    input_keys: BTreeMap<u32, InputKeys>,
+    input_keys: BTreeMap<InputGroup, HeldInput>,
+    last_strike: u64,
     sounding_channels: BTreeMap<u32, Arc<u32>>,
     /// The grid of the chord written at the step cursor: the cursor moves on when its keys are up.
     stepped: Option<Tick>,
@@ -291,6 +301,7 @@ impl Target {
 
 /// A note in the score log.
 struct Played {
+    strike: u64,
     /// The id of the channel it was played on.
     channel: u32,
     key: u8,
@@ -328,17 +339,23 @@ impl PartialEq for HeldChannel {
 }
 
 impl Live {
+    /// A nonzero ID to distinguish live notes sharing a channel and pitch.
+    pub fn next_strike(&mut self) -> u64 {
+        self.last_strike = self.last_strike.wrapping_add(1).max(1);
+        self.last_strike
+    }
+
     pub fn hold_channel(&mut self, id: u32) -> HeldChannel {
         HeldChannel(Arc::downgrade(self.sounding_channels.entry(id).or_insert_with(|| Arc::new(id))))
     }
 
     pub(crate) fn retain_channels(&mut self, ids: &[u32]) {
         let mut released = 0;
-        self.input_keys.retain(|id, keys| {
+        self.input_keys.retain(|(id, _), input| {
             if ids.contains(id) {
                 true
             } else {
-                released += keys.sounding_count();
+                released += input.keys.sounding_count();
                 false
             }
         });
@@ -365,6 +382,11 @@ impl Live {
         self.pass.as_ref().is_some_and(|pass| pass.pattern.is_some())
     }
 
+    /// The pattern the open take records into, which stays put when another is selected.
+    pub fn recording_pattern(&self) -> Option<usize> {
+        self.pass.as_ref().and_then(|pass| pass.pattern)
+    }
+
     pub(crate) fn follow_patterns(&mut self, now: &impl Fn(usize) -> Option<usize>) {
         if let Some(pass) = &mut self.pass {
             pass.pattern = pass.pattern.and_then(now);
@@ -386,7 +408,9 @@ impl Live {
             while self.log.len() > LOG_NOTES || self.log.front().is_some_and(|old| now - old.at > LOG_SECS) {
                 self.log.pop_front();
             }
-        } else if let Some(down) = self.log.iter_mut().rev().find(|n| n.channel == note.channel && n.key == note.key && n.secs.is_none()) {
+        } else if let Some(down) =
+            self.log.iter_mut().rev().find(|n| n.channel == note.channel && n.key == note.key && n.strike == note.strike && n.secs.is_none())
+        {
             down.secs = Some((note.at - down.at).max(0.0));
         }
     }
@@ -396,8 +420,8 @@ impl Live {
 /// playback, unless `play` is false (a record marker arms Record and must not restart a stopped song).
 fn arm(s: &mut Session, p: &Value) -> Result<Value> {
     let was = s.live.armed;
-    s.live.armed = flag(p, "on").unwrap_or(!was);
-    let play = s.record.play_on_record && flag(p, "play").unwrap_or(true);
+    let play = flag(p, "play")?.unwrap_or(true) && s.record.play_on_record;
+    s.live.armed = flag(p, "on")?.unwrap_or(!was);
     if s.live.armed && !was && play && !s.with_renderer(|r| r.playing) {
         // The renderer hears that Record is armed before it starts, so a count-in or a wait happens.
         s.sync();
@@ -408,7 +432,7 @@ fn arm(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn option(s: &mut Session, p: &Value, pick: fn(&mut RecordOptions) -> &mut bool) -> Result<Value> {
     let on = pick(&mut s.record);
-    *on = flag(p, "on").unwrap_or(!*on);
+    *on = flag(p, "on")?.unwrap_or(!*on);
     Ok(json!({"on": *on}))
 }
 
@@ -422,7 +446,7 @@ fn precount(s: &mut Session, p: &Value) -> Result<Value> {
         Some(bars) => {
             let bars = bars.as_u64().filter(|bars| (1..=u64::from(MAX_PRECOUNT_BARS)).contains(bars));
             let bars = bars.ok_or_else(|| Error::BadParam(format!("bars is a whole number from 1 to {MAX_PRECOUNT_BARS}")))?;
-            (s.record.precount_bars, s.record.precount) = (bars as u32, flag(p, "on").unwrap_or(true));
+            (s.record.precount_bars, s.record.precount) = (bars as u32, flag(p, "on")?.unwrap_or(true));
         }
     }
     Ok(json!({"on": s.record.precount, "bars": s.record.precount_bars}))
@@ -445,32 +469,75 @@ fn step_edit(s: &mut Session, p: &Value) -> Result<Value> {
 /// A key of the typing keyboard or of a MIDI keyboard going down or coming up: it sounds, the
 /// score log remembers it, it starts a song that waits for input, and with Record armed (step
 /// edit, the song stopped) it is written at the step cursor. Keys held together share a step.
+/// A MIDI key with no `channel` plays the rows assigned to its port and MIDI channel, if any.
 fn key(s: &mut Session, p: &Value) -> Result<Value> {
-    let on = flag(p, "on").unwrap_or(true);
+    let on = flag(p, "on")?.unwrap_or(true);
     let channel = index(p, "channel", s.channel)?;
     let key = num(p, "key").unwrap_or(f64::from(ROOT_KEY)).clamp(0.0, 127.0) as u8;
-    let mut mapped;
-    let (key, channel, p) = if let Some(source) = InputSource::from_params(p)? {
-        // A rack move or a different selection cannot redirect a key already held.
-        let held = s.live.input_keys.iter().find(|(_, keys)| keys.sounding(&source, key).is_some());
-        let channel = held.and_then(|(id, _)| s.project.channels.iter().position(|ch| ch.id == *id)).unwrap_or(channel);
-        let id = s.project.channels.get(channel).ok_or_else(|| Error::NotFound(format!("channel {channel}")))?.id;
-        let keys = s.live.input_keys.entry(id).or_default();
-        let note = keys.event(&s.view.piano, source, key, on);
-        if keys.is_empty() {
-            s.live.input_keys.remove(&id);
+    let Some(source) = InputSource::from_params(p)? else { return sound(s, channel, key, on, p) };
+    // A rack move, a different selection or assignment cannot redirect a key already held.
+    let mut groups: Vec<InputGroup> =
+        s.live.input_keys.iter().filter(|(_, input)| input.keys.sounding(&source, key).is_some()).map(|(group, _)| group.clone()).collect();
+    if groups.is_empty() {
+        let mut rows = Vec::new();
+        let mut input = None;
+        if let InputSource::Midi(port, midi) = &source {
+            if p["channel"].is_null() {
+                rows = s.project.input_channels(port, *midi);
+            }
+            if !rows.is_empty() || !s.view.piano.snap_midi {
+                input = Some((port.clone(), *midi));
+            }
         }
-        let Some(note) = note else { return Ok(json!({"step": s.live.step})) };
-        mapped = p.clone();
+        if rows.is_empty() {
+            rows.push(channel);
+        }
+        for row in rows {
+            let id = s.project.channels.get(row).ok_or_else(|| Error::NotFound(format!("channel {row}")))?.id;
+            groups.push((id, input.clone()));
+        }
+    }
+    for group in groups {
+        let Some(channel) = s.project.channels.iter().position(|ch| ch.id == group.0) else { continue };
+        let strike = on.then(|| s.live.next_strike());
+        let input = s.live.input_keys.entry(group.clone()).or_default();
+        let note = input.keys.event(&s.view.piano, source.clone(), key, on);
+        let event = note.and_then(|note| {
+            if let Some(strike) = strike {
+                input.strikes.insert(note, strike);
+                Some((note, strike))
+            } else {
+                input.strikes.remove(&note).map(|strike| (note, strike))
+            }
+        });
+        if input.keys.is_empty() {
+            s.live.input_keys.remove(&group);
+        }
+        let Some((note, strike)) = event else { continue };
+        let mut mapped = p.clone();
+        mapped["strike"] = json!(strike);
         mapped["key"] = json!(note);
         mapped["channel"] = json!(channel);
-        (note, channel, &mapped)
-    } else {
-        (key, channel, p)
-    };
+        sound(s, channel, note, on, &mapped)?;
+    }
+    Ok(json!({"step": s.live.step}))
+}
+
+/// Key `key` of row `channel` going down or up, as [`key`] has it.
+fn sound(s: &mut Session, channel: usize, key: u8, on: bool, p: &Value) -> Result<Value> {
     core(s, if on { "channel.noteOn" } else { "channel.noteOff" }, p)?;
     if let (Some(id), Some(at)) = (s.project.channels.get(channel).map(|c| c.id), num(p, "seconds").filter(|at| at.is_finite())) {
-        s.live.log(Played { channel: id, key, vel: num(p, "vel").map(|v| (v as f32).clamp(0.0, 1.0)), at, secs: None }, on);
+        s.live.log(
+            Played {
+                strike: p["strike"].as_u64().unwrap_or_default(),
+                channel: id,
+                key,
+                vel: num(p, "vel").map(|v| (v as f32).clamp(0.0, 1.0)),
+                at,
+                secs: None,
+            },
+            on,
+        );
     }
     if !on {
         s.live.release_key();
@@ -515,6 +582,7 @@ fn pass(s: &mut Session, p: &Value) -> Result<Value> {
 /// song ticks: it records into the pattern where the clip of it at the take's start plays it from,
 /// and that clip grows to what the pattern holds. With no such clip, one is placed there.
 fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> {
+    let (seek, song, live) = (flag(p, "seek")?.unwrap_or(false), flag(p, "song")?.unwrap_or(false), flag(p, "live")?.unwrap_or(false));
     let (from, to, before) = (tick(p, "from"), tick(p, "to"), s.project.clone());
     if from.is_some() && to.is_none() && open.as_ref().is_some_and(|pass| pass.pattern.is_none()) {
         *open = None;
@@ -558,7 +626,7 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
                 }
             }
         }
-        if let Some(from) = from.filter(|_| s.record.loop_record || flag(p, "seek") == Some(true)) {
+        if let Some(from) = from.filter(|_| s.record.loop_record || seek) {
             pass.from = from;
             pass.old = note_counts(&s.project, pattern);
             for (id, ahead) in std::mem::take(&mut pass.ahead) {
@@ -580,7 +648,7 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
         && let Some(from) = from.filter(|_| s.live.armed)
     {
         s.last_drag = None;
-        let song = flag(p, "song").unwrap_or(false).then(|| SongTake::new(&before, pattern, from));
+        let song = song.then(|| SongTake::new(&before, pattern, from));
         // A take over the song replaces notes only on the channels played: one that plays none
         // (recording audio or automation alone) leaves them as they are.
         let channel = s.project.channels.get(index(p, "channel", s.channel)?).map(|ch| ch.id).filter(|_| song.is_none());
@@ -625,7 +693,7 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
         }
         // The key struck sounds the step already: the playhead reaching it does not start it again.
         if s.record.record_steps
-            && flag(p, "live") == Some(true)
+            && live
             && let (Some(ch), Some(n), Some(struck)) = (s.project.channels.get(index(p, "channel", s.channel)?), notes_of(s, &event).last(), struck)
         {
             let (id, start, key) = (ch.id, n.start, n.key);
@@ -1393,6 +1461,58 @@ mod tests {
         assert_eq!(run(&mut s, "transport.cancelRecording", json!({}))["notes"], false);
         assert_eq!(run(&mut s, "transport.cancelRecording", json!({}))["notes"], false);
         assert_eq!(notes(&s), [(0, 60, 24)]);
+    }
+
+    #[test]
+    fn a_midi_key_plays_the_row_its_keyboard_is_assigned_to() {
+        let mut s = armed(&[]);
+        run(&mut s, "options.stepEdit", json!({}));
+        // Keys (on MIDI channel 2) is bound to the bass, row 1; the piano, row 3, has focus.
+        let (bass, piano) = (1, 3);
+        run(&mut s, "channel.input", json!({"channel": bass, "port": "Keys", "midiChannel": 2}));
+        run(&mut s, "channel.select", json!({"channel": piano}));
+        let key = |s: &mut Session, port: &str, on: bool, seconds: f64| {
+            run(s, "record.key", json!({"source": "midi", "port": port, "midiChannel": 1, "key": 60, "on": on, "seconds": seconds}));
+        };
+        key(&mut s, "Keys", true, 0.0);
+        key(&mut s, "Pads", true, 0.5);
+        // A new assignment does not redirect a key already held.
+        run(&mut s, "channel.input", json!({"channel": bass, "port": ""}));
+        key(&mut s, "Keys", false, 1.0);
+        key(&mut s, "Pads", false, 2.0);
+        let id = |row: usize| s.project.channels[row].id;
+        let log: Vec<_> = s.live.log.iter().map(|n| (n.channel, n.key, n.secs)).collect();
+        assert_eq!(log, [(id(bass), 60, Some(1.0)), (id(piano), 60, Some(1.5))]);
+        let starts = |row: usize| notes_of(&s, &json!({"channel": row})).iter().map(|n| (n.start, n.key)).collect::<Vec<_>>();
+        assert_eq!((starts(bass), starts(piano)), (vec![(0, 60)], vec![(0, 60)]));
+        assert!(s.live.input_keys.is_empty());
+    }
+
+    #[test]
+    fn overlapping_midi_keys_on_the_focused_bound_row_end_independently() {
+        let mut s = Session::default();
+        run(&mut s, "channel.input", json!({"channel": 0, "port": "Keys"}));
+        for (port, on, seconds) in [("Keys", true, 0.0), ("Pads", true, 0.5), ("Keys", false, 1.0), ("Pads", false, 2.0)] {
+            run(&mut s, "record.key", json!({"source": "midi", "port": port, "key": 60, "on": on, "seconds": seconds}));
+        }
+        let id = s.project.channels[0].id;
+        assert_eq!(s.live.log.iter().map(|n| (n.channel, n.key, n.secs)).collect::<Vec<_>>(), [(id, 60, Some(1.0)), (id, 60, Some(1.5))]);
+    }
+
+    #[test]
+    fn midi_assignment_accepts_missing_and_null_targets_and_an_explicit_override() {
+        let mut s = Session::default();
+        run(&mut s, "channel.input", json!({"channel": 1, "port": "Keys"}));
+        for (target, row) in [(None, 1), (Some(Value::Null), 1), (Some(json!(2)), 2)] {
+            let mut p = json!({"source": "midi", "port": "Keys", "seconds": 0});
+            if let Some(target) = target {
+                p["channel"] = target;
+            }
+            run(&mut s, "record.key", p.clone());
+            p["on"] = json!(false);
+            run(&mut s, "record.key", p);
+            assert_eq!(s.live.log.back().map(|n| (n.channel, n.secs)), Some((s.project.channels[row].id, Some(0.0))));
+        }
     }
 
     #[test]

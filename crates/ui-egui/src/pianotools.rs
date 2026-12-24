@@ -2,24 +2,26 @@
 //! (quantize, strum, randomize, the LFO, a note's properties…). [`TOOLS`] says what each tool's
 //! command takes; the dialog edits those parameters in `Session::view.piano.dialog` (so `inspect`
 //! shows them) and Apply runs the command on what the piano roll's tools act on: the selected
-//! notes, else the time selection, else every note.
-//!
-//! Properties is opened on notes and shows their values (one note's own start and length), so it
-//! keeps to them instead: Apply acts on the notes it was opened on, in their channel and pattern,
-//! whatever is selected or shown by then, and the dialog closes once anything edits the project
-//! ([`Dialog::on`]).
+//! notes, else the time selection, else every note. Properties keeps its original
+//! notes across changes in selection and closes once a project edit could have
+//! replaced them ([`Dialog::on`]).
 //!
 //! The playlist's clip tools that take numbers (consolidating, a clip's pitch and stretch, chopping
 //! and stripping silence) and its picker's transpose use the same window: their commands are not
 //! `note.*`, the clips or patterns they work on ride along as a fixed parameter, and Apply runs the
 //! command as the playlist does.
 
-use egui::{Rect, Ui, pos2, vec2};
+use craft::ui::contract::Bind;
+use craft::ui::dialog::dialog_id;
+use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
+use craft::ui::runtime::env::Label;
 use loopcraft_engine::pianoroll::{Dialog, MAX_GRID, SHAPES, Target};
 use serde_json::{Map, Value, json};
 
-use crate::theme as t;
-use crate::{LoopcraftApp, piano, pickers, widgets};
+use crate::{LoopcraftApp, piano};
+
+/// The key the dialog's rows and buttons are found under: `piano.dialog.<param>`, `.go`, `.cancel`.
+const DIALOG_KEY: &str = "piano.dialog";
 
 /// The control a parameter gets.
 #[derive(Clone, Copy)]
@@ -249,14 +251,6 @@ pub(crate) const TOOLS: &[Tool] = &[
     },
 ];
 
-const WIDTH: f32 = 372.0;
-const ROW: f32 = 30.0;
-const CAPTION: f32 = 124.0;
-const FOOT: f32 = 34.0;
-const KEY: f32 = 24.0;
-/// The room a choice's name needs inside its button, both sides together.
-const BUTTON_PAD: f32 = 12.0;
-
 pub(crate) fn tool(id: &str) -> Option<&'static Tool> {
     TOOLS.iter().find(|tool| tool.id == id)
 }
@@ -285,196 +279,250 @@ pub(crate) fn open(app: &mut LoopcraftApp, id: &str, given: &Value) {
     app.session.view.piano.dialog = Some(Dialog { tool: id.to_string(), params, on: None });
 }
 
-pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
-    let Some(shown) = app.session.view.piano.dialog.clone() else { return };
-    let Some(tool) = tool(&shown.tool) else {
-        app.session.view.piano.dialog = None;
-        return;
+/// The values of a tool's shown fields as the dialog holds them. The one place that maps a
+/// command parameter to a form value; [`params_of`] is its inverse.
+fn fields_of(tool: &Tool, params: &Map<String, Value>) -> DialogFields {
+    let mut fields = DialogFields::new();
+    for (key, _, input) in tool.fields {
+        if let Some(value) = params.get(*key).and_then(|value| field_of(input, value)) {
+            fields.set(*key, value);
+        }
+    }
+    fields
+}
+
+/// One command parameter as the form value its row holds; `None` for a fixed parameter, which has
+/// no row, and for a value the row cannot hold.
+fn field_of(input: &Input, value: &Value) -> Option<FieldValue> {
+    match input {
+        Input::Number(..) => value.as_f64().map(Into::into),
+        Input::Choice(_) => value.as_str().map(Into::into),
+        Input::Switch => value.as_bool().map(Into::into),
+        Input::Maybe => Some(
+            match value.as_bool() {
+                Some(true) => "on",
+                Some(false) => "off",
+                None => "keep",
+            }
+            .into(),
+        ),
+        Input::Fixed => None,
+    }
+}
+
+/// One command parameter as the form holds it under `key`; the inverse of [`field_of`].
+fn value_of(input: &Input, fields: &DialogFields, key: &str) -> Option<Value> {
+    match *input {
+        Input::Number(_, _, _, step) => fields.number(key).map(|number| stored(number, step)),
+        Input::Choice(_) => fields.text(key).map(|text| json!(text)),
+        Input::Switch => fields.bool(key).map(Value::Bool),
+        Input::Maybe => fields.text(key).map(|text| match text {
+            "on" => json!(true),
+            "off" => json!(false),
+            _ => Value::Null,
+        }),
+        Input::Fixed => None,
+    }
+}
+
+/// `base` (which carries the fixed parameters) with every shown parameter read from `fields`.
+fn params_of(tool: &Tool, base: &Map<String, Value>, fields: &DialogFields) -> Map<String, Value> {
+    let mut params = base.clone();
+    for (key, _, input) in tool.fields {
+        if let Some(value) = value_of(input, fields, key) {
+            params.insert((*key).to_string(), value);
+        }
+    }
+    params
+}
+
+/// The rows of a tool's form: one per shown field.
+fn rows(tool: &Tool) -> Vec<Param> {
+    let option = |name: &str, label: String| (name.to_string(), Label::from(label));
+    tool.fields
+        .iter()
+        .filter_map(|(key, caption, input)| {
+            let (kind, hint) = match *input {
+                Input::Number(min, max, start, step) => {
+                    (ParamKind::number(Some(min), Some(max), start, step, if step >= 1.0 { 0 } else { 2 }), "Drag to change, click to type a value".to_string())
+                }
+                Input::Choice(names) => (
+                    ParamKind::choice(names.iter().map(|name| option(name, piano::title(name))).collect(), names.first().map(|name| name.to_string())),
+                    format!("{caption}: pick one"),
+                ),
+                Input::Switch => (ParamKind::bool(false), format!("{caption}: on or off")),
+                Input::Maybe => (
+                    ParamKind::choice(vec![option("keep", "Keep".into()), option("on", "On".into()), option("off", "Off".into())], Some("keep".to_string())),
+                    format!("{caption}: keep it as it is, or turn it on or off"),
+                ),
+                Input::Fixed => return None,
+            };
+            Some(Param::new(*key, *caption, kind).tooltip(hint).choice_submits_on_enter(true))
+        })
+        .collect()
+}
+
+/// The form of `tool` over the values the host keeps. OK is Apply and the second button Close.
+fn build<'b>(tool: &'static Tool, fields: &'b mut DialogFields) -> ParamDialog<'b> {
+    let what = playlist_nouns(tool).map_or("notes", |(_, many)| many);
+    let form = ParamDialog::new(DIALOG_KEY, tool.label, rows(tool));
+    // The picker's one-field dialog applies a typed interval with a single Enter.
+    // Other tools keep Enter for ending a field edit before applying the form.
+    let form = if tool.id == "transposePatterns" {
+        form.env(|values| {
+            values.set(craft::ui::text::NumberEnter::DefaultAction);
+        })
+    } else {
+        form
     };
-    // Patterns have no stable IDs. Once the project changes, the saved indexes may name other patterns.
-    if tool.command == "pattern.transpose" && app.playlist.transpose_project.as_ptr() != std::sync::Arc::as_ptr(&app.session.project) {
+    form.values(Bind::bound(fields))
+        .ok_key("go")
+        .ok_hint(format!("Change the {what}, as one step to undo (Enter)"))
+        .cancel_hint(format!("Close without changing the {what} (Escape)"))
+        .ok_label(Label::from("Apply"))
+        .cancel_label(Label::from("Close"))
+}
+
+/// What the tool acts on, as the line under the rows says it.
+fn target_line(app: &LoopcraftApp, tool: &Tool, params: &Map<String, Value>, on: Option<&Target>) -> String {
+    if let Some(on) = on {
+        return match on.indexes.len() {
+            1 => "On the note it was opened on".to_string(),
+            n => format!("On the {n} notes it was opened on"),
+        };
+    }
+    if let Some((line, _)) = playlist_target(tool, params) {
+        return line;
+    }
+    match app.note_targets() {
+        Some(notes) if app.piano.selected.is_empty() && notes.len() == 1 => "On the note in the time selection".to_string(),
+        Some(notes) if app.piano.selected.is_empty() => {
+            format!("On the {} notes in the time selection", notes.len())
+        }
+        Some(notes) if notes.len() == 1 => "On the selected note".to_string(),
+        Some(notes) => format!("On the {} selected notes", notes.len()),
+        None => "On every note".to_string(),
+    }
+}
+
+/// An edit may have put another note under a Properties target.
+pub(crate) fn close_properties(app: &mut LoopcraftApp) {
+    app.session.view.piano.dialog = None;
+    app.status = "Note properties closed: the notes it was opened on have changed or are gone".into();
+}
+
+/// The note tools' dialog, shown in the hub's workspace pass: the one tool `view.piano.dialog`
+/// names has a form open, and every other tool's is closed. The session mirror and the form's
+/// values agree after each pass: an edit in the form writes the mirror, and a mirror set from
+/// outside (`open`, automation) is pushed into the form. Apply runs the tool's command; a command
+/// that refuses keeps the form open on the reason.
+pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut egui::Ui) {
+    if !app.piano.waiting_for_properties()
+        && app.session.view.piano.dialog.as_ref().and_then(|dialog| dialog.on.as_ref()).is_some_and(|on| on.live(&app.session.project).is_none())
+    {
+        close_properties(app);
+    }
+    // A saved index can name a different pattern after a project edit. Close the hosted
+    // form too, before processing any Apply that may already have been queued.
+    if app.session.view.piano.dialog.as_ref().is_some_and(|dialog| dialog.tool == "transposePatterns")
+        && app.playlist.transpose_project.as_ptr() != std::sync::Arc::as_ptr(&app.session.project)
+    {
         app.session.view.piano.dialog = None;
         app.status = "Project changed. Select the patterns to transpose again.".into();
+    }
+    let wanted = app.session.view.piano.dialog.clone();
+    // A click or Delete queued with an Alt-click belongs to the grid the user
+    // saw. Keep its target in the view, but give the form focus only afterwards.
+    if app.session.view.piano_roll
+        && (app.piano.waiting_for_properties() || app.input_waits())
+        && wanted.as_ref().is_some_and(|dialog| matches!(dialog.tool.as_str(), PROPS | PROPS_MANY))
+    {
         return;
     }
-    // Properties shows the values of the notes it was opened on: once any of them has changed or
-    // gone, it closes rather than write those values onto what they have become.
-    if shown.on.as_ref().is_some_and(|on| on.live(&app.session.project).is_none()) {
+    let wanted_tool = wanted.as_ref().and_then(|dialog| tool(&dialog.tool));
+    if wanted.is_some() && wanted_tool.is_none() {
         app.session.view.piano.dialog = None;
-        app.status = "Note properties closed: the notes it was opened on have changed or are gone".into();
+    }
+    for other in TOOLS.iter().filter(|other| Some(other.id) != wanted_tool.map(|tool| tool.id)) {
+        let id = dialog_id((DIALOG_KEY, other.id));
+        app.dialogs.close_by_id(id);
+        // What a closed form left is no answer to anything.
+        drop(app.dialogs.take_by_id::<HostedParamDialog>(id));
+    }
+    let (Some(shown), Some(tool)) = (wanted, wanted_tool) else {
+        return;
+    };
+    let id = dialog_id((DIALOG_KEY, tool.id));
+    // Close, Escape and the title's close action end the sitting; so does a closed Apply.
+    if app.dialogs.take_by_id::<HostedParamDialog>(id).is_some() {
+        app.session.view.piano.dialog = None;
         return;
     }
-    let mut params = shown.params.clone();
-    let rows: usize = tool.fields.iter().filter(|field| !matches!(field.2, Input::Fixed)).map(|field| lines(ctx, &field.2)).sum();
-    let size = vec2(WIDTH, rows as f32 * ROW + FOOT + 34.0);
-    // Each tool's window has its own size, which egui remembers by the id.
-    let (id, mut done) = (egui::Id::unique(("piano.dialog", tool.id)), None);
-    let open = widgets::window(app, ctx, id, tool.label, workspace.center() - size / 2.0, workspace, frame, |app, ui| {
-        let area = pickers::well(ui, size);
-        done = body(app, ui, area, tool, shown.on.as_ref(), &mut params);
-    });
-    // Enter applies (and Escape leaves, as in every window), unless a number is being typed.
-    done = done.or_else(|| app.entered(ctx, id).then_some(true));
-    // A command that refuses its parameters keeps the dialog open on the reason (in the hint bar).
-    let closed = match done.filter(|_| open) {
-        Some(true) if !tool.command.starts_with("note.") => {
-            let done = app.clip_command(tool.command, Value::Object(params.clone())).is_some();
-            // Transposing moves no pattern: the picker's selection still names the same ones.
-            if done && tool.command == "pattern.transpose" {
-                app.playlist.picks_held.keep(&app.session.project);
-            }
-            done
-        }
-        Some(true) => match &shown.on {
-            Some(on) => app.target_tool(on, tool.command, params.clone()),
-            None => app.note_tool(tool.command, Value::Object(params.clone())),
-        },
-        Some(false) => true,
-        None => !open,
+    if app.dialogs.get_mut_by_id::<HostedParamDialog>(id).is_none() {
+        let line = target_line(app, tool, &shown.params, shown.on.as_ref());
+        let mut form = HostedParamDialog::new(ui.ctx(), DIALOG_KEY, fields_of(tool, &shown.params), move |fields| build(tool, fields));
+        form.set_notes(vec![line.into()]);
+        app.piano.keep_grid = shown.on.is_some() && app.session.view.piano_roll;
+        app.dialogs.open(form.modeless().held_ok().instance(tool.id));
+        return;
+    }
+    let line = target_line(app, tool, &shown.params, shown.on.as_ref());
+    let Some(form) = app.dialogs.get_mut_by_id::<HostedParamDialog>(id) else {
+        return;
     };
-    app.session.view.piano.dialog = (!closed).then_some(Dialog { params, ..shown });
+    let mut params = shown.params.clone();
+    if form.take_edited().is_empty() {
+        for (key, _, input) in tool.fields {
+            let held = value_of(input, form.fields(), key);
+            if let Some(want) = params.get(*key).and_then(|value| field_of(input, value)).filter(|_| held.as_ref() != params.get(*key)) {
+                form.set_field(*key, want);
+            }
+        }
+    } else {
+        params = params_of(tool, &params, form.fields());
+    }
+    form.set_notes(vec![line.into()]);
+    let filed = form.take_ok().map(|ok| params_of(tool, &params, &ok.fields));
+    if let Some(dialog) = &mut app.session.view.piano.dialog {
+        dialog.params = params;
+    }
+    let Some(params) = filed else { return };
+    // A command that refuses its parameters keeps the dialog open on the reason (in the status).
+    let done = if playlist_nouns(tool).is_some() {
+        let done = app.clip_command(tool.command, Value::Object(params)).is_some();
+        // Transposing moves no pattern: the picker's selection still names the same ones.
+        if done && tool.command == "pattern.transpose" {
+            app.playlist.picks_held.keep(&app.session.project);
+        }
+        done
+    } else if let Some(on) = &shown.on {
+        app.target_tool(on, tool.command, params)
+    } else {
+        app.note_tool(tool.command, Value::Object(params))
+    };
+    let answer = if done { Ok(()) } else { Err(Label::from(app.status.clone())) };
+    if let Some(form) = app.dialogs.get_mut_by_id::<HostedParamDialog>(id) {
+        form.answer_ok(answer);
+    }
+    if done {
+        app.session.view.piano.dialog = None;
+    }
+}
+
+/// The target names for the playlist's tools, or None for a note tool.
+fn playlist_nouns(tool: &Tool) -> Option<(&'static str, &'static str)> {
+    match tool.command {
+        "pattern.transpose" => Some(("pattern", "patterns")),
+        command if command.starts_with("playlist.") => Some(("clip", "clips")),
+        _ => None,
+    }
 }
 
 /// The footer and button hints for a playlist tool's fixed targets.
 fn playlist_target(tool: &Tool, params: &Map<String, Value>) -> Option<(String, &'static str)> {
-    let (one, many) = match tool.command {
-        "pattern.transpose" => ("pattern", "patterns"),
-        command if command.starts_with("playlist.") => ("clip", "clips"),
-        _ => return None,
-    };
+    let (one, many) = playlist_nouns(tool)?;
     let count = params.get(many).and_then(Value::as_array).map_or(1, Vec::len);
     Some((if count == 1 { format!("On the {one}") } else { format!("On the {count} selected {many}") }, many))
-}
-
-/// Paints the dialog, open on the notes `on` (or on what the tools act on), and applies what is
-/// clicked to `params`. Returns what its buttons said: `Some(true)` to apply, `Some(false)` to leave.
-fn body(app: &mut LoopcraftApp, ui: &mut Ui, area: Rect, tool: &Tool, on: Option<&Target>, params: &mut Map<String, Value>) -> Option<bool> {
-    let mut y = area.top();
-    for (key, caption, input) in tool.fields {
-        if matches!(input, Input::Fixed) {
-            continue;
-        }
-        let tall = lines(ui.ctx(), input) as f32 * ROW;
-        let row = Rect::from_min_max(pos2(area.left(), y), pos2(area.right(), y + tall - 6.0));
-        y += tall;
-        widgets::label(ui.painter(), row.with_max_y(row.top() + ROW - 6.0), caption, 12.0, t::TEXT());
-        let (rect, id) = (row.with_min_x(row.left() + CAPTION), format!("piano.dialog.{key}"));
-        let Some(value) = params.get_mut(*key) else { continue };
-        match *input {
-            Input::Number(min, max, _, step) => {
-                if let Some(to) = number(app, ui, (&id, caption), rect, value.as_f64().unwrap_or(min), (min, max, step)) {
-                    *value = stored(to, step);
-                }
-            }
-            Input::Choice(names) => {
-                let choices: Vec<(Value, String)> = names.iter().map(|name| (json!(name), piano::title(name))).collect();
-                // Names too wide to share one line share two (or more), each the same height as a row.
-                let per = names.len().div_ceil(lines(ui.ctx(), input)).max(1);
-                for (n, part) in choices.chunks(per).enumerate() {
-                    let line = Rect::from_min_size(rect.min + vec2(0.0, ROW * n as f32), vec2(rect.width(), ROW - 6.0));
-                    pick(app, ui, (&id, caption), line, value, part, n * per);
-                }
-            }
-            Input::Switch => {
-                let lamp = Rect::from_min_size(rect.min, vec2(rect.height(), rect.height()));
-                if widgets::led(app, ui, &id, lamp, value.as_bool() == Some(true), caption).clicked() {
-                    *value = json!(value.as_bool() != Some(true));
-                }
-            }
-            Input::Maybe => {
-                pick(app, ui, (&id, caption), rect, value, &[(Value::Null, "Keep".into()), (json!(true), "On".into()), (json!(false), "Off".into())], 0);
-            }
-            Input::Fixed => {}
-        }
-    }
-
-    let foot = Rect::from_min_max(pos2(area.left(), area.bottom() - 24.0), area.max);
-    let (target, buttons) = foot.split_left_right_at_x(foot.right() - 172.0);
-    let (said, what) = playlist_target(tool, params).unwrap_or_else(|| {
-        let said = match (app.note_targets(), on.map(|on| on.indexes.len())) {
-            (_, Some(1)) => "On the note it was opened on".to_string(),
-            (_, Some(n)) => format!("On the {n} notes it was opened on"),
-            (Some(notes), None) if app.piano.selected.is_empty() => format!("On the {} notes in the time selection", notes.len()),
-            (Some(notes), None) if notes.len() == 1 => "On the selected note".to_string(),
-            (Some(notes), None) => format!("On the {} selected notes", notes.len()),
-            (None, None) => "On every note".to_string(),
-        };
-        (said, "notes")
-    });
-    widgets::label(ui.painter(), target, &said, 12.0, t::TEXT_DIM());
-    let (left, right) = buttons.split_left_right_at_fraction(0.5);
-    let leave = widgets::text_button(
-        app,
-        ui,
-        "piano.dialog.cancel",
-        left.shrink2(vec2(2.0, 0.0)),
-        "Close",
-        false,
-        &format!("Close without changing the {what} (Escape)"),
-    );
-    let go = widgets::text_button(
-        app,
-        ui,
-        "piano.dialog.go",
-        right.shrink2(vec2(2.0, 0.0)),
-        "Apply",
-        true,
-        &format!("Change the {what}, as one step to undo (Enter)"),
-    );
-    if go { Some(true) } else { leave.then_some(false) }
-}
-
-/// A row of buttons, one per choice (value, caption), the one `value` is on lit: a click sets
-/// it. Each registers as `<id>.<n>` and says in the hint bar what it sets `caption` to.
-fn pick(app: &mut LoopcraftApp, ui: &Ui, (id, caption): (&str, &str), rect: Rect, value: &mut Value, choices: &[(Value, String)], first: usize) {
-    let pitch = (rect.width() + 4.0) / choices.len().max(1) as f32;
-    for (n, (choice, name)) in choices.iter().enumerate() {
-        let at = Rect::from_min_size(rect.min + vec2(pitch * n as f32, 0.0), vec2(pitch - 4.0, rect.height()));
-        if widgets::text_button(app, ui, &format!("{id}.{}", first + n), at, name, choice == value, &format!("{caption}: {name}")) {
-            *value = choice.clone();
-        }
-    }
-}
-
-/// How many lines of the dialog a field takes: one, but for a choice whose names, side by side,
-/// would not each fit their button with room around them.
-fn lines(ctx: &egui::Context, input: &Input) -> usize {
-    let Input::Choice(names) = input else { return 1 };
-    let widest =
-        names.iter().map(|name| ctx.fonts_mut(|fonts| fonts.layout_no_wrap(piano::title(name), t::font(12.0), t::TEXT()).size().x)).fold(0.0, f32::max);
-    // The buttons' room: the dialog's well, less its caption column and the gaps between buttons.
-    let room = WIDTH - 2.0 * (pickers::PAD + 8.0) - CAPTION + 4.0;
-    let fit = ((room / (widest + BUTTON_PAD + 4.0)).floor() as usize).max(1);
-    names.len().div_ceil(fit).max(1)
-}
-
-/// A number set into the dialog, to drag or to type (`<id>`), between a key that lowers it by a
-/// step and one that raises it (`<id>.less`, `<id>.more`). Returns what it was changed to.
-fn number(app: &mut LoopcraftApp, ui: &mut Ui, (id, caption): (&str, &str), rect: Rect, value: f64, (min, max, step): (f64, f64, f64)) -> Option<f64> {
-    let well = rect.shrink2(vec2(KEY + 6.0, 0.0));
-    widgets::sunken(ui.painter(), well, 3.0, t::INSET_DARK());
-    let mut typed = value;
-    let mut inside =
-        ui.new_child(egui::UiBuilder::new().max_rect(well.shrink2(vec2(4.0, 2.0))).layout(egui::Layout::centered_and_justified(egui::Direction::LeftToRight)));
-    // The well is the frame: the field itself is bare until the pointer is on it.
-    let look = &mut inside.visuals_mut().widgets;
-    (look.inactive.weak_bg_fill, look.inactive.bg_stroke) = (egui::Color32::TRANSPARENT, egui::Stroke::NONE);
-    let field = inside.add(egui::DragValue::new(&mut typed).range(min..=max).speed(step / 4.0).max_decimals(if step >= 1.0 { 0 } else { 2 }));
-    app.register(id, field.rect);
-    // Named by its caption, which is painted beside it and so not part of it for a screen reader.
-    widgets::access(app, ui, field.id, |node| node.set_label(caption));
-    if field.hovered() {
-        app.hint = "Drag to change, click to type a value".into();
-    }
-    let mut to = (typed != value).then_some(typed);
-    for (name, sign, x, by) in [("less", "−", rect.left(), -step), ("more", "+", rect.right() - KEY, step)] {
-        let key = Rect::from_min_size(pos2(x, rect.top()), vec2(KEY, rect.height()));
-        if widgets::text_button(app, ui, &format!("{id}.{name}"), key, sign, false, &format!("{caption}: one step {name}")) {
-            // Steps of a tenth must not drift: kept to the hundredths the field shows.
-            to = Some(((value + by) * 100.0).round() / 100.0);
-        }
-    }
-    to.map(|to| to.clamp(min, max))
 }
 
 #[cfg(test)]
@@ -487,30 +535,23 @@ mod tests {
     use super::{Input, PROPS, PROPS_MANY, TOOLS};
     use crate::rig::Rig;
 
+    /// Scale levels and the LFO offer every level a note has, the release among them, and a pick of each is the
+    /// level the tool will work on.
     #[test]
     fn every_level_of_scale_levels_and_the_lfo_has_a_button_its_name_fits_and_picks_it() {
         let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
-        let names = ["velocity", "pan", "fine", "cutoff", "resonance", "release"];
         for id in ["scaleLevels", "lfo"] {
             super::open(rig.h.state_mut(), id, &json!({}));
             rig.frames(2);
-            let field = TOOLS.iter().find(|tool| tool.id == id).and_then(|tool| tool.fields.iter().find(|f| f.0 == "field"));
-            assert!(matches!(field, Some((_, _, Input::Choice(of))) if *of == names), "{id}");
-            let buttons: Vec<egui::Rect> = (0..names.len()).map(|n| rig.rect(&format!("piano.dialog.field.{n}"))).collect();
-            for (n, (name, at)) in names.iter().zip(&buttons).enumerate() {
-                let wide = rig.h.ctx.fonts_mut(|f| f.layout_no_wrap(crate::piano::title(name), crate::theme::font(12.0), egui::Color32::WHITE).size().x);
-                assert!(at.width() >= wide + 8.0, "{id}: {name} is {wide} wide in a {} button", at.width());
-                assert!(buttons.iter().enumerate().all(|(m, other)| m == n || !other.intersects(*at)), "{id}: {name} overlaps another");
-            }
-            for (n, name) in names.iter().enumerate() {
-                rig.click(&format!("piano.dialog.field.{n}"));
+            for name in ["velocity", "pan", "fine", "cutoff", "resonance", "release"] {
+                rig.click("piano.dialog.field");
+                rig.click(&format!("piano.dialog.field.{name}"));
                 let picked = rig.app().session.view.piano.dialog.as_ref().map(|d| d.params["field"].clone());
                 assert_eq!(picked, Some(json!(name)), "{id}");
             }
             rig.key("Escape");
         }
     }
-
     #[test]
     fn the_strum_dialog_alternates_chords_past_a_lone_note_as_one_undo_step() {
         let mut session = Session::default();
@@ -556,6 +597,9 @@ mod tests {
                 rig.frames(2);
                 let grid = rig.app().session.view.piano.dialog.as_ref().and_then(|d| d.params.get("grid").cloned());
                 assert_eq!(grid, Some(json!(bar)), "{beats}/{unit} {id}");
+                // The hosted field and the session's copy of its value must both keep the bar.
+                let field = rig.h.get_by_role_and_label(Role::SpinButton, "Grid (ticks)");
+                assert_eq!(field.accesskit_node().numeric_value(), Some(f64::from(bar)), "{beats}/{unit} {id}");
                 rig.key("Escape");
             }
             rig.click("piano.tools");

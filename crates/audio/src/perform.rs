@@ -2,12 +2,12 @@
 //! clips at a time, as it is launched. A launched clip goes round from its own start, its passes
 //! laid end to end from the line of the song it was launched at, so whatever plays keeps time with
 //! everything else: the transport is the clock, and while performing it runs on past the song's
-//! end instead of going round ([`Renderer::wrap`]).
+//! end instead of going round (`Renderer::wrap`).
 //!
 //! A launch, a stop or a scene waits for the line its quantisation names ([`Quantize::next`]).
 //! The lanes are plain values sized with the project when it is staged and written in place by
 //! [`Renderer::launch`], so a block reads them and allocates nothing. A lane switches at its line
-//! to the frame: the block is cut there ([`Renderer::advance`]), what the clip before had started
+//! to the frame: the block is cut there (`Renderer::advance`), what the clip before had started
 //! is let go there, and the next clip's first notes start there.
 
 use loopcraft_project::perform::{LaunchMode, Quantize};
@@ -107,15 +107,17 @@ impl Renderer {
         Some(at)
     }
 
-    /// The pad of a gate clip is let go: the clip stops at once, if lane `track` plays it or waits for it.
+    /// The pad of a gate clip is let go: the clip stops at once, if lane `track` plays it or waits
+    /// for it. Another clip the lane waits for still starts at its line.
     pub fn release(&mut self, track: usize, clip: usize) {
-        let at = self.pos;
         let Some(lane) = self.perform.lanes.get_mut(track) else { return };
         if lane.queued.is_some_and(|queued| queued.clip == Some(clip)) {
             lane.queued = None;
         }
         if lane.playing.is_some_and(|play| play.clip == clip) {
-            lane.queued = Some(Queued { clip: None, mode: LaunchMode::Gate, at });
+            // Ended here rather than queued as a stop, which would take the waiting clip's place:
+            // cut at the next block's first frame, as a stop on the line would be.
+            self.end_lane(track, self.pos, Some(0));
         }
     }
 

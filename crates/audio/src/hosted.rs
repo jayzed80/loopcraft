@@ -22,6 +22,8 @@ pub struct Note {
     pub at: u32,
     pub key: u8,
     pub vel: f32,
+    /// Identifies one sounding note through its release, or -1 for a channel or key-wide touch.
+    pub note_id: i32,
     pub touch: Touch,
 }
 
@@ -213,7 +215,7 @@ static LOADER: OnceLock<Box<dyn Loader>> = OnceLock::new();
 /// kept when it was last saved.
 static LIVE: Mutex<Option<Arc<Hosts>>> = Mutex::new(None);
 
-/// Names the copies the real-time render plays ([`LIVE`]), as it takes them over
+/// Names the copies the real-time render plays (`LIVE`), as it takes them over
 /// ([`crate::Renderer::install`]): copies loaded and never played (for a device open that was
 /// called off, say) are never named. Answers with those named before, for the caller to drop
 /// after it has let go of the renderer.
@@ -270,6 +272,14 @@ impl Identity {
     fn is(&self, entry: &Entry) -> bool {
         self.format == entry.format && self.path == entry.path && self.id == entry.id
     }
+}
+
+/// Where a project plays an installed plugin, by places in the project: the instrument of a
+/// channel, or an effect slot of a mixer track. Two copies of one plugin are two places.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Place {
+    Channel(usize),
+    Effect { insert: usize, slot: usize },
 }
 
 /// The loaded copies of a project's hosted plugins, by [`Entry::uid`], and why those that did not
@@ -345,7 +355,7 @@ impl Hosts {
 
     /// The frames the copy of the hosted plugin `uid` delays what passes through it, as it said
     /// when it was loaded (0 for none): what delay compensation makes up for on the paths beside
-    /// it ([`crate::pdc`], which plans with the copies it plans for, and never holds a copy's lock).
+    /// it (`crate::pdc`, which plans with the copies it plans for, and never holds a copy's lock).
     pub fn delay(&self, uid: u64) -> usize {
         self.delays.iter().find(|(u, _)| *u == uid).map_or(0, |(_, frames)| *frames)
     }

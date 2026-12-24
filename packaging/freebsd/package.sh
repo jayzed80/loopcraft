@@ -20,7 +20,7 @@ APP_ID=ai.storyteller.loopcraft
 
 SKIP_BUILD=0
 DRY_RUN=0
-while [ $# -gt 0 ]; do
+while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-build) SKIP_BUILD=1; shift ;;
     --dry-run) DRY_RUN=1; SKIP_BUILD=1; shift ;;
@@ -43,7 +43,7 @@ case "${CARGO_BUILD_TARGET:-}" in
   x86_64-unknown-freebsd | aarch64-unknown-freebsd) ARCH="${CARGO_BUILD_TARGET%%-*}" ;;
   *) echo "unsupported CARGO_BUILD_TARGET $CARGO_BUILD_TARGET" >&2; exit 2 ;;
 esac
-if [ "$DRY_RUN" = 0 ] && [ "$(uname -s)" != FreeBSD ]; then
+if [[ "$DRY_RUN" = 0 ]] && [[ "$(uname -s)" != FreeBSD ]]; then
   echo "error: build on FreeBSD (or pass --dry-run to check the tree layout)" >&2
   exit 2
 fi
@@ -56,7 +56,7 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-4}"
 # The man-and-completions example writes loopcraft-cli's man pages and shell completions below. It
 # is built in its own cargo run: built with the binaries, its dev-dependencies' features would be
 # unified into them. It runs below, so it is built for this machine, not for CARGO_BUILD_TARGET.
-if [ "$SKIP_BUILD" = 0 ]; then
+if [[ "$SKIP_BUILD" = 0 ]]; then
   (cd "$ROOT" && cargo build --release --locked -p loopcraft -p loopcraft-cli)
   (cd "$ROOT" && env -u CARGO_BUILD_TARGET cargo build --release --locked -p loopcraft-cli --example man-and-completions)
 fi
@@ -69,7 +69,7 @@ mkdir -p "$WORK"
 BIN="$CARGO_TARGET_DIR/${CARGO_BUILD_TARGET:+$CARGO_BUILD_TARGET/}release"
 HOST_BIN="$CARGO_TARGET_DIR/release"
 OUT_DIR="$DIST"
-if [ "$DRY_RUN" = 1 ]; then
+if [[ "$DRY_RUN" = 1 ]]; then
   # Stub binaries, and the tarball stays in the work dir so dist/ only ever holds real builds.
   BIN="$WORK/stub-bin"
   HOST_BIN="$BIN"
@@ -126,7 +126,7 @@ for f in bin/loopcraft bin/loopcraft-cli "share/applications/$APP_ID.desktop" \
   share/doc/loopcraft/LICENSE-MIT share/doc/loopcraft/LICENSE-APACHE \
   man/man1/loopcraft-cli.1 share/bash-completion/completions/loopcraft-cli share/zsh/site-functions/_loopcraft-cli \
   share/fish/vendor_completions.d/loopcraft-cli.fish; do
-  if [ ! -e "$STAGE/$f" ]; then echo "error: $f is missing from the package" >&2; exit 1; fi
+  if [[ ! -e "$STAGE/$f" ]]; then echo "error: $f is missing from the package" >&2; exit 1; fi
 done
 
 # ---- .tar.gz ------------------------------------------------------------------------------------
@@ -139,7 +139,7 @@ if [[ "$ARCH" = "$HOST_ARCH" ]]; then
 else
   echo "skipping loopcraft-cli --version: $ARCH binaries do not run on this $HOST_ARCH host"
 fi
-if [ "$DRY_RUN" = 1 ]; then
+if [[ "$DRY_RUN" = 1 ]]; then
   echo "==> dry run: tarball contents"
   tar -tzvf "$OUT_DIR/$BASENAME.tar.gz"
 fi

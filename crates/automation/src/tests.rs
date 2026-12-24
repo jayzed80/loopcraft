@@ -134,3 +134,128 @@ fn errors_are_reported_not_fatal() {
     assert_eq!(lines.len(), 1, "only the parse error gets a reply");
     assert_eq!(lines[0]["error"]["code"], -32700);
 }
+
+mod bridge {
+    use super::*;
+    use craft_automation::security::{AuthStep, ServerHandshake};
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::thread::JoinHandle;
+
+    const TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// One run of the app: signs one client in, answers `answered` calls, reads one more without
+    /// answering when `loses_a_reply`, and quits. Joining it gives the methods it was asked for.
+    fn app(port: u16, answered: usize, loses_a_reply: bool) -> (u16, JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let run = std::thread::spawn(move || {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            sign_in(&mut stream);
+            let mut asked = Vec::new();
+            for _ in 0..answered {
+                let request = read_request(&mut stream);
+                writeln!(stream.get_mut(), "{}", json!({"id": request["id"], "ok": true, "result": request["params"]})).unwrap();
+                asked.push(request["method"].as_str().unwrap().to_owned());
+            }
+            if loses_a_reply {
+                asked.push(read_request(&mut stream)["method"].as_str().unwrap().to_owned());
+                stream.get_ref().shutdown(std::net::Shutdown::Both).unwrap();
+                asked.extend(resent(&listener));
+            }
+            asked
+        });
+        (port, run)
+    }
+
+    /// What a new connection asks of the app within a short while of losing a reply.
+    fn resent(listener: &TcpListener) -> Option<String> {
+        listener.set_nonblocking(true).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let stream = listener.accept().ok()?.0;
+        stream.set_nonblocking(false).unwrap();
+        let mut stream = BufReader::new(stream);
+        sign_in(&mut stream);
+        Some(read_request(&mut stream)["method"].as_str().unwrap_or_default().to_owned())
+    }
+
+    fn sign_in(stream: &mut BufReader<std::net::TcpStream>) {
+        let mut handshake = ServerHandshake::new();
+        loop {
+            let mut line = String::new();
+            stream.read_line(&mut line).unwrap();
+            let (reply, step) = handshake.reply(&line, TOKEN);
+            writeln!(stream.get_mut(), "{reply}").unwrap();
+            match step {
+                AuthStep::Authenticated => return,
+                AuthStep::Challenged => {}
+                AuthStep::Rejected => panic!("refused {line}"),
+            }
+        }
+    }
+
+    fn read_request(stream: &mut BufReader<std::net::TcpStream>) -> Value {
+        let mut line = String::new();
+        stream.read_line(&mut line).unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    /// Waits for `run` to end and for the bridge's side to see that its connection was closed.
+    fn quit(run: JoinHandle<Vec<String>>, bridge: &Bridge) -> Vec<String> {
+        let asked = run.join().unwrap();
+        while bridge.client.as_ref().is_some_and(ControlClient::is_usable) {
+            std::thread::yield_now();
+        }
+        asked
+    }
+
+    #[test]
+    fn the_bridge_reaches_the_app_again_after_a_restart() {
+        let (port, first) = app(0, 1, false);
+        let mut bridge = Bridge::connect(port, TOKEN).unwrap();
+        assert_eq!(bridge.call("engine.inspect", &json!({"run": 1})), Ok(json!({"run": 1})));
+        assert_eq!(quit(first, &bridge), ["engine.inspect"]);
+        // While no app is there each call says how to start it.
+        for _ in 0..2 {
+            let error = bridge.call("engine.inspect", &json!({})).unwrap_err();
+            assert!(error.contains(&format!("start it with `loopcraft --control {port}`")), "{error}");
+        }
+        let (_, second) = app(port, 2, false);
+        for run in [2, 3] {
+            assert_eq!(bridge.call("engine.inspect", &json!({"run": run})), Ok(json!({"run": run})));
+        }
+        assert_eq!(quit(second, &bridge), ["engine.inspect"; 2], "both over one new connection");
+    }
+
+    #[test]
+    fn a_call_whose_reply_was_lost_is_never_sent_again() {
+        let (port, first) = app(0, 0, true);
+        let mut bridge = Bridge::connect(port, TOKEN).unwrap();
+        let error = bridge.call("engine.execute", &json!({"command": "channel.add"})).unwrap_err();
+        assert!(error.contains("may or may not have run"), "{error}");
+        assert_eq!(quit(first, &bridge), ["engine.execute"]);
+        let (_, second) = app(port, 1, false);
+        assert_eq!(bridge.call("engine.inspect", &json!({})), Ok(json!({})));
+        assert_eq!(quit(second, &bridge), ["engine.inspect"], "only the new call reaches the new app");
+    }
+
+    #[test]
+    fn another_program_on_the_port_is_not_sent_the_token() {
+        let (port, first) = app(0, 0, false);
+        let mut bridge = Bridge::connect(port, TOKEN).unwrap();
+        quit(first, &bridge);
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        let stranger = std::thread::spawn(move || {
+            let mut stream = BufReader::new(listener.accept().unwrap().0);
+            let request = read_request(&mut stream);
+            writeln!(stream.get_mut(), "{}", json!({"id": request["id"], "ok": true, "result": {}})).unwrap();
+            let mut rest = String::new();
+            let _ = stream.read_line(&mut rest);
+            format!("{request}{rest}")
+        });
+        let error = bridge.call("engine.inspect", &json!({})).unwrap_err();
+        assert!(error.contains("refused the sign-in"), "{error}");
+        let seen = stranger.join().unwrap();
+        assert!(!seen.contains(TOKEN) && !seen.contains("engine.inspect"), "{seen}");
+    }
+}

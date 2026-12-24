@@ -2,7 +2,7 @@
 //!
 //! The editor works on the sample of a sampler channel (or of one pad of a Drum Pads channel) and
 //! never on the user's file. Its edits (`loopcraft_dsp::edit`, `audio.op`) make a chain of their
-//! own, kept in memory with its own undo and redo ([`crate::audiochain`]): nothing is written
+//! own, kept in memory with its own undo and redo (`crate::audiochain`): nothing is written
 //! while the sample is being worked on. Applying the chain (`audio.commit`, or closing the editor
 //! with edits in it) writes one new WAV into the recordings folder, `<name> edit <n>.wav`, with
 //! the gain envelope drawn over it, and points the channel at it, as one undo step of the
@@ -145,7 +145,7 @@ pub const COMMANDS: &[Command] = &[
         "Audio clip properties",
         "",
         "",
-        "clip (an audio clip), gain? (dB, -48–24), fade_in?, fade_out? (ticks), curve_in?, curve_out? (linear|equalPower|sCurve), reversed?, transpose? (semitones, -24–24), fine? (cents, -100–100), keep_length? (repitch at the clip's length at a stretch of 1), stretch? (0.25–4 times as long at the same pitch; 1 = none) | len? (ticks the clip is stretched to last) | bars? (likewise, in bars) | reset_stretch? (reset the stretch while preserving the source span)",
+        "clip (an audio clip), gain? (dB, -48–24), fade_in?, fade_out? (ticks), curve_in?, curve_out? (linear|equalPower|sCurve), reversed?, transpose? (semitones, -24–24), fine? (cents, -100–100), keep_length? (repitch at the clip's length at a stretch of 1), resample? (true changes speed and pitch together when stretched; false preserves pitch), stretch? (0.25–4 times as long; 1 = none) | len? (ticks the clip is stretched to last) | bars? (likewise, in bars) | reset_stretch? (reset the stretch while preserving the source span), anchor_end? (true keeps the clip's end fixed when stretching, moving start instead)",
         clip_props,
     ),
 ];
@@ -473,7 +473,7 @@ impl Session {
 }
 
 fn open(s: &mut Session, p: &Value) -> Result<Value> {
-    if flag(p, "open") == Some(false) {
+    if flag(p, "open")? == Some(false) {
         let applied = commit(s)?;
         s.view.audio_editor.channel = None;
         s.editing.work = None;
@@ -514,7 +514,8 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let buf = audio(s, i, pad)?;
     let frames = buf.frames();
     let reach = (buf.sample_rate / 100) as usize;
-    let snap = |frame: usize| if flag(p, "snap") == Some(true) { edit::zero_crossing(&buf, frame, reach) } else { frame };
+    let snap = flag(p, "snap")?.unwrap_or(false);
+    let snap = |frame: usize| if snap { edit::zero_crossing(&buf, frame, reach) } else { frame };
     let (from, to) = range(s, p, i, pad, frames);
     let chosen = (p.get("from").is_some() || p.get("to").is_some()) && from < to;
     let put = num(p, "cursor").map(|_| cursor(s, p, i, pad, frames));
@@ -525,7 +526,7 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
-    if flag(p, "stop") == Some(true) {
+    if flag(p, "stop")? == Some(true) {
         s.with_renderer(|r| r.preview(None));
         return Ok(json!({"playing": false}));
     }
@@ -694,8 +695,8 @@ fn effect(
     let tail = num(p, "tail").map_or(0.0, |t| if t.is_finite() { t.clamp(0.0, 30.0) as f32 } else { 0.0 });
     let tempo = s.project.tempo;
     let (input, bank) = (edit::cut(buf, from, to), s.bank());
-    let out = jobs::run(s, &asked, format!("Effect: {name}"), Some("audio.op"), |_| Ok(EffectJob(Some(FxRender::new(slots, input, tail, tempo, &bank)))))?;
-    let Some(rendered) = out.audio else { return Ok(Err(out.value)) };
+    let mut out = jobs::run(s, &asked, format!("Effect: {name}"), Some("audio.op"), |_| Ok(EffectJob(Some(FxRender::new(slots, input, tail, tempo, &bank)))))?;
+    let Some(rendered) = out.audio.pop() else { return Ok(Err(out.value)) };
     // What follows the selection, under the tail.
     let under = edit::cut(buf, to, (from + rendered.frames()).min(buf.frames()));
     let audio = edit::mix(&rendered, to - from, &under);
@@ -734,6 +735,9 @@ fn follow(state: &mut State, op: &Op, before: &AudioBuffer, after: usize) {
 }
 
 fn op(s: &mut Session, p: &Value) -> Result<Value> {
+    if text(p, "op") == Some("effect") {
+        flag(p, "background")?;
+    }
     let (i, pad) = target(s, p)?;
     if !shown(s, i, pad) {
         if s.editor_pending() {
@@ -908,7 +912,7 @@ fn envelope(s: &mut Session, p: &Value) -> Result<Value> {
 fn marker(s: &mut Session, p: &Value) -> Result<Value> {
     let frames = s.editor_audio().ok_or_else(|| Error::BadParam("the audio editor is not open".into()))?.frames();
     let editor = &mut s.view.audio_editor;
-    if flag(p, "clear") == Some(true) {
+    if flag(p, "clear")? == Some(true) {
         editor.markers.clear();
     } else if let Some(n) = p.get("remove") {
         let n = whole(n).filter(|n| *n < editor.markers.len()).ok_or_else(|| Error::BadParam(format!("there is no marker {n}")))?;
@@ -1061,6 +1065,7 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn detect_tempo(s: &mut Session, p: &Value) -> Result<Value> {
+    let set = flag(p, "set")?.unwrap_or(false);
     let (i, pad) = target(s, p)?;
     let buf = audio(s, i, pad)?;
     let (from, to) = range(s, p, i, pad, buf.frames());
@@ -1068,7 +1073,7 @@ fn detect_tempo(s: &mut Session, p: &Value) -> Result<Value> {
     if shown(s, i, pad) {
         s.view.audio_editor.tempo = Some(bpm);
     }
-    if flag(p, "set") == Some(true) {
+    if set {
         let plugin = &mut s.edit().channels.get_mut(i).ok_or_else(|| missing("channel", i))?.plugin;
         if plugin.kind != PluginKind::Sampler {
             return Err(Error::BadParam("only a sampler has a stretch tempo".into()));
@@ -1143,22 +1148,26 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
     if !matches!(clip.source, ClipSource::Audio { .. }) {
         return Err(Error::BadParam(format!("clip {i} is not an audio clip")));
     }
-    let (mut audio, mut len, mut offset) = (clip.audio, clip.len, clip.offset);
+    let (mut audio, mut start, mut len, mut offset) = (clip.audio, clip.start, clip.len, clip.offset);
     set_f32(p, "gain", &mut audio.gain, CLIP_GAIN_DB.0, CLIP_GAIN_DB.1);
     set_f32(p, "transpose", &mut audio.transpose, -CLIP_TRANSPOSE, CLIP_TRANSPOSE);
     set_f32(p, "fine", &mut audio.fine, -CLIP_FINE, CLIP_FINE);
+    audio.resample = flag(p, "resample")?.unwrap_or(audio.resample);
+    let anchor_end = flag(p, "anchor_end")?.unwrap_or(false);
     // A stretch is asked for as a factor, or as the length the clip is to have (`name`: what the Fit to bars prompt hands over).
     let bars = num(p, "bars").or_else(|| text(p, "name").and_then(|bars| bars.trim().parse().ok())).filter(|bars| *bars > 0.0);
     let fit = tick(p, "len").map(f64::from).or(bars.map(|bars| bars * f64::from(s.project.bars().at(clip.start).len)));
     // At unity, Keep length itself supplies the stretch. Otherwise reset only the factor.
-    let reset = flag(p, "reset_stretch") == Some(true);
+    let reset = flag(p, "reset_stretch")? == Some(true);
     let factor = if reset { Some(1.0) } else { num(p, "stretch") };
-    let keep = if reset { Some(audio.stretch != 1.0 && audio.keep_length) } else { flag(p, "keep_length") };
+    let keep = flag(p, "keep_length")?;
+    let keep = if reset { Some(audio.stretch != 1.0 && audio.keep_length) } else { keep };
     if factor.is_some() || fit.is_some() {
         // Measure the source span once per gesture. At a stretch of one, an octave
         // up can run through twice the sample in the same number of ticks.
         let original = crate::commands::drag_start(s, "playlist.clipProps", p).and_then(|start| start.clips.get(i)).unwrap_or(clip);
         let before = original.audio;
+        let end = original.end();
         let speed = before.speed();
         let span = f64::from(original.len.max(1)) * speed;
         let mut target = audio;
@@ -1172,6 +1181,7 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
         } else if let Some(ticks) = fit.filter(|t| t.is_finite())
             && (ticks != f64::from(original.len) || audio.pitch() != before.pitch() || keep.is_some_and(|k| k != before.keep_length))
         {
+            let ticks = if anchor_end { ticks.min(f64::from(end)) } else { ticks };
             target.stretch = ((ticks / span) as f32).clamp(CLIP_STRETCH.0, CLIP_STRETCH.1);
             // At unity, only Keep length can play a repitched copy at the fitted speed.
             if target.stretch == 1.0 && target.pitch() != 1.0 {
@@ -1183,11 +1193,24 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             target = before;
         }
+        if anchor_end && span / target.speed() > f64::from(end) {
+            target.stretch = ((f64::from(end) / span) as f32).clamp(CLIP_STRETCH.0, CLIP_STRETCH.1);
+            if target.stretch == 1.0 && target.pitch() != 1.0 {
+                if keep == Some(false) {
+                    return Err(Error::BadParam("Fitting this transposed clip needs Keep length".into()));
+                }
+                target.keep_length = true;
+            }
+        }
         let ratio = speed / target.speed();
         let by = |ticks: Tick| (f64::from(ticks) * ratio).round().min(f64::from(MAX_TICK)) as Tick;
         (len, offset) = (by(original.len).max(1), by(original.offset));
         (audio.fade_in, audio.fade_out) = (by(before.fade_in), by(before.fade_out));
         (audio.stretch, audio.keep_length) = (target.stretch, target.keep_length);
+        if anchor_end {
+            len = len.min(end);
+            start = end - len;
+        }
     }
     // (A fade that is not asked about stays: the part of a clip cut inside its fade keeps one longer than itself.)
     for (key, fade) in [("fade_in", &mut audio.fade_in), ("fade_out", &mut audio.fade_out)] {
@@ -1196,15 +1219,15 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
     for (key, shape) in [("curve_in", &mut audio.curve_in), ("curve_out", &mut audio.curve_out)] {
         *shape = crate::clips::curve(p, key)?.unwrap_or(*shape);
     }
-    audio.reversed = flag(p, "reversed").unwrap_or(audio.reversed);
+    audio.reversed = flag(p, "reversed")?.unwrap_or(audio.reversed);
     audio.keep_length = keep.unwrap_or(audio.keep_length);
     // Nothing new is no step to undo.
-    if (audio, len, offset) != (clip.audio, clip.len, clip.offset)
+    if (audio, start, len, offset) != (clip.audio, clip.start, clip.len, clip.offset)
         && let Some(clip) = s.edit().clips.get_mut(i)
     {
-        (clip.audio, clip.len, clip.offset) = (audio, len, offset);
+        (clip.audio, clip.start, clip.len, clip.offset) = (audio, start, len, offset);
     }
-    Ok(json!({"clip": i, "audio": audio, "len": len}))
+    Ok(json!({"clip": i, "audio": audio, "start": start, "len": len}))
 }
 
 #[cfg(test)]
@@ -1229,6 +1252,21 @@ mod tests {
 
     fn sample(s: &Session, i: usize) -> &str {
         &s.project.channels[i].plugin.sample
+    }
+
+    #[test]
+    fn invalid_effect_background_preserves_the_open_editor() {
+        let (mut s, _, i) = session("invalid-background");
+        s.add_sample("other.wav", AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 1000]] });
+        let plugin = Plugin { sample: "other.wav".into(), ..Plugin::new(PluginKind::Sampler) };
+        let other = s.edit().add_channel(Channel { plugin, ..Channel::default() }).unwrap();
+        s.execute("audio.edit", &json!({"channel": i})).unwrap();
+        s.execute("audio.marker", &json!({"at": 300})).unwrap();
+        s.execute("audio.select", &json!({"from": 100, "to": 200})).unwrap();
+        let before = s.view.audio_editor.clone();
+        let result = s.execute("audio.op", &json!({"channel": other, "op": "effect", "kind": "reverb", "background": "yes"}));
+        assert!(matches!(result, Err(Error::BadParam(_))));
+        assert_eq!(s.view.audio_editor, before);
     }
 
     #[test]
@@ -1367,8 +1405,48 @@ mod tests {
         // At almost four times the speed, the same 100 source ticks now take 25.
         assert_eq!((len, offset, audio.stretch, audio.transpose, audio.fine), (25, 3, 1.0, 24.0, -7.0));
         assert_eq!((audio.curve_in, audio.curve_out), (loopcraft_project::FadeCurve::EqualPower, loopcraft_project::FadeCurve::SCurve));
+        // Left-edge stretch (`anchor_end`) keeps the end fixed while moving start, and `resample` toggles cleanly.
+        let end = start + len;
+        let (anchored_start, anchored_len, _, audio) = set(json!({"len": 60, "anchor_end": true, "resample": true}));
+        assert_eq!((anchored_start + anchored_len, anchored_len, audio.resample), (end, 60, true));
+        let (reset_start, reset_len, _, audio) = set(json!({"stretch": 1, "anchor_end": true, "resample": false}));
+        assert_eq!((reset_start + reset_len, audio.resample), (end, false));
         assert_eq!(s.inspect()["project"]["clips"][0]["curve_out"], "sCurve");
         assert!(s.execute("playlist.clipProps", &json!({"clip": 0, "curve_in": "bent"})).is_err());
+        // Left-edge stretch clamps at tick 0 and scales stretch, offset, and fades to the clamped length.
+        s.execute("playlist.clipProps", &json!({"clip": 0, "transpose": 0, "fine": 0, "stretch": 1, "fade_in": 10})).unwrap();
+        s.execute("playlist.setClip", &json!({"clip": 0, "start": 20, "len": 100, "offset": 10})).unwrap();
+        let out = s.execute("playlist.clipProps", &json!({"clip": 0, "len": 150, "anchor_end": true})).unwrap();
+        let clip = &s.project.clips[0];
+        assert_eq!((clip.start, clip.len, clip.offset, clip.audio.fade_in), (0, 120, 12, 12));
+        assert_eq!((&out["start"], &out["len"]), (&json!(0), &json!(120)));
+        assert!((clip.audio.stretch - 1.2).abs() < 1e-4, "stretch should match clamped length: {}", clip.audio.stretch);
+        // Anchored explicit stretch factor clamps against `end / span` when already stretched.
+        s.execute("playlist.clipProps", &json!({"clip": 0, "stretch": 2})).unwrap();
+        s.execute("playlist.setClip", &json!({"clip": 0, "start": 20, "len": 100, "offset": 10})).unwrap();
+        let out = s.execute("playlist.clipProps", &json!({"clip": 0, "stretch": 3, "anchor_end": true})).unwrap();
+        let clip = &s.project.clips[0];
+        assert_eq!((clip.start, clip.end(), clip.len, clip.offset), (0, 120, 120, 12));
+        assert_eq!((&out["start"], &out["len"]), (&json!(0), &json!(120)));
+        assert!((clip.audio.stretch - 2.4).abs() < 1e-4, "expected stretch 2.4, got {}", clip.audio.stretch);
+        // Anchored unity stretch on a transposed clip with Keep length off preserves both source boundaries.
+        s.execute("playlist.clipProps", &json!({"clip": 0, "stretch": 1.25, "transpose": -12, "keep_length": false})).unwrap();
+        s.execute("playlist.setClip", &json!({"clip": 0, "start": 20, "len": 100, "offset": 10})).unwrap();
+        let out = s.execute("playlist.clipProps", &json!({"clip": 0, "stretch": 1, "anchor_end": true})).unwrap();
+        let clip = &s.project.clips[0];
+        assert_eq!((clip.start, clip.end(), clip.len, clip.offset), (0, 120, 120, 12));
+        assert_eq!((&out["start"], &out["len"]), (&json!(0), &json!(120)));
+        assert!((clip.audio.stretch - 1.5).abs() < 1e-4, "expected stretch 1.5, got {}", clip.audio.stretch);
+        assert!((f64::from(clip.len) * clip.audio.speed() - 80.0).abs() < 1e-4);
+        assert!((f64::from(clip.offset) * clip.audio.speed() - 8.0).abs() < 1e-4);
+        // Anchored unity stretch on an upward-transposed clip fits without clamping when unity speed matches.
+        s.execute("playlist.clipProps", &json!({"clip": 0, "stretch": 0.5, "transpose": 12, "keep_length": false})).unwrap();
+        s.execute("playlist.setClip", &json!({"clip": 0, "start": 20, "len": 100, "offset": 10})).unwrap();
+        let out = s.execute("playlist.clipProps", &json!({"clip": 0, "stretch": 1, "anchor_end": true})).unwrap();
+        let clip = &s.project.clips[0];
+        assert_eq!((clip.start, clip.end(), clip.len, clip.offset), (20, 120, 100, 10));
+        assert_eq!((&out["start"], &out["len"]), (&json!(20), &json!(100)));
+        assert!((clip.audio.stretch - 1.0).abs() < 1e-4, "expected stretch 1.0, got {}", clip.audio.stretch);
     }
 
     #[test]

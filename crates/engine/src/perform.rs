@@ -26,7 +26,7 @@ const ON: &str = "on? (toggles when omitted)";
 
 pub const COMMANDS: &[Command] = &[
     cmd("perform.toggle", "Performance mode", "Tools/Performance mode", "", ON, |s, p| {
-        let on = flag(p, "on").unwrap_or(!s.perform.on);
+        let on = flag(p, "on")?.unwrap_or(!s.perform.on);
         toggle(s, on)
     }),
     cmd("perform.launch", "Launch clip", "", "", "clip | track, slot (a column of the grid), release? (its pad was let go: a gate clip stops)", launch),
@@ -192,7 +192,7 @@ fn go(s: &mut Session, clips: &[(usize, usize)]) -> Option<f64> {
 fn launch(s: &mut Session, p: &Value) -> Result<Value> {
     performing(s)?;
     let (clip, track) = clip_of(s, p)?;
-    if flag(p, "release") == Some(true) {
+    if flag(p, "release")? == Some(true) {
         let gate = s.perform.mode(clip) == LaunchMode::Gate;
         if gate {
             s.with_renderer(|r| r.release(track, clip));
@@ -238,7 +238,7 @@ fn mode(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn record(s: &mut Session, p: &Value) -> Result<Value> {
-    if !flag(p, "on").unwrap_or(s.perform.take.is_none()) {
+    if !flag(p, "on")?.unwrap_or(s.perform.take.is_none()) {
         return Ok(json!({"on": false, "written": end_take(s)}));
     }
     if s.perform.take.is_none() {
@@ -463,6 +463,23 @@ mod tests {
         play(&s, 1);
         assert!(lanes(&s)[1].playing.is_none() && lanes(&s)[0].playing.is_some());
         assert!(s.execute("perform.mode", &json!({"clip": 0, "mode": "hold"})).is_err());
+    }
+
+    #[test]
+    fn letting_go_of_a_gate_pad_keeps_the_clip_launched_after_it() {
+        let mut s = session();
+        run(&mut s, "perform.toggle", json!({"on": true}));
+        run(&mut s, "perform.mode", json!({"clip": 0, "mode": "gate"}));
+        run(&mut s, "perform.launch", json!({"clip": 0}));
+        play(&s, BAR + 10);
+        assert!(lanes(&s)[0].playing.is_some_and(|p| p.clip == 0));
+        let at = run(&mut s, "perform.launch", json!({"clip": 1}))["at"].as_f64();
+        run(&mut s, "perform.launch", json!({"clip": 0, "release": true}));
+        // The gate clip stops at once; the clip that waits still starts at its line.
+        assert_eq!(lanes(&s)[0].playing, None);
+        assert!(lanes(&s)[0].queued.is_some_and(|q| q.clip == Some(1) && Some(q.at) == at));
+        play(&s, 2 * BAR);
+        assert!(lanes(&s)[0].playing.is_some_and(|p| p.clip == 1 && Some(p.origin) == at));
     }
 
     #[test]

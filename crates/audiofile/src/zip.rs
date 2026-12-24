@@ -118,6 +118,45 @@ pub fn entry_names(bytes: &[u8]) -> Result<Vec<String>, Error> {
     Ok(archive(bytes)?.names().filter(|name| !name.ends_with('/')).map(|name| name.into_owned()).collect())
 }
 
+/// An archive with stored entries and the names exactly as given. The writer refuses names that
+/// leave their folder, so the hostile archives the reader must reject are laid out here by hand.
+#[cfg(test)]
+pub(crate) fn write_unchecked(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut directory = Vec::new();
+    for (name, data) in entries {
+        let (crc, size, name_len) = (crc32(data), data.len() as u32, name.len() as u16);
+        let offset = out.len() as u32;
+        let mut common = Vec::new();
+        common.extend_from_slice(&20u16.to_le_bytes());
+        common.extend_from_slice(&[0, 0, 0, 0, 0, 0, 0x21, 0]);
+        common.extend_from_slice(&crc.to_le_bytes());
+        common.extend_from_slice(&size.to_le_bytes());
+        common.extend_from_slice(&size.to_le_bytes());
+        common.extend_from_slice(&name_len.to_le_bytes());
+        common.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(b"PK\x03\x04");
+        out.extend_from_slice(&common);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+        directory.extend_from_slice(b"PK\x01\x02");
+        directory.extend_from_slice(&20u16.to_le_bytes());
+        directory.extend_from_slice(&common);
+        directory.extend_from_slice(&[0u8; 10]);
+        directory.extend_from_slice(&offset.to_le_bytes());
+        directory.extend_from_slice(name.as_bytes());
+    }
+    let (directory_at, count) = (out.len() as u32, entries.len() as u16);
+    out.extend_from_slice(&directory);
+    out.extend_from_slice(b"PK\x05\x06\0\0\0\0");
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&(directory.len() as u32).to_le_bytes());
+    out.extend_from_slice(&directory_at.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,7 +204,7 @@ mod tests {
             "a\0b",
             "..",
         ] {
-            assert!(read(&write(&[(name, b"x")]).unwrap()).is_err(), "{name:?}");
+            assert!(read(&write_unchecked(&[(name, b"x")])).is_err(), "{name:?}");
         }
         for name in ["a", "samples/a.b/c..d", "...", "samples/ü.wav"] {
             assert!(read(&write(&[(name, b"x")]).unwrap()).is_ok(), "{name:?}");

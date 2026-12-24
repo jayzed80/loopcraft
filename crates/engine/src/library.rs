@@ -170,13 +170,13 @@ fn favorite(_: &mut Session, p: &Value) -> Result<Value> {
         if automation_row(item) {
             return Err(Error::BadParam(format!("{item} is an automation clip: star it with automation.favorite, which keeps the star in the project")));
         }
-        let on = flag(p, "on").unwrap_or(!favorite_items().iter().any(|f| f == item));
+        let on = flag(p, "on")?.unwrap_or(!favorite_items().iter().any(|f| f == item));
         edit(|l| keep(&mut l.items, item, on))?;
         return Ok(json!(favorite_items()));
     }
     let path = path_of(p)?;
     let marked = favorites().iter().any(|f| f == path);
-    let on = flag(p, "on").unwrap_or(!marked);
+    let on = flag(p, "on")?.unwrap_or(!marked);
     // A favourite that has since gone missing can still be taken off the list.
     if on && !Path::new(path).is_file() {
         return Err(Error::NotFound(format!("file {path}")));
@@ -197,7 +197,7 @@ fn tag(_: &mut Session, p: &Value) -> Result<Value> {
         .chars()
         .take(MAX_TAG)
         .collect();
-    let on = flag(p, "on").unwrap_or(!tags().get(key).is_some_and(|had| had.contains(&tag)));
+    let on = flag(p, "on")?.unwrap_or(!tags().get(key).is_some_and(|had| had.contains(&tag)));
     edit(|l| {
         let had = l.tags.entry(key.to_string()).or_default();
         keep(had, &tag, on);

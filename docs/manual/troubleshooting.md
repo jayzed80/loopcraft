@@ -15,8 +15,10 @@ Work down the list.
 3. **Is the master up?** The knob after the menus in the toolbar is the master volume.
 4. **Does the channel reach the master?** Select its mixer track: the light at the foot of the
    master strip is its route to the master.
-5. **Is a sample missing?** A Sampler whose file has moved shows "not found — click to replace" on
-   its waveform bar and is silent.
+5. **Did a sample or instrument fail to load?** Look for a red outline around the channel name in
+   the rack. Hover over the name to see which file is missing or why the instrument failed to load.
+   For a missing Sampler file, click the channel name, click the waveform bar and choose the moved
+   file or a replacement. The outline clears as soon as the sample loads.
 6. **Is the output open?** **Options ▸ Audio settings** says which device is open, or "No audio" and
    why. While the output is not playing (the sound server was not up when LoopCraft started, or
    the device was unplugged), LoopCraft tries to open it again every 2 seconds, on the system

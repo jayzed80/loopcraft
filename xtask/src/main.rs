@@ -11,7 +11,7 @@ type Outcome = Result<(), String>;
 /// layer may touch a windowing, dialog or audio-device crate.
 const LAYERS: &[(&str, u8)] =
     &[("dsp", 0), ("midi", 0), ("project", 1), ("audio", 2), ("audiofile", 2), ("engine", 3), ("automation", 4), ("plugins", 4), ("ui-egui", 5)];
-const UI_ONLY: &[&str] = &["egui", "eframe", "winit", "rfd", "cpal", "wgpu"];
+const UI_ONLY: &[&str] = &["egui", "eframe", "winit", "cpal", "wgpu"];
 const UI_LAYER: u8 = 5;
 /// Crates that must build for the web.
 const WASM_CRATES: &[&str] = &["dsp", "midi", "project", "audio", "audiofile", "engine", "ui-egui", "web"];

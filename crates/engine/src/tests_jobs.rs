@@ -226,6 +226,172 @@ fn a_pattern_rendered_in_the_background_is_placed_when_it_is_done() {
 }
 
 #[test]
+fn a_pattern_renders_with_or_without_the_master_effects() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-jobs-master-fx-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut s = Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), ..Session::default() };
+    s.jobs.sliced = true;
+    // A kick through a delay on its mixer track and a reverb on the master, twice in the playlist.
+    s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+    s.execute("mixer.addEffect", &json!({"insert": 1, "kind": "delay"})).unwrap();
+    s.execute("mixer.addEffect", &json!({"insert": 0, "kind": "reverb"})).unwrap();
+    for start in [0, 768] {
+        s.execute("playlist.addClip", &json!({"start": start})).unwrap();
+    }
+    // Even an identical clone owns different clips.
+    s.execute("pattern.clone", &json!({})).unwrap();
+    s.execute("pattern.set", &json!({"name": s.project.patterns[0].name})).unwrap();
+    assert_eq!(s.project.patterns[0], s.project.patterns[1]);
+    s.execute("playlist.addClip", &json!({"start": 1536, "pattern": 1})).unwrap();
+    s.pattern = 0;
+    let (before, steps) = (s.project.clone(), s.history().0.len());
+    let error = s.execute("pattern.renderAndReplace", &json!({"master_fx": 2})).unwrap_err();
+    assert!(matches!(error, crate::Error::BadParam(message) if message.contains("master_fx")));
+    // The pattern as it sounds through the mixer with what `keep` leaves of the effects.
+    let heard = |keep: &dyn Fn(usize) -> bool| {
+        let mut project = (*before).clone();
+        project.mixer.iter_mut().enumerate().filter(|(i, _)| !keep(*i)).for_each(|(_, insert)| insert.effects.clear());
+        loopcraft_audio::render_offline(Arc::new(project), s.bank(), 8000, PlayMode::Pattern(0), 1.0).channels
+    };
+    let (full, unmastered, dry) = (heard(&|_| true), heard(&|i| i != 0), heard(&|_| false));
+    let apart = |a: &[Vec<f32>], b: &[Vec<f32>]| a[0].iter().zip(&b[0]).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+    assert!(apart(&unmastered, &dry) > 1e-3 && apart(&full, &unmastered) > 1e-3, "the delay and the reverb are each audible");
+
+    // What the WAV file at `path` holds, as written (24 bits).
+    let written = |path: &str| loopcraft_audiofile::decode(std::fs::read(path).unwrap(), Some("wav")).unwrap().channels;
+    let near = |a: &[Vec<f32>], b: &[Vec<f32>]| a[0].len() == b[0].len() && apart(a, b) < 1e-5;
+
+    for (master_fx, expected, other) in [(false, &unmastered, &full), (true, &full, &unmastered)] {
+        let params = json!({"sample_rate": 8000, "tail": 1, "master_fx": master_fx});
+        let once = s.execute("pattern.renderAndReplace", &params).unwrap();
+        let path = once["path"].as_str().unwrap();
+        let wav = written(path);
+        assert!(near(&wav, expected) && apart(&wav, other) > 1e-3 && apart(&wav, &dry) > 1e-3, "master_fx {master_fx}: the file has the right effects");
+        let id = s.project.channels.last().unwrap().id;
+        let placed: Vec<_> = s.project.clips.iter().map(|c| (c.start, c.source.clone())).collect();
+        let audio = ClipSource::Audio { channel: id };
+        assert_eq!(placed, [(0, audio.clone()), (768, audio), (1536, ClipSource::Pattern { index: 1 })], "both clips stay where they were");
+        assert!(s.project.mixer == before.mixer && s.history().0.len() == steps + 1, "the live mixer is untouched; one undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(*s.project, *before);
+
+        // In the background, with the pattern moved below the other, the other selected and the
+        // other choice made before it ends: the same audio to the byte, in place of the pattern
+        // it began with, and the latest choice kept.
+        let mut moved = before.clone();
+        let (_, done) = background(&mut s, "pattern.renderAndReplace", &params, |s, round| {
+            if round == 0 {
+                s.execute("pattern.moveDown", &json!({"pattern": 0})).unwrap();
+                moved = s.project.clone();
+                s.pattern = 0;
+                s.view.composer.bypass_master = master_fx;
+            }
+        });
+        let done = done.unwrap();
+        assert!(done["replaced"] == 2 && std::fs::read(path).unwrap() == std::fs::read(done["path"].as_str().unwrap()).unwrap(), "master_fx {master_fx}");
+        let id = s.project.channels.last().unwrap().id;
+        let placed: Vec<_> = s.project.clips.iter().map(|c| (c.start, c.source.clone())).collect();
+        let audio = ClipSource::Audio { channel: id };
+        assert_eq!(placed, [(0, audio.clone()), (768, audio), (1536, ClipSource::Pattern { index: 0 })]);
+        assert_eq!(s.view.composer.bypass_master, master_fx, "the choice made while it rendered");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, moved, "one undo restores the original clips in the moved order");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(*s.project, *before);
+        s.pattern = 0;
+    }
+
+    // Undoing a move of the clone's clip while rendering leaves the original eligible.
+    // Redoing a swap of the identical patterns must carry the target to its new place.
+    for redo_swap in [false, true] {
+        let (history, original) = if redo_swap {
+            s.execute("pattern.moveDown", &json!({"pattern": 0})).unwrap();
+            s.execute("edit.undo", &json!({})).unwrap();
+            ("edit.redo", 1)
+        } else {
+            s.execute("playlist.moveClips", &json!({"clips": [2], "dstart": 96})).unwrap();
+            ("edit.undo", 0)
+        };
+        let mut restored = before.clone();
+        let (_, done) = background(&mut s, "pattern.renderAndReplace", &json!({"pattern": 0, "sample_rate": 8000}), |s, round| {
+            if round == 0 {
+                s.execute(history, &json!({})).unwrap();
+                restored = s.project.clone();
+            }
+        });
+        assert_eq!(done.unwrap()["replaced"], 2);
+        let audio = ClipSource::Audio { channel: s.project.channels.last().unwrap().id };
+        let placed: Vec<_> = s.project.clips.iter().map(|c| (c.start, c.source.clone())).collect();
+        assert_eq!(placed, [(0, audio.clone()), (768, audio), (1536, ClipSource::Pattern { index: 1 - original })]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, restored);
+        if redo_swap {
+            s.execute("edit.undo", &json!({})).unwrap();
+        }
+        assert_eq!(s.project, before);
+        s.pattern = 0;
+    }
+
+    let quick = json!({"sample_rate": 8000, "tail": 1});
+    let ended = s.jobs.ended;
+    s.execute("pattern.setRenderMasterFx", &json!({"master_fx": true})).unwrap();
+    let error = s.execute("pattern.render", &json!({"master_fx": false, "background": "yes"})).unwrap_err();
+    assert!(matches!(error, crate::Error::BadParam(message) if message.contains("background")));
+    for (on, expected) in [(true, &full), (false, &unmastered)] {
+        if !on {
+            s.execute("pattern.setRenderMasterFx", &json!({"master_fx": false})).unwrap();
+        }
+        assert!(!s.jobs.busy() && s.jobs.ended == ended && s.project == before);
+        let out = s.execute("pattern.quickRender", &quick).unwrap();
+        assert!(near(&written(out["path"].as_str().unwrap()), expected));
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+
+    // The last choice is kept when the windows are docked again or all closed, and a quick render keeps to it.
+    for closing in ["view.arrange", "view.closeAll"] {
+        s.execute("pattern.render", &json!({"sample_rate": 8000, "tail": 1, "master_fx": false})).unwrap();
+        s.execute(closing, &json!({})).unwrap();
+        let quick = s.execute("pattern.quickRender", &json!({"sample_rate": 8000, "tail": 1})).unwrap();
+        assert!(s.view.composer.bypass_master && near(&written(quick["path"].as_str().unwrap()), &unmastered), "{closing}");
+        s.execute("pattern.quickRender", &json!({"sample_rate": 8000, "tail": 1, "master_fx": true})).unwrap();
+    }
+
+    // A pattern changed while it renders is no longer what the audio is of: its clips stay.
+    let (start, steps) = (s.project.clone(), s.history().0.len());
+    let (_, done) = background(&mut s, "pattern.renderAndReplace", &json!({"sample_rate": 8000, "tail": 1}), |s, round| {
+        if round == 0 {
+            s.execute("channel.step", &json!({"channel": 0, "pattern": 0, "step": 8})).unwrap();
+        }
+    });
+    let done = done.unwrap();
+    assert!(done["replaced"] == 0 && done["warning"].is_string() && std::path::Path::new(done["path"].as_str().unwrap()).exists(), "{done}");
+    assert!(s.project.clips == start.clips && s.history().0.len() == steps + 1, "only the step was added");
+
+    // Deleting the original leaves its identical clone at the saved index.
+    s.execute("edit.undo", &json!({})).unwrap();
+    let mut remaining = start.clone();
+    let (_, done) = background(&mut s, "pattern.renderAndReplace", &json!({"pattern": 0, "sample_rate": 8000}), |s, round| {
+        if round == 0 {
+            s.execute("pattern.remove", &json!({"pattern": 0})).unwrap();
+            remaining = s.project.clone();
+        }
+    });
+    let done = done.unwrap();
+    assert!(done["replaced"] == 0 && done["warning"].is_string() && std::path::Path::new(done["path"].as_str().unwrap()).is_file());
+    assert_eq!(s.project, remaining);
+
+    // Parameters that are no object are turned away, the project untouched.
+    let start = s.project.clone();
+    for id in ["pattern.quickRender", "pattern.render", "pattern.renderAndReplace"] {
+        for bad in [json!([1]), json!(3), json!("x")] {
+            assert!(s.execute(id, &bad).is_err(), "{id} {bad}");
+        }
+    }
+    assert_eq!(*s.project, *start);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn clips_are_consolidated_to_one_audio_clip() {
     let (mut s, dir) = demo("consolidate");
     let before = s.project.clone();

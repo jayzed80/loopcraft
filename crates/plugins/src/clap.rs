@@ -985,7 +985,7 @@ impl Played for Clap {
             match n.touch {
                 Touch::Key => self.notes.push(clap_event_note {
                     header: header(n, size_of::<clap_event_note>(), if n.vel > 0.0 { CLAP_EVENT_NOTE_ON } else { CLAP_EVENT_NOTE_OFF }),
-                    note_id: -1,
+                    note_id: n.note_id,
                     port_index: 0,
                     channel: 0,
                     key: key(n),

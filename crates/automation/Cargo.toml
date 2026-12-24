@@ -11,4 +11,7 @@ workspace = true
 
 [dependencies]
 loopcraft-engine = { workspace = true }
+# The bridge's client and the control-token rules, without the `ui` feature: nothing below the UI
+# layer gains egui.
+craft-automation = { workspace = true }
 serde_json = { workspace = true }

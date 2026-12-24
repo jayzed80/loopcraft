@@ -195,4 +195,57 @@ mod tests {
         assert_eq!(s.inspect()["view"]["channel_settings"], true);
         assert_eq!(run(&mut s, "view.channelSettings", json!({"open": false}))["open"], false);
     }
+
+    #[test]
+    fn a_layered_channel_arpeggiates_by_its_own_setting() {
+        // A silent parent with `parent_arp`, and under it a child with `child_arp`, given `keys` at once.
+        let render = |parent_arp: &str, child_arp: &str, keys: &[u8]| {
+            let mut s = Session::default();
+            let parent = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+            let child = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+            run(&mut s, "channel.set", json!({"channel": parent, "volume": 0.0}));
+            run(&mut s, "channel.settings", json!({"channel": parent, "arp": parent_arp}));
+            run(&mut s, "channel.settings", json!({"channel": child, "arp": child_arp}));
+            run(&mut s, "channel.layer", json!({"channel": parent, "children": [child]}));
+            for &key in keys {
+                run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": key, "len": 96}));
+            }
+            render_offline(s.project.clone(), s.bank(), 8000, PlayMode::Pattern(0), 0.0).channels
+        };
+        let chord = [60, 64, 67];
+        // The child holds the whole chord, however the parent plays it.
+        assert!(render("up", "off", &chord) == render("off", "off", &chord), "an arpeggiating parent leaves its child the chord");
+        assert!(render("up", "off", &chord) != render("up", "off", &chord[..1]));
+        // And arpeggiates it by its own setting, as its parent would.
+        assert!(render("off", "up", &chord) == render("up", "up", &chord), "a child arpeggiates the chord, not each key");
+    }
+
+    #[test]
+    fn a_layered_arpeggio_runs_over_the_keys_in_its_range_while_any_is_held() {
+        // A silent parent with Arp off, and under it a child arpeggiating up a step at a time
+        // with `child` settings, given `notes` (key, length) at once.
+        let render = |child_settings: Value, notes: &[(u8, u32)]| {
+            let mut s = Session::default();
+            let parent = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+            let child = run(&mut s, "channel.add", json!({"kind": "triple-osc"}))["channel"].clone();
+            run(&mut s, "channel.set", json!({"channel": parent, "volume": 0.0}));
+            run(&mut s, "channel.settings", json!({"channel": child, "arp": "up", "arp_rate": "2 steps"}));
+            let mut settings = child_settings;
+            settings["channel"] = child.clone();
+            run(&mut s, "channel.settings", settings);
+            run(&mut s, "channel.layer", json!({"channel": parent, "children": [child]}));
+            for &(key, len) in notes {
+                run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": key, "len": len}));
+            }
+            render_offline(s.project.clone(), s.bank(), 8000, PlayMode::Pattern(0), 0.0).channels
+        };
+        // A key below the child's range leaves it the rest of the chord to arpeggiate.
+        let low = json!({"key_low": 64});
+        let ranged = render(low.clone(), &[(60, 96), (64, 96), (67, 96)]);
+        assert!(ranged == render(low.clone(), &[(64, 96), (67, 96)]), "the key out of range is left out");
+        assert!(ranged != render(low, &[]), "the child plays the keys in its range");
+        // A short first key does not cut the arpeggio short while the second is held.
+        let held = render(json!({"arp": "up"}), &[(60, 12), (64, 96)]);
+        assert!(held == render(json!({"arp": "up"}), &[(60, 96), (64, 96)]), "the arpeggio lasts while any key is held");
+    }
 }

@@ -198,6 +198,12 @@ pub struct State {
     pub sitting: u64,
     /// The chord progression tool: closed, or open on these settings.
     pub chords: Option<Harmony>,
+    /// The pending render targets a pattern identity in this session.
+    #[serde(skip_deserializing)]
+    pub render: Option<crate::bounce::RenderDialog>,
+    /// Pattern renders leave the master track's effects out: the last choice made, which Quick
+    /// render keeps to.
+    pub bypass_master: bool,
     /// The clips `pattern.selectInPlaylist` wants selected, until the playlist takes them.
     #[serde(skip)]
     pub select: Option<Vec<usize>>,
@@ -266,7 +272,12 @@ impl Chords<'_> {
                     *lowest += octave;
                 }
                 steps.sort_unstable();
+                // A raised tone can land on one the voicing already has (power, open): play it once.
+                steps.dedup();
             }
+            // A tone turned over onto one the voicing already holds (a power chord's root onto
+            // its octave) is not struck twice.
+            steps.dedup();
             steps
         };
         Ok(Chords {
@@ -289,14 +300,24 @@ impl Chords<'_> {
     }
 }
 
+/// `notes` with each key struck once at each start: a tone folded back onto the keyboard can
+/// land on a key the chord already holds.
+fn struck_once(mut notes: Vec<Note>) -> Vec<Note> {
+    let mut struck = BTreeSet::new();
+    notes.retain(|note| struck.insert((note.start, note.key)));
+    notes
+}
+
 /// The block chords of `h`, one after the other, in a project whose bars are `bar` ticks.
 pub fn chords(h: &Harmony, bar: Tick) -> Result<Vec<Note>> {
     let c = Chords::of(h, bar, None)?;
     let note = |start: Tick, step: &i32| Note { start, len: c.len, key: c.key(*step), vel: c.velocity, ..Note::default() };
-    Ok((0u32..)
-        .zip(&c.chords)
-        .flat_map(|(n, chord)| chord.iter().map(move |step| note(n.saturating_mul(c.len).min(loopcraft_project::MAX_TICK), step)))
-        .collect())
+    Ok(struck_once(
+        (0u32..)
+            .zip(&c.chords)
+            .flat_map(|(n, chord)| chord.iter().map(move |step| note(n.saturating_mul(c.len).min(loopcraft_project::MAX_TICK), step)))
+            .collect(),
+    ))
 }
 
 /// The riff `p` describes, in a project whose bars are `bar` ticks: its chords, arpeggiated,
@@ -356,7 +377,7 @@ pub fn riff(p: &RiffParams, bar: Tick) -> Result<Vec<Note>> {
         let vel = (c.velocity + accent + levels.signed() as f32 * humanize * 0.5).clamp(0.05, 1.0);
         Note { start, len, key: c.key(tone), vel, ..Note::default() }
     };
-    Ok(made.into_iter().map(note).collect())
+    Ok(struck_once(made.into_iter().map(note).collect()))
 }
 
 /// The settings a generator command was given, over the defaults.
@@ -370,8 +391,8 @@ fn window_only(p: &Value) -> bool {
 }
 
 /// Shows or hides a generator's window: it is open while it has settings.
-fn window<T: Default>(p: &Value, settings: &mut Option<T>) -> Value {
-    let open = flag(p, "open").unwrap_or(settings.is_none());
+fn window<T: Default>(open: Option<bool>, settings: &mut Option<T>) -> Value {
+    let open = open.unwrap_or(settings.is_none());
     if !open {
         *settings = None;
     } else if settings.is_none() {
@@ -388,13 +409,14 @@ fn write(s: &mut Session, p: &Value, made: Vec<Note>) -> Result<Value> {
 }
 
 fn riff_machine(s: &mut Session, p: &Value) -> Result<Value> {
+    let open = flag(p, "open")?;
     if window_only(p) {
         if s.view.composer.riff.is_none() {
             s.view.composer.sitting = s.revision;
         }
-        return Ok(window(p, &mut s.view.composer.riff));
+        return Ok(window(open, &mut s.view.composer.riff));
     }
-    if flag(p, "cancel") == Some(true) {
+    if flag(p, "cancel")? == Some(true) {
         // The preview is one undo step, kept open by its drag key: while it is still the last
         // edit, dropping that step is all there is to taking it back.
         // shortcut: an edit made elsewhere while the window is open ends the preview's step, and
@@ -422,8 +444,9 @@ fn riff_machine(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn chord_progression(s: &mut Session, p: &Value) -> Result<Value> {
+    let open = flag(p, "open")?;
     if window_only(p) {
-        return Ok(window(p, &mut s.view.composer.chords));
+        return Ok(window(open, &mut s.view.composer.chords));
     }
     let harmony: Harmony = settings(p)?;
     let made = chords(&harmony, s.project.bar_ticks())?;
@@ -476,7 +499,7 @@ fn prepare_midi_export(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn smart_disable(s: &mut Session, p: &Value) -> Result<Value> {
     let slots = || s.project.mixer.iter().flat_map(|insert| &insert.effects);
-    let on = flag(p, "on").unwrap_or_else(|| !slots().all(|slot| slot.smart_disable));
+    let on = flag(p, "on")?.unwrap_or_else(|| !slots().all(|slot| slot.smart_disable));
     let (effects, differ) = (slots().count(), slots().any(|slot| slot.smart_disable != on));
     if differ {
         for slot in s.edit().mixer.iter_mut().flat_map(|insert| &mut insert.effects) {
@@ -657,6 +680,38 @@ mod tests {
     }
 
     #[test]
+    fn an_inverted_chord_never_plays_a_key_twice_at_once() {
+        for (scale, _) in SCALES {
+            for (voicing, _) in VOICINGS {
+                for inversion in 0..=3 {
+                    let harmony = Harmony { scale: scale.to_string(), voicing: voicing.to_string(), inversion, ..Harmony::default() };
+                    let block = chords(&harmony, BAR).unwrap();
+                    let off = riff(&RiffParams { harmony: harmony.clone(), arp: "off".into(), ..RiffParams::default() }, BAR).unwrap();
+                    for made in [block, off] {
+                        let mut struck: Vec<(Tick, u8)> = made.iter().map(|n| (n.start, n.key)).collect();
+                        struck.sort_unstable();
+                        let all = struck.len();
+                        struck.dedup();
+                        assert_eq!(struck.len(), all, "{scale} {voicing} inversion {inversion}: {:?}", keys(&made));
+                    }
+                }
+            }
+        }
+        // A power chord turned over keeps its two tones: the fifth under the octave.
+        let power = Harmony { progression: "1".into(), voicing: "power".into(), inversion: 1, ..Harmony::default() };
+        assert_eq!(keys(&chords(&power, BAR).unwrap()), [67, 72]);
+        // Folded back onto the keyboard, a tone can land on a key the chord already holds:
+        // B major, VI, power, third inversion, octave 7 makes 116, 123 and 128, and 128 folds to 116.
+        let high = Harmony { root: 11, progression: "6".into(), voicing: "power".into(), inversion: 3, octave: 7, ..Harmony::default() };
+        let off = riff(&RiffParams { harmony: high.clone(), arp: "off".into(), ..RiffParams::default() }, BAR).unwrap();
+        for made in [chords(&high, BAR).unwrap(), off] {
+            let mut at_start: Vec<u8> = made.iter().filter(|n| n.start == 0).map(|n| n.key).collect();
+            at_start.sort_unstable();
+            assert_eq!(at_start, [116, 123]);
+        }
+    }
+
+    #[test]
     fn the_chord_progression_tool_writes_block_chords_as_one_undo_step() {
         let mut s = Session::default();
         run(&mut s, "note.add", json!({"start": 0, "key": 40}));
@@ -678,6 +733,13 @@ mod tests {
         assert_eq!(keys(written), [60, 64, 67, 69, 69, 72, 76, 77]);
         assert!(written.iter().all(|n| n.len == 768 && n.vel == 0.5) && written[4].start == 768);
 
+        // An inverted power chord raises its root onto its own octave tone: that tone sounds once.
+        for (inversion, chord) in [(1, vec![(0, 384, 67), (0, 384, 72)]), (2, vec![(0, 384, 72), (0, 384, 79)])] {
+            let mut power = Session::default();
+            run(&mut power, "tools.chordProgression", json!({"progression": "1", "voicing": "power", "inversion": inversion}));
+            assert_eq!(notes(&power), chord, "inversion {inversion}");
+        }
+
         let before = s.project.clone();
         for bad in [
             json!({"progression": ""}),
@@ -693,6 +755,17 @@ mod tests {
             assert!(matches!(failure, Error::BadParam(_) | Error::NotFound(_)), "{bad}: {failure}");
         }
         assert!(std::sync::Arc::ptr_eq(&before, &s.project));
+    }
+
+    #[test]
+    fn invalid_open_preserves_notes_with_generation_settings() {
+        let mut s = Session::default();
+        run(&mut s, "tools.chordProgression", json!({"progression": "1"}));
+        let before = s.project.clone();
+        for (id, params) in [("tools.riffMachine", json!({"bars": 2, "open": "yes"})), ("tools.chordProgression", json!({"progression": "5", "open": "yes"}))] {
+            assert!(matches!(s.execute(id, &params), Err(Error::BadParam(_))), "{id}");
+            assert_eq!(s.project.patterns, before.patterns);
+        }
     }
 
     #[test]

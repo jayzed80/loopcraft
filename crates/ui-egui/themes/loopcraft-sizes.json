@@ -1,0 +1,37 @@
+{
+  "all": {
+    "size.bar.column": 8,
+    "size.bar.dialog_title": 24,
+    "size.dialog.table": 684,
+    "size.dock.column": 245,
+    "size.icon.sm": 14,
+    "size.length.strip_narrow": 39,
+    "size.panel_header": 23,
+    "size.popup_min": 96,
+    "size.row.tree": 23,
+    "typography.body.line_height": 18,
+    "typography.body.size": 13.5,
+    "typography.body_large.line_height": 23,
+    "typography.body_large.size": 19,
+    "typography.body_strong.line_height": 20,
+    "typography.body_strong.size": 15,
+    "typography.heading.line_height": 24,
+    "typography.heading.size": 21,
+    "typography.message_body.line_height": 16,
+    "typography.message_body.size": 12,
+    "typography.mono.line_height": 12,
+    "typography.mono.size": 9,
+    "typography.page_title.line_height": 27,
+    "typography.page_title.size": 26,
+    "typography.title.line_height": 20,
+    "typography.title.size": 15
+  },
+  "comfortable": {
+    "typography.caption.size": 12,
+    "typography.label.size": 13,
+    "typography.title.size": 12.5
+  },
+  "compact": {
+    "typography.label.size": 11
+  }
+}

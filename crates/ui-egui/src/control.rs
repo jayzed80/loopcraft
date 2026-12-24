@@ -1,43 +1,54 @@
 //! The control channel: how agents (the MCP server, the CLI bridge, the snapshot harness) drive
-//! the running UI. Methods:
+//! the running UI. Every connection signs in first with the control token: `loopcraft --control
+//! <port>` prints the one it generated, `--control-token-file <file>` fixes one. Methods:
 //!
 //! | Method | Params | Result |
 //! |---|---|---|
 //! | `engine.execute` | `command`, `params?` | the command's result |
 //! | `engine.commands` | | every command: id, label, menu, shortcut, params |
 //! | `engine.inspect` | | project, selection, transport, view, file state, meters |
-//! | `ui.widgets` | `prefix?` | automation id and rect of every control on screen; `value`, where a control has one, is what a screen reader is told of it (`+3.2 dB` on a fader or a peak read-out, `Position: 5:01:00` on the transport's display, `Voices: 3` in the performance monitor, a knob's setting in its units); `hint: false` on a painted control that shows nothing in the hint bar |
-//! | `ui.click` | `id` or `x`,`y`; `button?` (primary, secondary, middle), `double?`, modifiers | |
-//! | `ui.move` | `id` or `x`,`y` | moves the pointer there without pressing (hover: hints, tool cursors) |
-//! | `ui.drag` | `from`, `to` (each an id or `[x, y]`), `steps?`, `button?`, modifiers | |
-//! | `ui.scroll` | `id` or `x`,`y`; `dx?`, `dy?`, modifiers | |
-//! | `ui.key` | `key` (egui key name), `action?` (press, down, up), modifiers | |
-//! | `ui.text` | `text` | |
-//! | `ui.screenshot` | `path` | writes a PNG of the window (needs a real window; the headless harness has `snap`) |
+//! | `ui.widgets` | `prefix?` | automation key (`id`) and rect (`x`, `y`, `w`, `h`) of every control in the window's access tree; `value`, where a control has one, is what a screen reader is told of it (`+3.2 dB` on a fader or a peak read-out, `Position: 5:01:00` on the transport's display, `Voices: 3` in the performance monitor, a knob's setting in its units); `hint: false` on a control that shows nothing in the hint bar |
+//! | `ui.click` | `id` (an automation key) or `x`,`y`; `button?` (primary or left, secondary or right, middle), `double?` or `count?` (2 is a double click), `hold?`, modifiers | `x`, `y` of the requested point or control centre after a successful click |
+//! | `ui.pointer_down`, `ui.pointer_up` | `id` or `x`,`y`; `button?`, modifiers | press or release across settled frames |
+//! | `ui.move` | `id` or `x`,`y`; `rest?` | moves the pointer there without pressing and returns its `x`, `y` |
+//! | `ui.drag` | `from`, `to` (each an id, `[x, y]` or a point object), `steps?`, `button?`, modifiers | |
+//! | `ui.scroll` (or `ui.wheel`) | `id` or `x`,`y`; `dx?`, `dy?`, `unit?`, modifiers | |
+//! | `ui.key` | `key`, `action?` (press, down, up), `hold?`, modifiers | a key that goes `down` (or is held) comes up with `action: up` or `ui.release` |
+//! | `ui.release` | `button?` or `key?` | |
+//! | `ui.text` (or `ui.type`) | `text` | |
+//! | `ui.focus`, `ui.drop`, `ui.ime`, `ui.capsLock` | as the framework's input methods take them | |
+//! | `ui.find` | `name`, `role?`, `within?`, `index?` | the control's description from the access tree |
+//! | `ui.dock.apply` | `action` | the panels the action closed |
+//! | `ui.dialog.set`, `ui.dialog.confirm`, `ui.dialog.cancel` | `dialog` (`top` or an id), `field`/`value`, `choice?` | |
+//! | `ui.pick` | one of `files`, `folder`, `save`, `cancel` | answers the open file chooser |
+//! | `ui.screenshot` | `path?`, `region?` | a PNG of the window, written to `path` or inlined as base64 |
 //! | `harness.advance` | `seconds` (up to 60) | plays that much of the song into nothing, and renders that much of each background job a frame is the clock of: `tick`, `playing` |
+//!
+//! The `ui.*` input methods are the framework's (craft-automation's `synthetic`): input is queued
+//! and plays back over the following passes, one step a pass, exactly as a person's input would
+//! arrive, and the reply comes once the app has processed all of it. Modifiers are the booleans
+//! `ctrl`, `shift`, `alt`, `command`. The methods and parameters above that the framework spells
+//! otherwise (`ui.text`, `ui.scroll`, `ui.pointer_down`, `ui.pointer_up`, `double`, `action`, a
+//! drag's points as ids or `[x, y]`) are this protocol's own and are read into the framework's.
+//!
+//! A click by key goes to the control's own action when the control declares it (its click, or
+//! its context menu for the secondary button); on a control that declares none it is a press at
+//! the control's centre, as a person's click is.
 //!
 //! `harness.advance` is the clock of a host without an audio device (the snapshot harness, tests):
 //! there nothing moves the playhead, so recording, automation and the meters stand still until it
 //! is called. With a device running it skips the song ahead. What follows the playhead is read once
 //! a frame: while recording, advance by less than the pattern at a time, so a wrap is seen.
 //!
-//! Modifiers are the booleans `ctrl`, `shift`, `alt`. Input is queued and plays back over the
-//! following frames, one pointer event per frame, exactly as a person's input would arrive. The
-//! second click of a `double` click arrives whole in the frame after the first, so the pair is a
-//! double-click at any frame rate up to a third of a second a frame.
+//! A request by key for a control the window does not show yet is brought into it first: an entry
+//! of the main menu (`menu.<name>.…`) opens its menu, and a row of the scripts output, the welcome
+//! window or the log (`scripts.<n>`, `welcome.<column>.<n>`, `log.<n>`) is scrolled into its list.
+//! The request waits that one pass, then runs; a key still missing is an error. A control that is
+//! in the window but scrolled out of sight is scrolled to by the click itself.
 //!
-//! A `ui.click` by id on a control that a scroll area has out of sight (a row far down a menu or
-//! a list; `ui.widgets` lists those too) scrolls it into sight first, then clicks it and replies.
-//!
-//! Requests are answered in the app's frames. A request no frame takes on within two seconds
-//! (`UNDRAWN_AFTER`) is given up on, and never carried out: the window isn't being drawn, which
-//! is the case on some systems while it is minimised or hidden or the screen is off or locked (a
-//! Wayland compositor sends no frames to a window nobody can see). The reply says so at once
-//! rather than after the 30 s (`ANSWER_WITHIN`) a request that was taken on may take.
-//!
-//! `ui.widgets` is answered after the frame that follows the request: that frame notes the value
-//! each control tells, which no other frame spends anything on (without a screen reader nothing is
-//! told at all), and the list is of the controls as that frame laid them out.
+//! Requests are answered in the app's frames. One that no frame takes on in time (the window isn't
+//! being drawn: minimised, hidden, the screen off or locked) is answered with the reason and never
+//! carried out late; the framework's channel keeps those deadlines (`craft::automation::control`).
 //!
 //! # Ids of menus and lists
 //!
@@ -45,7 +56,7 @@
 //!
 //! | What | Id | Example |
 //! |---|---|---|
-//! | The right-click (or click) menu of a control, or of the row or strip it is in | `<control>.menu.<item>` | `rack.0.menu.rotateLeft`, `mixer.3.menu.color5`, `playlist.track2.menu.rename`, `pattern.picker.menu.mergeWithNext`, `playlist.marker.menu.loop`, `mixer.slot1.menu.reverb`, `plugin.Channel(0).presets.menu.<preset>` |
+//! | The right-click (or click) menu of a control, or of the row or strip it is in | `<control>.menu.<item>` | `rack.0.menu.rotateLeft`, `mixer.3.menu.color5`, `playlist.track2.menu.rename`, `pattern.picker.menu.mergeWithNext`, `playlist.marker.<id>.menu.loop`, `mixer.slot1.menu.reverb`, `plugin.Channel(0).presets.menu.<preset>` |
 //! | An entry of a submenu of such a menu | `<control>.menu.<submenu>.<item>`, after a click on `<control>.menu.<submenu>` | `mixer.slot0.menu.replace.delay` |
 //! | The rows of a drop-down | `<control>.<n>`, counted from 0 | `piano.channel.2`, `pattern.picker.1` |
 //! | The lines of the welcome window, by column (`start`, `recent`, `learn`) | `welcome.<column>.<n>` | `welcome.learn.0` |
@@ -61,32 +72,308 @@
 //! (its Tools key and a right-click on empty space) `piano.menu.<item>`. The piano roll's View key
 //! lists its entries as `piano.view.<item>`.
 
-use egui::{Event, Modifiers, PointerButton, Pos2, pos2};
+use craft::automation::access::{NO_TREE, NodeTarget, access_method, node_rect, resolve};
+use craft::automation::control::{ControlChannel, ControlRequest, Reply};
+use craft::automation::dialogs::dialog_reply;
+use craft::automation::files::pick_method;
+use craft::automation::screenshot::{ScreenshotParams, settle_ms};
+use craft::automation::synthetic::{Click, ClickTarget, Move, input_method, is_input_method};
+use craft::ui::runtime::egui::access::{Declared, is_control};
+use craft::ui::runtime::motion;
+use craft::ui::runtime::windows::WindowHost;
+use egui::{Modifiers, ViewportId};
 use serde_json::{Value, json};
 
 use crate::LoopcraftApp;
 
-/// A `ui.click` on a control that a scroll area has out of sight (a row far down a menu): the
-/// control is scrolled to first, and the click and its reply follow once it has come to rest.
-pub(crate) struct Reveal {
-    pub id: String,
-    params: Value,
-    reply: std::sync::mpsc::Sender<Value>,
-    /// Where the control was last frame, and whether that is in sight and where it was before.
-    pub seen: Option<egui::Rect>,
-    pub ready: bool,
-    /// Frames it is still waited for.
-    patience: u32,
+/// The framework control channel the app answers on, the running server that feeds it (held so the
+/// server stops when the app drops) and the scripted request held until its answer can be given.
+pub(crate) struct Control {
+    channel: ControlChannel,
+
+    #[cfg(not(target_arch = "wasm32"))]
+    _listening: Option<craft::automation::server::Listening>,
+    held: Option<ControlRequest>,
+    /// Counts the screenshots admitted, so each `Reply::screenshot` token differs from every pending capture's.
+    shots: u64,
 }
 
 /// The most `harness.advance` plays in one request.
 const MAX_ADVANCE_SECS: f64 = 60.0;
 
-/// Frames a control is given to scroll into sight: scrolling eases in over a third of a second.
-const REVEAL_FRAMES: u32 = 90;
+/// The window the control channel drives: the app's main window.
+const WINDOW: ViewportId = ViewportId::ROOT;
 
-pub(crate) fn is_pointer(e: &Event) -> bool {
-    matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::MouseWheel { .. })
+/// The lists whose rows exist only while they are scrolled into view, by the prefix of their keys.
+const LIST_ROWS: [&str; 4] = ["scripts.", "welcome.", "log.", "midiImport.parts."];
+
+/// Shortcut cells are virtual rows keyed by a command, including parameterized script commands.
+pub(crate) const SHORTCUT_CELL: &str = "settings.keyboard.cell.";
+
+/// How a control that a request names by key, and that the window's tree lacks, comes into it.
+enum Reveal {
+    /// An entry of the main menu: its menu title (`menu.<name>`), which the window shows, is clicked.
+    Menu(String),
+    /// A shortcut cell or a row of one of the [`LIST_ROWS`] lists: the list scrolls to it ([`Control::revealing`]).
+    Row,
+    /// A control of mixer strip `n` (`mixer.<n>.…`) scrolled out of the strip row: the row scrolls to it
+    /// (`mixer::State::reveal`), and the request waits while it is on its way (`mixer::State::revealing`).
+    Strip(usize),
+}
+
+impl Reveal {
+    /// The way `key` is revealed, from its shape alone: `menu.file.save` opens `menu.file`, and a key
+    /// of a [`LIST_ROWS`] list that ends in a row number (`welcome.learn.0`, `log.12`) is a row.
+    fn of(key: &str) -> Option<Reveal> {
+        if let Some(rest) = key.strip_prefix("menu.") {
+            let (name, _) = rest.split_once('.')?;
+            return Some(Reveal::Menu(format!("menu.{name}")));
+        }
+        if let Some(rest) = key.strip_prefix("mixer.") {
+            let (n, _) = rest.split_once('.')?;
+            return n.parse().ok().map(Reveal::Strip);
+        }
+        if key.starts_with(SHORTCUT_CELL) {
+            return Some(Reveal::Row);
+        }
+        let row = key.rsplit('.').next().is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        (row && LIST_ROWS.iter().any(|prefix| key.starts_with(prefix))).then_some(Reveal::Row)
+    }
+}
+
+/// LoopCraft has no document canvas: no point is given in document coordinates.
+fn no_document(_page: usize, _at: egui::Pos2) -> Option<egui::Pos2> {
+    None
+}
+
+/// The reveal `request` needs: it is an input request that names a control by key, the window's tree
+/// lacks that key, and the key has a way in (for a menu entry, a menu title the tree has). `None`
+/// lets the request run as it is, and a key still missing is the framework's error.
+fn needs_reveal(request: &ControlRequest, host: &WindowHost) -> Option<Reveal> {
+    if !is_input(request) {
+        return None;
+    }
+    let Ok(Some(NodeTarget::Key(key))) = NodeTarget::from_params(&request.params) else { return None };
+    let tree = host.access_tree_view(WINDOW)?;
+    if !tree.find_key(&key).is_empty() {
+        return None;
+    }
+    match Reveal::of(&key)? {
+        Reveal::Menu(title) => (!tree.find_key(&title).is_empty()).then_some(Reveal::Menu(title)),
+        reveal @ (Reveal::Row | Reveal::Strip(_)) => Some(reveal),
+    }
+}
+
+/// The input methods of this protocol that the framework's input methods name otherwise.
+const PROTOCOL_INPUT: [&str; 4] = ["ui.text", "ui.scroll", "ui.pointer_down", "ui.pointer_up"];
+
+/// Whether `request` is input: a framework input method or one of [`PROTOCOL_INPUT`].
+fn is_input(request: &ControlRequest) -> bool {
+    is_input_method(request) || PROTOCOL_INPUT.contains(&request.method.as_str())
+}
+
+/// The reply of an input method: queued input replies once the app has processed it. `None` for
+/// a method that is not an input method.
+fn input_reply(method: &str, params: &Value, host: &WindowHost) -> Option<Reply> {
+    let (driver, params) = match driver_request(method, params, host) {
+        Ok(request) => request,
+        Err(error) => return Some(Reply::from_result(Err(error))),
+    };
+    Some(match input_method(driver, &params, host, WINDOW, &no_document)? {
+        Ok(()) => match requested_point(method, &params, host) {
+            Some(at) => Reply::AfterInputWith(json!({"x": at.x, "y": at.y})),
+            None => Reply::AfterInput,
+        },
+        Err(error) => Reply::from_result(Err(error)),
+    })
+}
+
+/// Report the point at dispatch, before a click changes the target's layout. A node action
+/// (which need not move the pointer) reports its centre when the node has a screen rect.
+fn requested_point(method: &str, params: &Value, host: &WindowHost) -> Option<egui::Pos2> {
+    let at = match method {
+        "ui.move" => Move::from_params(params).ok()?.at,
+        "ui.click" => match Click::from_params(params).ok()?.target {
+            ClickTarget::At(at) => at,
+            ClickTarget::Node(node) => return Some(node_rect(host, WINDOW, &node).ok()?.center()),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    at.resolve_with_nodes(&no_document, &|target| target.rect(host, WINDOW), &|node| node_rect(host, WINDOW, node)).ok()
+}
+
+/// The framework input request (`synthetic::input_method`'s method and params) that an input
+/// request of this protocol is; a method that is no input passes through unchanged, and
+/// `input_method` declines it.
+fn driver_request<'a>(method: &'a str, params: &Value, host: &WindowHost) -> Result<(&'a str, Value), String> {
+    let mut p = params.clone();
+    // Existing LoopCraft scripts spell the platform shortcut modifier "ctrl".
+    // Preserve explicit Craft combinations, including physical Control on a Mac.
+    if let Some(fields) = p.as_object_mut()
+        && !fields.contains_key("modifiers")
+        && !fields.contains_key("command")
+        && fields.get("ctrl") == Some(&Value::Bool(true))
+    {
+        fields.remove("ctrl");
+        fields.insert("command".into(), Value::Bool(true));
+    }
+    if let Some(fields) = p.as_object_mut()
+        && fields.get("button").and_then(Value::as_str) == Some("primary")
+    {
+        fields.insert("button".into(), json!("left"));
+    }
+    Ok(match method {
+        "ui.text" => ("ui.type", p),
+        "ui.scroll" => ("ui.wheel", p),
+        // A held press at a node is pressed at its place.
+        "ui.pointer_down" => ("ui.click", with(p, "hold", json!(true))),
+        "ui.pointer_up" => {
+            if p.get("button").is_none() {
+                p = with(p, "button", json!("left"));
+            }
+            // A release takes no modifiers: they come up with the button.
+            if let Some(fields) = p.as_object_mut() {
+                for flag in ["modifiers", "shift", "alt", "command", "ctrl"] {
+                    fields.remove(flag);
+                }
+            }
+            ("ui.release", p)
+        }
+        "ui.click" => {
+            let double = p.as_object_mut().and_then(|fields| fields.remove("double"));
+            if double.as_ref().and_then(Value::as_bool) == Some(true) {
+                p = with(p, "count", json!(2));
+            }
+            (method, by_own_action_or_at_centre(p, host))
+        }
+        "ui.key" => match p.as_object_mut().and_then(|fields| fields.remove("action")) {
+            None => (method, p),
+            Some(action) => match action.as_str() {
+                Some("press") => (method, p),
+                Some("down") => (method, with(p, "hold", json!(true))),
+                Some("up") => ("ui.release", json!({"key": p.get("key").cloned().unwrap_or(Value::Null)})),
+                _ => return Err(format!("action {action} is not press, down or up")),
+            },
+        },
+        "ui.drag" => {
+            for end in ["from", "to"] {
+                let point = match p.get(end) {
+                    Some(Value::String(id)) => json!({"id": id}),
+                    Some(Value::Array(xy)) => json!({"x": xy.first().cloned().unwrap_or(Value::Null), "y": xy.get(1).cloned().unwrap_or(Value::Null)}),
+                    _ => continue,
+                };
+                p = with(p, end, point);
+            }
+            (method, p)
+        }
+        _ => (method, p),
+    })
+}
+
+/// A click by key on a control that does not declare what the click asks of it (its click, or its
+/// context menu for the secondary button) is a press at the control's centre, as a person's is: the
+/// framework presses a node's place when the request names a fraction of it.
+fn by_own_action_or_at_centre(p: Value, host: &WindowHost) -> Value {
+    let Ok(Some(target)) = NodeTarget::from_params(&p) else { return p };
+    // A numbered mixer fader includes its scale, which can put the centre outside the track.
+    // Press the moving cap unless the caller picked a particular place on the control.
+    if let NodeTarget::Key(key) = &target
+        && matches!(Reveal::of(key), Some(Reveal::Strip(_)))
+        && key.ends_with(".volume")
+        && p.get("fx").is_none()
+        && p.get("fy").is_none()
+    {
+        return pointer_at_node(with(p, "id", json!(format!("{key}.thumb"))));
+    }
+    let secondary = matches!(p.get("button").and_then(Value::as_str), Some("right" | "secondary"));
+    // Mute lamps have a direct secondary action (solo) as well as a keyboard context menu.
+    // A keyed right-click must land on the lamp, just as a coordinate right-click does.
+    if secondary
+        && let NodeTarget::Key(key) = &target
+        && let Some((panel, suffix)) = key.split_once('.')
+        && matches!(panel, "rack" | "mixer")
+        && suffix.strip_suffix(".mute").is_some_and(|index| index.parse::<usize>().is_ok())
+    {
+        return pointer_at_node(p);
+    }
+    let action = if secondary { Declared::ContextMenu } else { Declared::Click };
+    let declared = host.access_tree_view(WINDOW).is_some_and(|tree| resolve(&tree, &target, action).is_ok());
+    if declared { p } else { pointer_at_node(p) }
+}
+
+/// A pointer request at a node, pressed at its centre unless it names a fraction of it.
+fn pointer_at_node(p: Value) -> Value {
+    if p.get("fx").is_some() || p.get("fy").is_some() {
+        return p;
+    }
+    with(with(p, "fx", json!(0.5)), "fy", json!(0.5))
+}
+
+/// `p` with `field` set to `value`; params that are no object stay as they are, for the framework
+/// to refuse.
+fn with(mut p: Value, field: &str, value: Value) -> Value {
+    if let Some(fields) = p.as_object_mut() {
+        fields.insert(field.to_owned(), value);
+    }
+    p
+}
+
+/// `ui.widgets`: every keyed control of the window's access tree, with its rect, the value it tells
+/// and whether it shows a hint; `prefix` keeps the keys that start with it.
+fn widgets(host: &WindowHost, p: &Value) -> Result<Value, String> {
+    let prefix = p.get("prefix").and_then(Value::as_str).unwrap_or("");
+    let tree = host.access_tree_view(WINDOW).ok_or_else(|| NO_TREE.to_owned())?;
+    let listed = tree.keys().into_iter().filter_map(|node| {
+        let id = tree.key_of(node).filter(|id| id.starts_with(prefix))?;
+        let r = tree.bounds_of(node)?;
+        let mut widget = json!({"id": id, "x": r.left(), "y": r.top(), "w": r.width(), "h": r.height()});
+        // Keep the control channel's readouts. The load button describes all its readings
+        // in both display modes. The spin button leaves the tempo unit out of its number.
+        if id == "monitor.load"
+            && let Some(summary) = tree.description_of(node)
+        {
+            widget["value"] = json!(summary);
+        } else if let Some(value) = tree.value_of(node) {
+            widget["value"] = if id == "transport.tempo" && !value.ends_with(" BPM") { json!(format!("{value} BPM")) } else { json!(value) };
+        }
+        // Only a control a user operates has something to hint; a window root, a panel or a
+        // read-out has not.
+        if is_control(&tree, node) && !tree.hinted(node) {
+            widget["hint"] = json!(false);
+        }
+        Some(widget)
+    });
+    Ok(listed.collect())
+}
+
+/// Writes a screenshot's PNG where its request asked.
+fn write_png(path: &str, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| format!("{path}: {e}"))
+}
+
+/// The settle delay of a screenshot admitted now: popups that animate in have finished.
+fn settle_delay(ctx: &egui::Context) -> f64 {
+    settle_ms(ctx.global_style().animation_time)
+}
+
+impl Control {
+    /// The control state over `channel`, holding the server that feeds it when the launcher started one.
+    pub(crate) fn new(channel: ControlChannel, #[cfg(not(target_arch = "wasm32"))] listening: Option<craft::automation::server::Listening>) -> Self {
+        Control {
+            channel,
+            #[cfg(not(target_arch = "wasm32"))]
+            _listening: listening,
+            held: None,
+            shots: 0,
+        }
+    }
+
+    /// The key of the request held while its control is brought into the window. A list whose rows
+    /// have the key's prefix passes it as its `reveal`, so the row is scrolled into view.
+    pub(crate) fn revealing(&self) -> Option<&str> {
+        self.held.as_ref()?.params.get("id")?.as_str()
+    }
 }
 
 /// `Ctrl+Shift+S` → an egui shortcut (Ctrl is Cmd on macOS).
@@ -110,343 +397,200 @@ pub(crate) fn format_shortcut(modifiers: Modifiers, key: egui::Key) -> String {
     held.into_iter().filter_map(|(held, name)| held.then_some(name)).chain([key.name()]).collect::<Vec<_>>().join("+")
 }
 
-fn modifiers(p: &Value) -> Modifiers {
-    let on = |k: &str| p.get(k).and_then(Value::as_bool).unwrap_or(false);
-    Modifiers { alt: on("alt"), ctrl: on("ctrl"), shift: on("shift"), mac_cmd: false, command: on("ctrl") }
-}
-
-fn button(p: &Value) -> Result<PointerButton, String> {
-    match p.get("button").and_then(Value::as_str).unwrap_or("primary") {
-        "primary" | "left" => Ok(PointerButton::Primary),
-        "secondary" | "right" => Ok(PointerButton::Secondary),
-        "middle" => Ok(PointerButton::Middle),
-        other => Err(format!("button '{other}' is not primary, secondary or middle")),
-    }
-}
-
 impl LoopcraftApp {
-    /// A point given as a widget id or `[x, y]`.
-    fn point(&self, v: &Value) -> Result<Pos2, String> {
-        match v {
-            Value::String(id) => self
-                .last_widgets
-                .iter()
-                .rev()
-                .find(|(w, _)| w == id)
-                .map(|(_, r)| r.center())
-                .ok_or_else(|| format!("no control '{id}' on screen (see ui.widgets)")),
-            Value::Array(a) => match (a.first().and_then(Value::as_f64), a.get(1).and_then(Value::as_f64)) {
-                (Some(x), Some(y)) => Ok(pos2(x as f32, y as f32)),
-                _ => Err("a point is [x, y]".into()),
-            },
-            _ => Err("a point is a control id or [x, y]".into()),
-        }
-    }
-
-    /// The target of click and scroll: `id`, or `x` and `y`.
-    fn target(&self, p: &Value) -> Result<Pos2, String> {
-        match p.get("id") {
-            Some(id) => self.point(id),
-            None => self.point(&json!([p.get("x"), p.get("y")])).map_err(|_| "give 'id' or 'x' and 'y'".to_string()),
-        }
-    }
-
-    /// Whether the control `id` was scrolled out of sight last frame.
-    pub(crate) fn out_of_sight(&self, id: &str) -> bool {
-        self.last_widgets.iter().rposition(|(widget, _)| widget == id).is_some_and(|at| self.last_clipped.contains(&at))
-    }
-
-    /// Answers a request; the requester may have gone away, and there is nothing to do about that.
-    fn answer(&mut self, reply: &std::sync::mpsc::Sender<Value>, method: &str, params: &Value) {
-        let _ = reply.send(match self.handle(method, params) {
-            Ok(result) => json!({"ok": true, "result": result}),
-            Err(error) => json!({"ok": false, "error": error}),
-        });
-    }
-
-    /// The click that waits for its control (see [`Reveal`]) goes ahead once the control is at
-    /// rest in sight, and is given up when it never gets there.
-    fn reveal(&mut self) {
-        let Some(mut reveal) = self.reveal.take() else { return };
-        if reveal.ready {
-            self.answer(&reveal.reply, "ui.click", &reveal.params);
-        } else if reveal.patience == 0 {
-            let _ = reveal.reply.send(json!({"ok": false, "error": format!("control '{}' could not be scrolled into view", reveal.id)}));
-        } else {
-            reveal.patience -= 1;
-            self.reveal = Some(reveal);
-        }
-    }
-
-    fn handle(&mut self, method: &str, p: &Value) -> Result<Value, String> {
-        if let Some(result) = self.session.control(method, p) {
-            return result;
-        }
-        match method {
-            "ui.widgets" => {
-                let prefix = p.get("prefix").and_then(Value::as_str).unwrap_or("");
-                // The last value noted for a control is its own (see `Focus::values`).
-                let values: std::collections::HashMap<egui::Id, &str> = self.focus.values.iter().map(|(id, value)| (*id, value.as_str())).collect();
-                let listed = self.last_widgets.iter().enumerate().filter(|(_, (id, _))| id.starts_with(prefix)).map(|(n, (id, r))| {
-                    let mut widget = json!({"id": id, "x": r.left(), "y": r.top(), "w": r.width(), "h": r.height()});
-                    if let Some(value) = values.get(&egui::Id::unique(id.as_str())) {
-                        widget["value"] = json!(value);
-                    }
-                    // Listed in the order they were painted, so this is a search in a sorted list.
-                    if self.last_unhinted.binary_search(&n).is_ok() {
-                        widget["hint"] = json!(false);
-                    }
-                    widget
-                });
-                Ok(listed.collect())
-            }
-            "ui.click" => {
-                let (pos, button, modifiers) = (self.target(p)?, button(p)?, modifiers(p));
-                self.synthetic.push(Event::PointerMoved(pos));
-                for _ in 0..if p.get("double").and_then(Value::as_bool) == Some(true) { 2 } else { 1 } {
-                    for pressed in [true, false] {
-                        self.synthetic.push(Event::PointerButton { pos, button, pressed, modifiers });
-                    }
-                }
-                Ok(json!({"x": pos.x, "y": pos.y}))
-            }
-            "ui.move" => {
-                let pos = self.target(p)?;
-                self.synthetic.push(Event::PointerMoved(pos));
-                Ok(json!({"x": pos.x, "y": pos.y}))
-            }
-            "ui.drag" => {
-                let from = self.point(p.get("from").ok_or("'from' is required")?)?;
-                let to = self.point(p.get("to").ok_or("'to' is required")?)?;
-                let (button, modifiers) = (button(p)?, modifiers(p));
-                let steps = p.get("steps").and_then(Value::as_u64).unwrap_or(8).clamp(1, 200);
-                self.synthetic.push(Event::PointerMoved(from));
-                self.synthetic.push(Event::PointerButton { pos: from, button, pressed: true, modifiers });
-                self.synthetic.extend((1..=steps).map(|i| Event::PointerMoved(from + (to - from) * (i as f32 / steps as f32))));
-                self.synthetic.push(Event::PointerButton { pos: to, button, pressed: false, modifiers });
-                Ok(Value::Null)
-            }
-            "ui.scroll" => {
-                let pos = self.target(p)?;
-                let d = |k: &str| p.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                self.synthetic.push(Event::PointerMoved(pos));
-                self.synthetic.push(Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Point,
-                    delta: egui::vec2(d("dx"), d("dy")),
-                    phase: egui::TouchPhase::Move,
-                    modifiers: modifiers(p),
-                    source: egui::MouseWheelSource::Unknown,
-                });
-                Ok(Value::Null)
-            }
-            "ui.key" => {
-                let name = p.get("key").and_then(Value::as_str).ok_or("'key' is required")?;
-                let key = egui::Key::from_name(name).ok_or_else(|| format!("unknown key '{name}'"))?;
-                let modifiers = modifiers(p);
-                // A key that is held (a note of the typing keyboard) goes down and comes up in two requests.
-                let pressed: &[bool] = match p.get("action").and_then(Value::as_str).unwrap_or("press") {
-                    "press" => &[true, false],
-                    "down" => &[true],
-                    "up" => &[false],
-                    other => return Err(format!("action '{other}' is not press, down or up")),
-                };
-                self.synthetic.extend(pressed.iter().map(|&pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }));
-                Ok(Value::Null)
-            }
-            "ui.text" => {
-                self.synthetic.push(Event::Text(p.get("text").and_then(Value::as_str).ok_or("'text' is required")?.to_string()));
-                Ok(Value::Null)
-            }
-            "harness.advance" => {
-                let seconds = p.get("seconds").and_then(Value::as_f64).filter(|s| s.is_finite() && *s >= 0.0).ok_or("'seconds' is required (0 or more)")?;
-                let mut frames = (seconds.min(MAX_ADVANCE_SECS) * f64::from(self.session.with_renderer(|r| r.sample_rate()))) as usize;
-                // Renders in the background that no thread has move with the clock.
-                self.session.advance_jobs(frames);
-                // A block at a time, as a device would ask for it; what is played is let go.
-                let mut block = [0.0f32; 2048];
-                while frames > 0 {
-                    let now = frames.min(block.len() / 2);
-                    self.session.with_renderer(|r| r.render(&mut block[..now * 2]));
-                    frames -= now;
-                }
-                let (tick, playing) = self.session.with_renderer(|r| (r.pos_ticks(), r.playing));
-                Ok(json!({"tick": tick, "playing": playing}))
-            }
-            other => Err(format!("unknown method '{other}'")),
-        }
-    }
-
-    pub(crate) fn drain_control(&mut self, ctx: &egui::Context) {
-        self.reveal();
-        if self.reveal.is_some() {
-            ctx.request_repaint();
-        }
-        // The frame just laid out noted the controls' values for these.
-        for ask in std::mem::take(&mut self.widget_asks) {
-            self.answer(&ask.reply, &ask.method, &ask.params);
-        }
-        let requests: Vec<_> = self.control.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
-        for req in requests {
-            // Its requester gave up waiting for a frame (see `ask`): it is not carried out late.
-            if !req.take() {
-                continue;
-            }
-            if req.method == "ui.widgets" {
-                // Answered next frame: this one notes what each control tells (only now, as it costs).
-                self.focus.reading = true;
-                self.widget_asks.push(req);
-                ctx.request_repaint();
-                continue;
-            }
-            if let Some(id) = req.params.get("id").and_then(Value::as_str).filter(|id| req.method == "ui.click" && self.out_of_sight(id)) {
-                // One at a time: a click that still waited is let go, and its requester hears nothing.
-                self.reveal = Some(Reveal { id: id.to_string(), params: req.params, reply: req.reply, seen: None, ready: false, patience: REVEAL_FRAMES });
-                ctx.request_repaint();
-                continue;
-            }
-            if req.method == "ui.screenshot" {
-                // Answered when the frame capture arrives (see `collect_screenshots`).
-                // Each with a capture of its own, which its callback brings.
-                let (capture, waker) = (crate::Capture::default(), ctx.clone());
-                let path = req.params.get("path").and_then(Value::as_str).unwrap_or("loopcraft.png").to_string();
-                self.shots.push((path, req.reply, capture.clone()));
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::ScreenshotCallback::new(move |image| {
-                    if let Ok(mut slot) = capture.lock() {
-                        *slot = Some(image);
-                    }
-                    waker.request_repaint();
-                })));
-                continue;
-            }
-            self.answer(&req.reply, &req.method, &req.params);
-            ctx.request_repaint();
-        }
-    }
-
-    pub(crate) fn collect_screenshots(&mut self, ctx: &egui::Context) {
-        if self.shots.is_empty() {
+    /// Before the frame: the input requests at the front of the queue start in the frame about to
+    /// run. One that waits for its control to be revealed, and everything behind a held request,
+    /// stays for [`Self::serve_control`], so requests run in the order they came.
+    pub(crate) fn take_control_input(&mut self, ctx: &egui::Context) {
+        let Some(control) = self.control.as_mut() else { return };
+        if control.held.is_some() {
             return;
         }
-        let mut waiting = Vec::new();
-        for (path, reply, capture) in std::mem::take(&mut self.shots) {
-            let Some(image) = capture.lock().ok().and_then(|mut slot| slot.take()) else {
-                waiting.push((path, reply, capture));
-                continue;
-            };
-            let saved = image::save_buffer(&path, image.as_raw(), image.width() as u32, image.height() as u32, image::ColorType::Rgba8);
-            let _ = reply.send(match saved {
-                Ok(()) => json!({"ok": true, "result": {"path": path, "width": image.width(), "height": image.height()}}),
-                Err(e) => json!({"ok": false, "error": format!("{path}: {e}")}),
-            });
+        let (host, settle) = (WindowHost::of(ctx), settle_delay(ctx));
+        while let Some(request) = control.channel.next_request_if(|request| is_input(request) && needs_reveal(request, &host).is_none()) {
+            let reply = input_reply(&request.method, &request.params, &host).unwrap_or_else(|| unknown(&request.method));
+            control.channel.settle(request, reply, None, settle);
         }
-        if !waiting.is_empty() {
+    }
+
+    /// The logic phase of a pass: finished screenshots and answered dialogs reply, then the requests
+    /// that arrived run through the method table ([`Self::answer`]).
+    ///
+    /// A request whose control must first be revealed waits in `held`, and nothing behind it runs
+    /// meanwhile. It runs at the first later call that finds no injected input still queued: a list
+    /// row a pass later (the list scrolled to it in the pass that held it), a mixer strip's control
+    /// once the strip row no longer reports it on its way into view, a menu entry once the
+    /// click on its title, which starts in the next pass, has been applied. Each call takes only
+    /// the requests that arrived since the one before, so a frame that runs a second pass applies
+    /// nothing twice; the second pass only counts as the pass a held request waits.
+    pub(crate) fn serve_control(&mut self, ctx: &egui::Context) {
+        let Some(mut control) = self.control.take() else { return };
+        let (host, settle) = (WindowHost::of(ctx), settle_delay(ctx));
+        control.channel.captures.note_windows(&host, None);
+        let finished = control.channel.captures.drain(motion::now(), None);
+        control.channel.finish_captures(finished, &mut write_png);
+        control.channel.poll_held(&self.dialogs);
+        control.channel.poll_access_trees(ctx);
+        if let Some(request) = control.held.take() {
+            let strip =
+                matches!(NodeTarget::from_params(&request.params), Ok(Some(NodeTarget::Key(key))) if matches!(Reveal::of(&key), Some(Reveal::Strip(_))));
+            if host.injected_idle() && !(strip && self.mixer.revealing()) {
+                let reply = self.answer(&request, &host, ctx, &mut control);
+                control.channel.settle(request, reply, None, settle);
+            } else {
+                control.held = Some(request);
+            }
+        }
+        while control.held.is_none()
+            && let Some(request) = control.channel.next_request()
+        {
+            let reveal = needs_reveal(&request, &host);
+            let held = match &reveal {
+                Some(Reveal::Menu(title)) => {
+                    matches!(input_reply("ui.click", &json!({"id": title}), &host), Some(Reply::AfterInput | Reply::AfterInputWith(_)))
+                }
+                Some(Reveal::Row) => true,
+                Some(Reveal::Strip(n)) => {
+                    self.mixer.reveal(*n);
+                    true
+                }
+                None => false,
+            };
+            if held {
+                control.held = Some(request);
+            } else {
+                let reply = self.answer(&request, &host, ctx, &mut control);
+                control.channel.settle(request, reply, None, settle);
+            }
+        }
+        if control.held.is_some() {
             ctx.request_repaint();
         }
-        self.shots = waiting;
+        self.control = Some(control);
     }
+
+    /// The end of the root UI pass: due screenshots are issued, and input that the pass finished
+    /// processing replies. Passes keep coming while a screenshot is pending, as its pixels arrive
+    /// only with a later frame.
+    pub(crate) fn control_pass_end(&mut self, ctx: &egui::Context) {
+        let Some(control) = self.control.as_mut() else { return };
+        let host = WindowHost::of(ctx);
+        control.channel.captures.note_pass();
+        let finished = control.channel.captures.issue(&host, motion::now(), None);
+        control.channel.finish_captures(finished, &mut write_png);
+        control.channel.poll_input(&host);
+        if control.channel.captures.any_pending() {
+            ctx.request_repaint();
+        }
+    }
+
+    /// The method table: the session's `engine.*` methods, the app's own, then the framework's
+    /// input, access, dock, dialog and pick methods, each of which passes on a method it lacks.
+    fn answer(&mut self, request: &ControlRequest, host: &WindowHost, ctx: &egui::Context, control: &mut Control) -> Reply {
+        let (method, p) = (request.method.as_str(), &request.params);
+        if let Some(result) = self.session.control(method, p) {
+            return Reply::from_result(result);
+        }
+        match method {
+            "ui.widgets" => return Reply::from_result(widgets(host, p)),
+            "ui.screenshot" => {
+                return match ScreenshotParams::from_params(p) {
+                    Ok(params) => {
+                        control.shots += 1;
+                        Reply::screenshot(control.shots, params, WINDOW)
+                    }
+                    Err(error) => Reply::from_result(Err(error)),
+                };
+            }
+            "harness.advance" => return Reply::from_result(self.advance(p)),
+            _ => {}
+        }
+        if let Some(reply) = input_reply(method, p, host) {
+            return reply;
+        }
+        if let Some(result) = access_method(method, p, host, WINDOW) {
+            return Reply::from_result(result);
+        }
+        // PLAN: assumed `crate::dock::Desk::dock_method(app: &mut LoopcraftApp, method: &str, params: &Value) -> Option<Result<Value, String>>` (shell-w8, L-104).
+        if let Some(result) = crate::dock::Desk::dock_method(self, method, p) {
+            return Reply::from_result(result);
+        }
+        if let Some(reply) = dialog_reply(&mut self.dialogs, ctx, method, p) {
+            return reply;
+        }
+
+        if let Some(result) = pick_method(self.host.files(), method, p) {
+            return Reply::from_result(result);
+        }
+        unknown(method)
+    }
+
+    /// `harness.advance`: plays `seconds` of the song into nothing.
+    fn advance(&mut self, p: &Value) -> Result<Value, String> {
+        let seconds = p.get("seconds").and_then(Value::as_f64).filter(|s| s.is_finite() && *s >= 0.0).ok_or("'seconds' is required (0 or more)")?;
+        let mut frames = (seconds.min(MAX_ADVANCE_SECS) * f64::from(self.session.with_renderer(|r| r.sample_rate()))) as usize;
+        // Renders in the background that no thread has move with the clock.
+        self.session.advance_jobs(frames);
+        // A block at a time, as a device would ask for it; what is played is let go.
+        let mut block = [0.0f32; 2048];
+        while frames > 0 {
+            let now = frames.min(block.len() / 2);
+            self.session.with_renderer(|r| r.render(&mut block[..now * 2]));
+            frames -= now;
+        }
+        let (tick, playing) = self.session.with_renderer(|r| (r.pos_ticks(), r.playing));
+        Ok(json!({"tick": tick, "playing": playing}))
+    }
+}
+
+/// The reply to a method no part of the table has.
+fn unknown(method: &str) -> Reply {
+    Reply::from_result(Err(format!("unknown method '{method}'")))
 }
 
 #[cfg(test)]
 mod tests {
-    use std::sync::mpsc::channel;
-    use std::time::{Duration, Instant};
-
     use loopcraft_engine::Session;
-    use serde_json::{Value, json};
+    use serde_json::json;
 
-    use crate::rig::{Rig, scratch_data};
-    use crate::{UNDRAWN, ask_within};
+    use crate::rig::Rig;
 
-    fn rig() -> Rig {
-        scratch_data();
-        Rig::with(Session::default(), 0.25)
-    }
-
-    fn tempo(rig: &Rig) -> f32 {
-        rig.app().session.project.tempo
-    }
-
-    fn set_tempo() -> Value {
-        json!({"command": "transport.tempo", "params": {"bpm": 133}})
-    }
-
-    /// Each `ui.screenshot` is answered with the capture of a frame after it came, its own: one
-    /// that comes while another waits for its capture does not take that one's, nor does a later
-    /// one find an earlier one's left over.
     #[test]
-    fn each_screenshot_is_answered_with_its_own_capture() {
-        let mut rig = rig();
-        let dir = crate::rig::sandbox("shots");
-        std::fs::create_dir_all(&dir).unwrap();
-        let shot = |rig: &Rig, name: &str| rig.post("ui.screenshot", json!({"path": dir.join(name).to_str().unwrap()}));
-        let first = shot(&rig, "first.png");
-        rig.frames(1);
-        let second = shot(&rig, "second.png");
-        rig.frames(1);
-        assert!(first.try_recv().is_ok_and(|reply| reply["ok"] == true), "the first has its capture");
-        assert!(second.try_recv().is_err(), "the second waits for a capture of its own");
-        rig.frames(1);
-        assert!(second.try_recv().is_ok_and(|reply| reply["ok"] == true), "the second has its capture");
-        let third = shot(&rig, "third.png");
-        rig.frames(1);
-        assert!(third.try_recv().is_err(), "the third takes nothing left over");
-        rig.frames(1);
-        assert!(third.try_recv().is_ok_and(|reply| reply["ok"] == true), "the third has its capture");
+    fn clicks_and_moves_report_their_requested_points_after_delivery() {
+        let mut rig = Rig::sized(Session::default(), 1.0 / 60.0, egui::vec2(1600.0, 900.0), 1.0, |app| app);
+        let load = json!({"id": "monitor.load"});
+        let centre = rig.rect("monitor.load").center();
+        let point = json!({"x": centre.x, "y": centre.y});
+        assert_eq!(rig.send("ui.move", load.clone()), point);
+        assert_eq!(rig.send("ui.click", load), point);
+        assert!(!rig.has("monitor.memory"));
+        let button = rig.rect("monitor.load");
+        let inside = json!({"x": button.left() + 3.0, "y": button.center().y});
+        assert_eq!(rig.send("ui.move", inside.clone()), inside);
+        assert_eq!(rig.send("ui.click", inside.clone()), inside);
+        assert!(rig.has("monitor.memory"));
+        let missing = rig.request("ui.move", json!({"id": "missing.control"}));
+        assert_eq!(missing["ok"], false);
+        assert!(missing.get("result").is_none());
     }
 
     #[test]
-    fn a_request_no_frame_takes_on_fails_fast_with_the_reason_and_is_never_carried_out() {
-        let mut rig = rig();
-        let before = tempo(&rig);
-        let requests = rig.requests();
-        let started = Instant::now();
-        // No frame runs while it waits, as for a window that isn't being drawn.
-        let asker =
-            std::thread::spawn(move || ask_within(&requests, "engine.execute", set_tempo(), || {}, Duration::from_millis(100), Duration::from_secs(30)));
-        let reply = asker.join().unwrap();
-        assert_eq!(reply, json!({"ok": false, "error": UNDRAWN}));
-        assert!(started.elapsed() < Duration::from_secs(10), "{:?}", started.elapsed());
-
-        // The window is drawn again: what was given up on does not happen late.
-        rig.frames(3);
-        assert_eq!(tempo(&rig), before);
-        // And the next request is answered as ever.
-        rig.run("transport.tempo", json!({"bpm": 133}));
-        assert_eq!(tempo(&rig), 133.0);
-    }
-
-    #[test]
-    fn a_request_is_answered_by_the_frame_it_wakes() {
-        let mut rig = rig();
-        let requests = rig.requests();
-        let (woke, wakes) = channel();
-        let asker = std::thread::spawn(move || {
-            let wake = move || woke.send(()).unwrap();
-            ask_within(&requests, "engine.execute", set_tempo(), wake, Duration::from_secs(20), Duration::from_secs(30))
-        });
-        wakes.recv().unwrap();
-        rig.frames(1);
-        let reply = asker.join().unwrap();
-        assert_eq!(reply["ok"], true, "{reply}");
-        assert_eq!(tempo(&rig), 133.0);
-    }
-
-    #[test]
-    fn a_request_a_frame_took_on_is_waited_for_past_the_limit_for_an_undrawn_window() {
-        let mut rig = rig();
-        let requests = rig.requests();
-        let (woke, wakes) = channel();
-        // `ui.widgets` is taken on by one frame and answered by the next.
-        let asker = std::thread::spawn(move || {
-            let wake = move || woke.send(()).unwrap();
-            ask_within(&requests, "ui.widgets", json!({"prefix": "rack."}), wake, Duration::from_millis(200), Duration::from_secs(30))
-        });
-        wakes.recv().unwrap();
-        rig.frames(1);
-        std::thread::sleep(Duration::from_millis(500));
-        rig.frames(1);
-        let reply = asker.join().unwrap();
-        assert_eq!(reply["ok"], true, "{reply}");
-        assert!(reply["result"].as_array().is_some_and(|widgets| !widgets.is_empty()), "{reply}");
+    fn widget_list_reports_tempo_units_and_both_monitor_views() {
+        let mut rig = Rig::sized(Session::default(), 1.0 / 60.0, egui::vec2(1600.0, 900.0), 1.0, |app| app);
+        let value = |rig: &mut Rig, key: &str| {
+            let list = rig.send("ui.widgets", json!({"prefix": key}));
+            list.as_array().unwrap().iter().find(|row| row["id"] == key).unwrap()["value"].as_str().unwrap().to_owned()
+        };
+        let tempo = value(&mut rig, "transport.tempo");
+        let bpm = tempo.strip_suffix(" BPM").unwrap().parse::<f32>().unwrap();
+        assert!((bpm - rig.app().session.project.tempo).abs() < 0.001);
+        for details in [false, true] {
+            assert_eq!(rig.has("monitor.memory"), !details);
+            let load = value(&mut rig, "monitor.load");
+            for part in ["Load", "%", "memory", "dropouts", "voices", "Hz", "fps"] {
+                assert!(load.contains(part), "reading lacks {part}");
+            }
+            rig.click("monitor.load");
+        }
     }
 }

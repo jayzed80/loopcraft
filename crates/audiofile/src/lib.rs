@@ -475,8 +475,8 @@ mod tests {
 
     #[test]
     fn zip_rejects_hostile_names() {
-        // The writer accepts any names; the reader rejects hostile ones.
-        let archive = zip::write(&[("../../../etc/passwd", b"hostile")]).unwrap();
+        // The writer refuses hostile names, so the archive is laid out by hand; the reader rejects it too.
+        let archive = zip::write_unchecked(&[("../../../etc/passwd", b"hostile")]);
         assert!(zip::read(&archive).is_err());
     }
 }

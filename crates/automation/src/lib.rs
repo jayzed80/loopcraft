@@ -4,9 +4,12 @@
 //! adds the UI tools: finding controls, clicking, dragging, typing and screenshots.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
+use std::io::{BufRead, Write};
+use std::net::SocketAddr;
+use std::path::PathBuf;
 
+use craft_automation::args::{ControlOptions, EnvNames, FlagNames, Source, Sources};
+use craft_automation::client::{ConnectError, ControlClient};
 use loopcraft_engine::Session;
 use serde_json::{Value, json};
 
@@ -22,36 +25,80 @@ impl Backend for Headless {
     fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         self.0
             .control(method, params)
-            .unwrap_or_else(|| Err(format!("'{method}' needs the running app: start `loopcraft --control 9878`, then use `loopcraft-cli mcp --bridge 9878`")))
+            .unwrap_or_else(|| Err(format!("'{method}' needs the running app: start `loopcraft --control 9878`, then use `loopcraft-cli mcp --bridge 9878 --control-token <the token it printed>`")))
     }
 }
 
-/// A connection to a running app's control channel. Wire format, one JSON object per line:
-/// `{"id": 1, "method": "…", "params": {…}}` → `{"id": 1, "ok": true, "result": …}`.
+/// A connection to a running app's control channel, signed in with its control token. Wire format,
+/// the framework's: one JSON object per line, `{"id": 1, "method": "…", "params": {…}}` →
+/// `{"id": 1, "ok": true, "result": …}`. An app that was closed and started again is connected to
+/// at the next call.
 pub struct Bridge {
-    stream: BufReader<TcpStream>,
-    next_id: u64,
+    port: u16,
+    token: String,
+    /// `None` once the connection is lost.
+    client: Option<ControlClient>,
 }
 
 impl Bridge {
-    pub fn connect(port: u16) -> std::io::Result<Self> {
-        Ok(Bridge { stream: BufReader::new(TcpStream::connect(("127.0.0.1", port))?), next_id: 0 })
+    /// Connects to the app's control channel on `port` on this machine and signs in with `token`.
+    pub fn connect(port: u16, token: &str) -> Result<Self, ConnectError> {
+        let client = ControlClient::connect(address(port), token)?;
+        Ok(Self { port, token: token.to_owned(), client: Some(client) })
     }
+
+    /// The connection when it can carry a call, else a new one. Nothing has been sent at this point.
+    fn usable_client(&mut self) -> Result<&mut ControlClient, String> {
+        let client = match self.client.take().filter(ControlClient::is_usable) {
+            Some(client) => client,
+            // The app may be gone: another program on its port must not be sent the token.
+            None => ControlClient::connect_challenged(address(self.port), &self.token).map_err(|why| self.not_reconnected(&why))?,
+        };
+        Ok(self.client.insert(client))
+    }
+
+    fn not_reconnected(&self, why: &ConnectError) -> String {
+        let port = self.port;
+        match why {
+            ConnectError::Refused(why) => {
+                format!(
+                    "the app on port {port} refused the sign-in: {why}; check that it is `loopcraft --control {port}` with the control token this server was given"
+                )
+            }
+            _ => format!("cannot reach the app on port {port}: {why}; start it with `loopcraft --control {port}` and the same control token, then try again"),
+        }
+    }
+}
+
+fn address(port: u16) -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], port))
 }
 
 impl Backend for Bridge {
     fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
-        self.next_id += 1;
-        let request = json!({"id": self.next_id, "method": method, "params": params});
-        let io = |e: std::io::Error| format!("lost the connection to the app: {e}");
-        writeln!(self.stream.get_mut(), "{request}").map_err(io)?;
-        let mut line = String::new();
-        if self.stream.read_line(&mut line).map_err(io)? == 0 {
-            return Err("the app closed the connection".into());
+        let client = self.usable_client()?;
+        let result = client.call(method, params.clone());
+        if client.is_broken() {
+            // Never sent again: the app may have carried it out before the connection was lost.
+            return result.map_err(|why| {
+                format!("the connection to the app failed: {why}; '{method}' may or may not have run, so check with `inspect` before trying again")
+            });
         }
-        let reply: Value = serde_json::from_str(&line).map_err(|e| format!("bad reply from the app: {e}"))?;
-        if reply["ok"] == true { Ok(reply["result"].clone()) } else { Err(reply["error"].as_str().unwrap_or("the app reported an error").to_string()) }
+        result
     }
+}
+
+/// The token a bridge signs in with: `token` or the content of `token_file`, as the command line
+/// gave them, else `LOOPCRAFT_CONTROL_TOKEN` or `LOOPCRAFT_CONTROL_TOKEN_FILE`. Neither, both, or
+/// a malformed token is an error that names the flags and variables, never the token; a client
+/// never makes a token up.
+pub fn client_token(token: Option<String>, token_file: Option<PathBuf>) -> Result<String, String> {
+    let given = |set: bool| set.then_some(Source::Flag);
+    let sources = Sources { token: given(token.is_some()), token_file: given(token_file.is_some()), ..Sources::default() };
+    let flags = ControlOptions { token, token_file, sources, ..ControlOptions::default() };
+    let names = EnvNames::for_app("LOOPCRAFT");
+    let options = ControlOptions::resolve_tokens(flags, &names).map_err(|e| e.to_string())?;
+    craft_automation::security::client_token(options.token.as_deref(), options.token_file.as_deref(), &FlagNames::default(), &names).map_err(|e| e.to_string())
 }
 
 struct Tool {
@@ -65,7 +112,8 @@ struct Tool {
     required: &'static [&'static str],
 }
 
-const POINT: &str = r#"{"description": "A control's automation id (see ui_widgets) or [x, y] in UI points"}"#;
+const POINT: &str =
+    r#"{"type": "object", "description": "A point: {\"id\": a control's automation id (see ui_widgets)} or {\"x\": …, \"y\": …} in UI points"}"#;
 const MODIFIERS: &str = r#""ctrl": {"type": "boolean"}, "shift": {"type": "boolean"}, "alt": {"type": "boolean"}"#;
 
 fn tools() -> Vec<Tool> {
@@ -108,34 +156,41 @@ fn tools() -> Vec<Tool> {
         Tool {
             name: "ui_click",
             method: "ui.click",
-            description: "Click a control by automation id, or a point; `double` for a double-click. A row scrolled out of sight in a menu or a list is scrolled to first (running app only).",
-            properties: r#""id": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "button": {"enum": ["primary", "secondary", "middle"]}, "double": {"type": "boolean"}, MODIFIERS"#,
+            description: "Click a control by automation id, or a point; `count` 2 for a double-click. A menu entry or a list row not yet on screen is brought there first (running app only).",
+            properties: r#""id": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "button": {"enum": ["left", "right", "middle"]}, "count": {"type": "integer"}, MODIFIERS"#,
             required: &[],
         },
         Tool {
             name: "ui_drag",
             method: "ui.drag",
             description: "Press at `from`, move to `to`, release (running app only).",
-            properties: r#""from": POINT, "to": POINT, "steps": {"type": "integer"}, "button": {"enum": ["primary", "secondary", "middle"]}, MODIFIERS"#,
+            properties: r#""from": POINT, "to": POINT, "steps": {"type": "integer"}, "button": {"enum": ["left", "right", "middle"]}, MODIFIERS"#,
             required: &["from", "to"],
         },
         Tool {
             name: "ui_scroll",
-            method: "ui.scroll",
-            description: "Scroll the wheel over a control or point; with ctrl it zooms (running app only).",
+            method: "ui.wheel",
+            description: "Turn the wheel over a control or point; with ctrl it zooms (running app only).",
             properties: r#""id": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "dx": {"type": "number"}, "dy": {"type": "number"}, MODIFIERS"#,
             required: &[],
         },
         Tool {
             name: "ui_key",
             method: "ui.key",
-            description: "Press a key, e.g. Space, F7, Z with ctrl; Escape closes the tool window in front and Enter is its primary button. `action` down and up hold a key, e.g. a note of the typing keyboard (running app only).",
-            properties: r#""key": {"type": "string"}, "action": {"enum": ["press", "down", "up"]}, MODIFIERS"#,
+            description: "Press a key, e.g. Space, F7, Z with ctrl; Escape closes the tool window in front and Enter is its primary button. `hold` keeps a key down, e.g. a note of the typing keyboard, until ui.release with that key (running app only).",
+            properties: r#""key": {"type": "string"}, "hold": {"type": "boolean"}, MODIFIERS"#,
             required: &["key"],
         },
         Tool {
+            name: "ui_release",
+            method: "ui.release",
+            description: "Let go of a mouse button or of a key held with `hold` (running app only).",
+            properties: r#""key": {"type": "string"}, "button": {"enum": ["left", "right", "middle"]}"#,
+            required: &[],
+        },
+        Tool {
             name: "ui_text",
-            method: "ui.text",
+            method: "ui.type",
             description: "Type text into the focused field (running app only).",
             properties: r#""text": {"type": "string"}"#,
             required: &["text"],
@@ -143,9 +198,9 @@ fn tools() -> Vec<Tool> {
         Tool {
             name: "ui_screenshot",
             method: "ui.screenshot",
-            description: "Save a PNG of the app window (running app only).",
+            description: "A PNG of the app window, written to `path` or returned inline as base64 (running app only).",
             properties: r#""path": {"type": "string", "description": "Where to write the PNG"}"#,
-            required: &["path"],
+            required: &[],
         },
     ]
 }

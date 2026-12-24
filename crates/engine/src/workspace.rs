@@ -38,7 +38,7 @@ pub const COMMANDS: &[Command] = &[
         background,
     ),
     cmd("options.groups", "Enable groups", "Options/Enable groups", "", "on? (toggles when omitted)", |s, p| {
-        let on = flag(p, "on").unwrap_or(!groups_on());
+        let on = flag(p, "on")?.unwrap_or(!groups_on());
         bounce::sub(s, "options.set", &json!({"groups": on}))?;
         Ok(json!({"on": on}))
     }),
@@ -189,7 +189,7 @@ impl Options {
 }
 
 fn window(s: &mut Session, p: &Value, window: Window) -> Result<Value> {
-    let open = flag(p, "open").unwrap_or(s.view.workspace != Some(window));
+    let open = flag(p, "open")?.unwrap_or(s.view.workspace != Some(window));
     if open {
         s.view.workspace = Some(window);
     } else if s.view.workspace == Some(window) {
@@ -448,7 +448,7 @@ fn plugins(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let kind = PluginKind::from_id(id).ok_or_else(|| Error::BadParam(format!("kind '{id}' is not a plugin")))?;
     for (key, kinds) in [("favorite", &mut options.favorite_plugins), ("hidden", &mut options.hidden_plugins)] {
-        match flag(p, key) {
+        match flag(p, key)? {
             Some(true) => drop(kinds.insert(kind.id().to_string())),
             Some(false) => drop(kinds.remove(kind.id())),
             None => {}

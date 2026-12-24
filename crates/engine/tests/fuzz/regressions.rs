@@ -79,6 +79,17 @@ fn deltas_and_lengths_past_every_range_are_held_not_overflowed() {
 }
 
 #[test]
+fn mixer_track_renders_reject_non_object_arguments() {
+    let mut s = session();
+    let before = s.project.clone();
+    let steps = s.history().0.len();
+    for bad in [json!([]), json!("tracks"), json!(3), json!(false)] {
+        assert!(matches!(s.execute("mixer.renderTracks", &bad), Err(loopcraft_engine::Error::BadParam(_))));
+        assert!(s.project == before && !s.jobs.busy() && s.history().0.len() == steps);
+    }
+}
+
+#[test]
 fn a_render_longer_than_can_be_held_is_refused() {
     let mut s = session();
     run(&mut s, "channel.step", json!({"step": 0}));

@@ -12,7 +12,7 @@ use loopcraft_dsp::{db_to_gain, gain_to_db};
 use loopcraft_project::{Channel, Plugin, PluginKind, ROOT_KEY, drum_pads as dp, sampler};
 use serde_json::{Map, Value, json};
 
-use crate::commands::{Command, channel_ids, channel_mut, cmd, flag, index, missing, num, path_of, rack_full, remove_channels, room_in_rack};
+use crate::commands::{Command, as_flag, channel_ids, channel_mut, cmd, flag, index, missing, num, path_of, rack_full, remove_channels, room_in_rack};
 use crate::{Error, Result, Session};
 
 pub const COMMANDS: &[Command] = &[
@@ -130,7 +130,12 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let plugin = kit(s, p)?;
     for (i, name) in names().enumerate() {
         // (A switch may be given as one.)
-        if let Some(value) = num(p, name).or_else(|| flag(p, name).map(|on| f64::from(u8::from(on)))) {
+        let value = if matches!(name, "mute" | "reverse") {
+            flag(p, name)?.map(|on| f64::from(u8::from(on)))
+        } else {
+            num(p, name).or_else(|| p.get(name).and_then(as_flag).map(|on| f64::from(u8::from(on))))
+        };
+        if let Some(value) = value {
             plugin.set(pad * dp::STRIDE + i, value as f32);
         }
     }
@@ -393,6 +398,7 @@ mod tests {
             ("pads.swap", json!({"a": 0})),
             ("pads.copy", json!({"from": 0, "to": 99})),
             ("pads.set", json!({"pad": "one"})),
+            ("pads.set", json!({"pad": 0, "level": 0.5, "reverse": 2})),
             ("pads.load", json!({"channel": 0, "pad": 0, "path": "kick"})),
             ("pads.toChannels", json!({"channel": 0})),
             ("pads.fromFolder", json!({"path": "/no/such/folder"})),

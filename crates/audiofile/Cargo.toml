@@ -21,5 +21,5 @@ craft-zip = { workspace = true }
 thiserror = "2"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# Ogg Vorbis encoding builds libvorbis C sources via vorbis_rs (desktop only).
+# The web build omits the Vorbis encoder.
 craft-audio = { workspace = true, features = ["vorbis-encode"] }

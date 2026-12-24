@@ -449,7 +449,31 @@ impl PatternsArg {
 }
 
 #[derive(Args, Debug)]
+pub(crate) struct ControlAuth {
+    /// Sign in to the app with its control token (also LOOPCRAFT_CONTROL_TOKEN)
+    #[arg(long, conflicts_with = "control_token_file")]
+    pub(crate) control_token: Option<String>,
+    /// Read the app's control token from a file (also LOOPCRAFT_CONTROL_TOKEN_FILE)
+    #[arg(long, value_name = "FILE")]
+    pub(crate) control_token_file: Option<PathBuf>,
+}
+
+impl ControlAuth {
+    pub(crate) fn token(&self) -> Result<String, crate::error::CliError> {
+        loopcraft_automation::client_token(self.control_token.clone(), self.control_token_file.clone()).map_err(crate::error::CliError::Remote)
+    }
+}
+
+#[derive(Args, Debug)]
 pub(crate) struct McpArgs {
+    /// Folder the agent can read from (repeat for additional folders)
+    #[arg(long, required = true, value_name = "DIR")]
+    pub(crate) automation_read_root: Vec<PathBuf>,
+    /// Folder the agent can write to (repeat for additional folders)
+    #[arg(long, required = true, value_name = "DIR")]
+    pub(crate) automation_write_root: Vec<PathBuf>,
+    #[command(flatten)]
+    pub(crate) auth: ControlAuth,
     #[command(flatten)]
     pub(crate) source: SourceArgs,
     /// Bridge to a running app's control port instead of a headless session
@@ -459,6 +483,8 @@ pub(crate) struct McpArgs {
 
 #[derive(Args, Debug)]
 pub(crate) struct ControlArgs {
+    #[command(flatten)]
+    pub(crate) auth: ControlAuth,
     /// The running app's control port
     #[arg(value_name = "PORT")]
     pub(crate) port: u16,

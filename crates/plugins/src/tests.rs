@@ -69,7 +69,7 @@ struct Stand {
     plugin: clap_plugin,
     host: *const clap_host,
     which: usize,
-    held: Vec<(i16, f32)>,
+    held: Vec<(i16, i32, f32)>,
     gain: f32,
     /// Its editor was made and not destroyed yet.
     editor: bool,
@@ -177,13 +177,14 @@ unsafe extern "C" fn process(plugin: *const clap_plugin, p: *const clap_process)
                     continue;
                 }
                 let note = &*e.cast::<clap_event_note>();
-                s.held.retain(|(key, _)| *key != note.key);
                 if (*e).type_ == CLAP_EVENT_NOTE_ON {
-                    s.held.push((note.key, note.velocity as f32));
+                    s.held.push((note.key, note.note_id, note.velocity as f32));
+                } else {
+                    s.held.retain(|(key, id, _)| *key != note.key || (note.note_id >= 0 && *id != note.note_id));
                 }
                 next += 1;
             }
-            let level: f32 = s.held.iter().map(|(_, v)| v * s.gain).sum();
+            let level: f32 = s.held.iter().map(|(_, _, v)| v * s.gain).sum();
             *l.add(i) = level;
             *r.add(i) = level;
         }
@@ -400,15 +401,21 @@ fn the_stand_ins_are_listed_with_what_they_are() {
     assert_eq!(listed, vec![("test.synth", true), ("test.half", false), ("test.crash", false), ("test.params-crash", false), ("test.extension-crash", false)]);
 }
 
+pub(super) fn check_staggered_releases(synth: &mut dyn Played) {
+    let (mut l, mut r) = (vec![1.0; 64], vec![1.0; 64]);
+    let first = Note { at: 10, key: 60, vel: 1.0, note_id: 7, touch: Touch::Key };
+    let second = Note { at: 20, vel: 0.5, note_id: 8, ..first };
+    let notes = [first, second, Note { at: 30, vel: 0.0, ..first }, Note { at: 40, vel: 0.0, ..second }];
+    synth.process(&notes, &Transport::default(), &mut l, &mut r);
+    assert_eq!((l[9], l[10], l[20], l[29], l[30], l[39], l[40]), (0.0, 0.25, 0.375, 0.375, 0.125, 0.125, 0.0), "each release ends only its own voice");
+    assert_eq!(l, r);
+}
+
 #[test]
 fn an_instrument_plays_its_notes_at_their_frames_and_keeps_its_state() {
     let _lib = library();
     let mut synth = load("test.synth", &0.25f32.to_le_bytes());
-    let (mut l, mut r) = (vec![1.0; 64], vec![1.0; 64]);
-    let notes = [Note { at: 10, key: 60, vel: 1.0, touch: Touch::Key }, Note { at: 30, key: 60, vel: 0.0, touch: Touch::Key }];
-    synth.process(&notes, &Transport::default(), &mut l, &mut r);
-    assert_eq!((l[9], l[10], l[29], l[30]), (0.0, 0.25, 0.25, 0.0), "an instrument's output starts as silence");
-    assert_eq!(l, r);
+    check_staggered_releases(&mut *synth);
     assert_eq!(synth.save(), Some(0.25f32.to_le_bytes().to_vec()));
     assert!(synth.handle() > 0);
 }
@@ -623,7 +630,7 @@ fn host_is_left_for(which: usize) {
 fn a_parameter_change_reaches_the_plugin_at_its_frame_and_only_in_its_block() {
     let _lib = library();
     let mut synth = load("test.synth", &[]);
-    let note = [Note { at: 0, key: 60, vel: 1.0, touch: Touch::Key }];
+    let note = [Note { at: 0, key: 60, vel: 1.0, note_id: 0, touch: Touch::Key }];
     // The gain to its top at frame 10, the mode to 0.6 of its four steps, one past the block's end,
     // and the hidden, read-only and unknown parameters, which are not sent.
     synth.automate(&[

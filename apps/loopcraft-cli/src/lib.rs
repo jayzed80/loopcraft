@@ -12,6 +12,7 @@ macro_rules! outln {
     };
 }
 
+mod access;
 mod args;
 mod craft;
 mod error;
@@ -236,6 +237,7 @@ fn render(args: &RenderArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result
     let mut params = json!(options);
     params["path"] = json!(unicode(path)?);
     let rendered = open(&args.source, err)?.execute("file.export", &params)?;
+    warnings(&rendered, err);
     outln!(out, "{rendered}");
     Ok(())
 }
@@ -295,13 +297,22 @@ fn convert_notes(args: &ConvertArgs, (input, output): (Kind, Kind), out: &mut dy
 }
 
 fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
+    let roots = craft_mcp::roots::Roots::required(&args.automation_read_root, &args.automation_write_root).map_err(|e| CliError::Remote(e.to_string()))?;
+    if let Some(path) = &args.source.project {
+        roots.check(path, craft_mcp::roots::Access::Read).map_err(|e| CliError::Remote(e.to_string()))?;
+    }
     let mut backend: Box<dyn Backend> = match args.bridge {
-        Some(port) => Box::new(
-            Bridge::connect(port)
-                .map_err(|source| CliError::Connect { port, source })
-                .inspect_err(|_| outln!(err, "start it with `loopcraft --control {port}`"))?,
-        ),
-        None => Box::new(Headless(open(&args.source, err)?)),
+        Some(port) => Box::new(access::Scoped {
+            roots,
+            backend: Box::new(
+                Bridge::connect(port, &args.auth.token()?)
+                    .map_err(|source| CliError::Connect { port, source: std::io::Error::other(source) })
+                    .inspect_err(|_| outln!(err, "start it with `loopcraft --control {port}`"))?,
+            ),
+        }),
+        None => Box::new(Headless(
+            open(&args.source, err)?.with_command_guard(move |id, params| access::check(&roots, id, params).map_err(loopcraft_engine::Error::BadParam)),
+        )),
     };
     serve(backend.as_mut(), BufReader::new(std::io::stdin()), std::io::stdout()).map_err(CliError::Serve)
 }
@@ -309,7 +320,10 @@ fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
 fn control(args: &ControlArgs, out: &mut dyn Write) -> Result<(), CliError> {
     let params = args.params.clone().unwrap_or_else(|| json!({}));
     let port = args.port;
-    let result = Bridge::connect(port).map_err(|source| CliError::Connect { port, source })?.call(&args.method, &params).map_err(CliError::Remote)?;
+    let result = Bridge::connect(port, &args.auth.token()?)
+        .map_err(|source| CliError::Connect { port, source: std::io::Error::other(source) })?
+        .call(&args.method, &params)
+        .map_err(CliError::Remote)?;
     outln!(out, "{result}");
     Ok(())
 }

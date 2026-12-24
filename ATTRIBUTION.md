@@ -102,9 +102,9 @@ Nothing here was traced, sampled or copied from another product.
 
 | Asset | Where | Notes |
 |---|---|---|
-| Toolbar and editor icons | `crates/ui-egui/src/widgets.rs` (`icon`) | Line-art glyphs drawn from rectangles, circles and triangles |
-| Knobs, LEDs, faders, meters, step buttons, piano keys | `crates/ui-egui/src/widgets.rs`, panel modules | Painted with egui primitives |
-| Colour scheme | `crates/ui-egui/src/theme.rs` | Our own palette in three themes (cool slate with a violet accent, dark, light) |
+| Toolbar and editor icons | `crates/ui-egui/src/glyphs.rs` | 54 SVG documents drawn in code by the LoopCraft contributors, including the original solid transport glyphs, circular Record indicator and channel selector states |
+| Knobs, LEDs, faders, meters, step buttons, piano keys | panel modules | Framework components drawn with the theme's tokens; LoopCraft adds no artwork of its own to them |
+| Colour scheme | `crates/ui-egui/themes/loopcraft-*.json` | Our own palette in three theme documents (Charcoal: cool slate with a violet accent; Dark; Light) |
 | Drum sounds (kick, snare, clap, hats, tom) | `crates/audio/src/voice.rs` | Synthesised from sine sweeps and filtered noise; no samples |
 | Metronome sounds (Beep, Wood, Cowbell, Tick) | `crates/audio/src/lib.rs` (`ClickSound`) | Original synthesised tones for playback and count-in |
 | Demo song "First Light" | `crates/engine/src/demo.rs` | Original composition, written as code; plays only LoopCraft's synthesised instruments |

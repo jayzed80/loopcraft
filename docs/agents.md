@@ -3,25 +3,43 @@
 Everything in LoopCraft is a command, and every control on screen has an automation id. There are
 three ways in; they share one command set.
 
+Command parameters that use the shared flag parser accept JSON booleans (`true` and `false`),
+numbers (`1` and `0`, respectively), and the lowercase strings `"true"` and `"false"`.
+Omitting a flag selects its command-specific default. Any other supplied value returns `BadParam`.
+
 ## MCP
 
 ```bash
-loopcraft-cli mcp --demo
+loopcraft-cli mcp --automation-read-root . --automation-write-root . --demo
 ```
 
 serves the Model Context Protocol on stdio with a headless session. Tools: `execute` (run a command),
 `commands` (list them with parameters), `inspect` (the whole state as JSON), `run_script` (a
 [script](#scripts) of many commands, in one call).
 
+Both root options are required. Give the server the smallest input and output folders it needs.
+Use an explicit path to save. Run scripts in the headless session so that each command can be
+checked against the same grants. The bridge cannot enforce those checks inside an app script.
+
 To drive the real window, start the app with a control port and bridge to it:
 
 ```bash
-loopcraft --demo --control 9878
+loopcraft --demo --control 9878 --control-token-file token.txt
 ```
 
 ```bash
-loopcraft-cli mcp --bridge 9878
+loopcraft-cli mcp --automation-read-root . --automation-write-root . --bridge 9878 --control-token-file token.txt
 ```
+
+Every connection signs in with the control token. Without `--control-token-file` (or
+`--control-token`, or `LOOPCRAFT_CONTROL_TOKEN` / `LOOPCRAFT_CONTROL_TOKEN_FILE`) the app generates
+one and prints it to stderr; the bridge needs the same token.
+
+The app closes a connection that has been quiet for 30 seconds, and the bridge opens a new one at the
+next call. So you can also close the app and start it again under a running bridge, with the same port
+and token. Until then calls fail and say how to start it. A call cut off by a lost connection is not
+sent again, as the app may have carried it out: check with `inspect`, which after a restart also shows
+what is open now.
 
 The bridge adds the UI tools: `ui_widgets`, `ui_click`, `ui_drag`, `ui_scroll`, `ui_key`, `ui_text`
 and `ui_screenshot`. (`ui_widgets` marks a painted control that shows nothing in the hint bar with
@@ -78,7 +96,8 @@ anything else (`.ogg` and `.mid` too) a WAV file; stems are WAV files. An Ogg Vo
 comes from its export command (`file.exportOgg`, `file.exportMidi`), from a script or an agent.
 The export commands (`file.export`, `file.exportFlac`, `file.exportMp3`, `file.exportOgg`,
 `file.exportStems`) share one set of parameters (`render`'s flags set some of them): `format` (wav, flac, mp3,
-ogg, midi), `mode` (song, pattern, or loop for the loop region), `sample_rate`, `bits`, `bitrate` (of an
+ogg, midi; without it `file.export` goes by the extension of `path`, `.mid` and `.midi` included, and writes a WAV
+file for any other and for a split export), `mode` (song, pattern, or loop for the loop region), `sample_rate`, `bits`, `bitrate` (of an
 MP3 file, in kbit/s: 128, 160, 192, 256, 320; at 32000, 44100 or 48000 Hz; of an Ogg Vorbis file, about 64 to 500, desktop only), `dither`, `tail_mode` (cut, leave,
 wrap) and `tail` seconds, `normalize` (peak in dBFS), `channels` (of a WAV file: stereo, mono for both sides mixed, left or right for one side), `split` (single, tracks, channels, or lanes for a file per playlist track;
 `path` is a folder for split exports), `master_fx` and `insert_fx` (false
@@ -127,7 +146,9 @@ A rendering command (`file.export` and its siblings, `pattern.quickRender`, `pat
 `pattern.renderAndReplace`, `playlist.consolidate`) renders before it answers: the file is there,
 or the clip placed, when the result comes back. With `"background": true` it answers at once with
 `{"job": <id>, "label": …}` and the render goes on by itself, on a copy of the project as it was;
-this is what the app's own Export dialog and bounce items use.
+this is what the app's own Export dialog and bounce items use for audio. With `"format": "midi"`,
+`file.export` writes synchronously and rejects an enabled `background` flag with `BadParam`.
+The dedicated `file.exportMidi` command ignores `background` and writes synchronously.
 
 | | |
 |---|---|
@@ -164,16 +185,19 @@ An audio clip's own fields are part of the clip in `engine.inspect` (`project.cl
 
 | Command | Parameters |
 |---|---|
-| `playlist.clipProps` | `clip`, and any of `gain` (dB), `fade_in`, `fade_out` (ticks), `curve_in`, `curve_out`, `reversed`, `transpose` (semitones, ±24), `fine` (cents, ±100), `keep_length` (repitch at the clip's length even at a stretch of 1), and one of `stretch` (0.25 to 4), `len` (ticks to stretch the clip to) or `bars`. A new stretch scales the clip's `len`, `offset` and fades; the answer has the `audio` fields and `len` |
+| `playlist.clipProps` | `clip`, and any of `gain` (dB), `fade_in`, `fade_out` (ticks), `curve_in`, `curve_out`, `reversed`, `transpose` (semitones, ±24), `fine` (cents, ±100), `keep_length` (repitch at the clip's length even at a stretch of 1), `resample` (link pitch and speed when stretched), `anchor_end` (stretch from the left edge, keeping `start + len` fixed and clamping at tick 0), and one of `stretch` (0.25 to 4), `len` (ticks to stretch the clip to) or `bars`. A new stretch scales the clip's `len`, `offset` and fades; the answer has the `audio` fields, `len`, and `start` |
 | `playlist.crossfade` | `clips` (those of them that overlap or meet) or `clip` (with its neighbours), `curve?` (`equalPower`), `len?` (ticks two clips that only meet are made to overlap by; 24). Answers `crossfades`: `[{from, to, len}]`. An error when nothing can be crossed |
 | `playlist.split` | `clips`, `tick?` (the playhead). Cuts those the tick lies inside; answers `clips`, the new parts last |
-| `playlist.quantizeClips` | `clips`. Moves each listed clip's start to the nearest line of the playlist's snap (`playlist.snap`, else the toolbar's). Omitted group members stay in place. Preserves lengths, offsets and tracks. Returns the number moved in `quantized` |
+| `playlist.quantizeClips` | `clips`, `zoom?`. Moves each listed clip's start to the nearest line of the playlist's snap (`playlist.snap`, else the toolbar's); Line's grid follows `zoom` (the playlist's points a tick), else it is beats. Omitted group members stay in place. Preserves lengths, offsets and tracks. Returns the number moved in `quantized` |
 | `playlist.chop` | `clip`, `sensitivity?` (0 to 1; 0.5). Answers `clips`: the clip and the parts after it |
 | `playlist.stripSilence` | `clip`, `threshold?` (dB; -48), `min?` (milliseconds; 100). Answers `clips` and `removed` (0 when nothing was silent: no undo step) |
 | `playlist.setClip` | `offset` slides what a clip plays under it (slip editing) |
+| `playlist.stretchMode` | `open?` (toggles when omitted): dragging either edge of an audio clip stretches it instead of trimming (`view.arrange.stretch_mode`) |
 
-A stretched clip plays a copy made on a worker: an offline render (`render`, an export, a bounce)
-always has it; live playback uses it once it is ready.
+A stretched clip plays a copy made on a worker (an offline render — an export, a bounce — always has
+it; live playback uses it once it is ready), except when `resample` is enabled with no separate
+`transpose` or `fine`, in which case the renderer changes the playback rate directly without a
+worker copy.
 
 ### Audio editor
 
@@ -222,7 +246,7 @@ marker: remove it), `audioedit.play`, `.stop`, `.zoomIn`, `.zoomOut`, `.fit`, `.
 `.gain`, `.threshold`, `.silence`, `.ratio`, `.semitones`, `.quality`, `.rate`, `.effect`,
 `.preset`, `.tail`, and `audioedit.info` (what is open and the selection's level). The batch
 dialog, from a folder's `Process…` in the browser: `audiobatch.trim`, `.mono`, `.normalize`,
-`audioedit.batchRate`, `audiobatch.out`, `audiobatch.go`, `audiobatch.cancel`.
+`audiobatch.rate`, `audiobatch.out`, `audiobatch.go`, `audiobatch.cancel`.
 
 Jobs move on a worker thread in the desktop app and the headless MCP server. Where there are no
 threads (the web) and in the snapshot harness they move with the frames: a third of a second of
@@ -239,25 +263,30 @@ With no arguments it prints that help on stderr and exits 2.
 ### Time signature and tempo along the song
 
 The project's own signature (`project.beats_per_bar`, `project.beat_unit`; `pattern.timeSignature`)
-is in force from tick 0 and is the one every pattern is written in. A marker of the kind
+governs pattern timing and provides the default opening meter. A selection starting at tick 0 can give just that arrangement
+its own opening signature. Its marker stays at tick 0 when edited. A marker of the kind
 `signature` (`project.markers[n]`: `tick`, `name`, `kind`, `numerator`, `denominator`) puts
 another in force from its tick on, which is always a bar line of the signature before it.
 
 | Command | Parameters |
 |---|---|
 | `marker.signature` | `tick?` or `bar?` (1 = the first, as the ruler counts; the playhead when both are omitted), `numerator` (1 to 32), `denominator?` (1, 2, 4, 8, 16 or 32; the one in force there), or `name` (`"7/8"`). It goes to the nearest bar line and replaces a change already there. Answers `marker` (null at the start of the song, where it sets the project's own signature instead), `tick`, `bar`, `numerator`, `denominator` |
+| `playlist.timeSignature` | `start?`, `end?` (ticks, default to the Playlist time selection), and a signature as for `marker.signature`. Applies it from the nearest bar line for at least one bar, rounding the end to the nearest bar line of the new meter. The preceding meter resumes there (the opening meter for a range starting at zero), unless a signature marker already occupies the end. Returns `start`, `end`, `numerator`, `denominator`. Both boundaries form one undo step |
 | `marker.set` | `marker`, and for a signature marker `tick?` (the nearest bar line), `numerator?`, `denominator?` or `name?` (`"3/4"`); `kind: "signature"` makes any marker one. Answers `marker`: its place among the markers now |
 | `marker.remove` | `marker` |
 | `playlist.tempoChange` | `tick?` (the playhead), `bpm?` (the tempo there). A point on the tempo automation clip that lies there; with none in the playlist, one is made over the whole song. Answers `automation`, `index`, `tick`, `bpm` |
 | `playlist.editTempo` | Opens the automation editor on the tempo clip, making one first when there is none |
 | `playlist.tempoLane` | `open?`. The lane under the playlist's ruler (`view.arrange.tempo_lane`) |
 
-After any of these, and after a change of the project's signature, the later signature markers
-keep their tick while it is still a bar line and else move on to the next one. The lane's controls
+After individual signature edits or a change to the project's signature, later signature markers
+keep their tick if it is still a bar line or move to the next one. A selection edit replaces signature
+changes within its applied range and refuses the edit if rounding or settling would move, replace
+or remove a signature marker outside the selected ticks. The lane's controls
 are `playlist.tempoLane` (the key in the tool strip), `playlist.tempo` (right-click:
-`playlist.tempo.menu.signature`, `.tempo`, `.edit`), `playlist.tempo.signature` (the project's own)
-and `playlist.tempo.signature<marker>` (drag it along the lane to move it by bars, double-click it
-to type a signature, right-click: `playlist.tempo.signature.menu.edit`, `.delete`).
+`playlist.tempo.menu.signature`, `playlist.tempo.menu.selection` for the selected range, `.tempo`, `.edit`), `playlist.tempo.signature.marker.18446744073709551615`
+(the project's own, fixed at the start of the song) and `playlist.tempo.signature.marker.<marker>` (drag it
+along the lane to move it by bars, double-click it to type a signature, right-click:
+`playlist.tempo.signature.menu.edit`, `.delete`).
 
 ### Performance mode
 
@@ -323,7 +352,9 @@ scripts are `menu.scripts.run.<name>` and the folder `menu.scripts.folder`.
 
 ## Control channel
 
-`loopcraft --control <port>` listens on localhost. One JSON object per line:
+`loopcraft --control <port>` listens on localhost, and a connection signs in first with the control
+token (the one the app printed, or the one `--control-token-file <file>` fixed); the framework's
+client does that handshake. Then one JSON object per line:
 
 ```json
 {"id": 1, "method": "ui.click", "params": {"id": "rack.0.step4"}}
@@ -331,23 +362,27 @@ scripts are `menu.scripts.run.<name>` and the folder `menu.scripts.folder`.
 
 answers `{"id": 1, "ok": true, "result": …}`. The methods are documented at the top of
 [`crates/ui-egui/src/control.rs`](../crates/ui-egui/src/control.rs). `loopcraft-cli control <port>
-<method> [params]` sends one request.
+<method> [params] --control-token-file <file>` sends one request.
+
+For shortcuts, the top-level `"ctrl": true` continues to mean Command on macOS and Control
+elsewhere. You can also use `"command": true`. To send physical Control on macOS, pass
+`"modifiers": {"ctrl": true}` or include `"command": false` alongside `"ctrl": true`.
 
 Requests are answered in the app's frames. Some systems draw no frames for a window nobody can see
 (minimised or hidden, or the screen off or locked: a Wayland compositor stops asking for them), and
-then a request fails after two seconds with `"the window isn't being drawn …; the request was not
-carried out"`. It is never carried out later. Make the window visible and send it again. A request
-that was taken on may take up to 30 s to answer. The headless MCP server (`loopcraft-cli mcp`
-without `--bridge`) has no window and is not affected.
+then a request that no frame picked up within two seconds fails with an error that starts
+`timeout:` and says it was not run. It is never run later: make the window visible and send it
+again. A request that was taken on may take up to 30 s to answer. The headless MCP server
+(`loopcraft-cli mcp` without `--bridge`) has no window and is not affected.
 
-- `ui.click` takes `"double": true` for a double-click. A fader goes to 0 dB and a knob returns to
+- `ui.click` takes `"count": 2` for a double-click. A fader goes to 0 dB and a knob returns to
   its default. A mixer strip's head and a playlist track's name ask for a name. A time marker
   selects its section. An automation clip opens in its editor, a note opens its properties, and
   the title bar maximises the window.
 - `ui.move` puts the pointer over a control or a point without pressing: its hint, a tool's cursor.
   The headless snapshot example takes `--stdin` to be driven a request at a time the same way.
-- `ui.key` takes `"action": "down"` or `"up"` for a key that is held (a note of the typing keyboard,
-  Enter on a drum pad).
+- `ui.key` takes `"hold": true` for a key that is held (a note of the typing keyboard, Enter on a
+  drum pad); `ui.release` with that `key` lets it go.
 - The keyboard drives the UI as it does for a person (the manual's
   [Keyboard and screen readers](manual/interface.md#keyboard-and-screen-readers) has every key):
   `F10` puts it on the menu bar, where the arrows, `Enter` and letters walk the menus; `Ctrl+F6`
@@ -362,17 +397,17 @@ without `--bridge`) has no window and is not affected.
   the cursor (`tick`, `track`), with tracks numbered from zero. Omit `clips` to edit the clips
   under the cursor, or supply a nonempty list of clip indexes. A null selection is rejected.
   Moves and trims take a grid `step` in ticks and return the new cursor position. `engine.commands` gives their `scope`,
-  `playlist.grid`: their shortcuts work only there, and `options.shortcut` takes a combination
+  `playlist.grid`: their shortcuts work only while the playlist's tracks (`playlist.tracks`)
+  have the keyboard, and `options.shortcut` takes a combination
   only from a command of the same scope.
 - The performance monitor's read-outs are controls of their own: `performance.load`,
   `performance.peak`, `performance.voices`, `performance.output`, `performance.contended` and
   `performance.allocations`. `ui.widgets` gives their places and their values, the hint bar says
   what each measures.
 - `ui.widgets` gives each control's `value` where it has one: what a screen reader is told of it,
-  in its own units (`"Position: 5:01:00"` on `transport.position`, `"+3.2 dB"` on a fader or a
-  mixer peak read-out, `"Voices: 3"` on `performance.voices`, a knob's setting). Nothing is spent
-  on that until it is asked for: the answer comes after the frame that follows the request, which
-  notes the values as it lays the controls out.
+  in its own units (`"Position in bars: 5:01:00"` on `transport.position`, `"+3.2 dB"` on a fader or a
+  mixer peak read-out, `"Voices: 3"` on `performance.voices`, a knob's setting), read from the
+  window's access tree, which already holds them.
 - A tool window or dialog that is larger than the workspace (a small window, a large interface
   scale) scrolls: its controls out of sight are still listed by `ui.widgets`, and a click by id
   scrolls to them first.
@@ -384,8 +419,11 @@ without `--bridge`) has no window and is not affected.
   (`floating`), the snap setting (`snap`), and the piano roll's tool, highlighted scale, root and
   ghost switch (`piano`). `piano.snap` and `arrange.snap` are each editor's own snap, `null` while
   it follows the toolbar's; their boxes are `piano.snap` and `playlist.snap` (items `<id>.0`, Main,
-  to `<id>.5`, none, then `<id>.6`, Half beat). Execute the command with the same id and a `snap` parameter of `auto`
-  (Line), `step`, `halfbeat`, `beat`, `bar`, `none` or `null` (Main).
+  to `<id>.5`, none, then `<id>.6`, Half beat, `<id>.7`, 1/6 step, `<id>.8`, 1/4 step, `<id>.9`,
+  1/3 step, `<id>.10`, 1/2 step, `<id>.11`, 1/6 beat, `<id>.12`, 1/4 beat, `<id>.13`, 1/3 beat).
+  Execute the command with the same id and a `snap` parameter of `auto` (Line), `sixthstep`,
+  `quarterstep`, `thirdstep`, `halfstep`, `step`, `sixthbeat`, `quarterbeat`, `thirdbeat`,
+  `halfbeat`, `beat`, `bar`, `none` or `null` (Main).
 - `engine.inspect` → `monitor` has what the top bar's load well shows: `load` and `peak` (the
   audio thread's share of its time, 1 = all of it), `memory_mb` (the app's resident memory where
   the platform lets the standard library read it, Linux and Android; `null` elsewhere),
@@ -464,12 +502,12 @@ project's clip in the same place is not starred), and starring it is an edit tha
 
 ## Automation ids
 
-`ui_widgets` lists what is on screen. The patterns: `transport.play`, `transport.tempo`, `transport.position` (a read-out: a screen reader is told `Position: bar:step:tick`),
+`ui_widgets` lists what is on screen. The patterns: `transport.play`, `transport.tempo`, `transport.position` (the song position: a screen reader is told `Position in bars: bar:step:tick`, or `Position in time: minutes:seconds:centiseconds` once a click or its right-click menu `transport.position.menu` switches it; the choice is the `position_in_time` preference),
 `view.mixer`, `snap`, `pattern.picker` (its rows are `pattern.picker.<n>`), `rack.<channel>.step<n>`, `rack.<channel>.volume`,
-`rack.<channel>.name`, `playlist.grid`, `playlist.clip<n>`, `playlist.track<n>.mute`, `playlist.track<n>.arm`, `playlist.track<n>.more` (the
+`rack.<channel>.name`, `playlist.grid`, `playlist.clip.<n>`, `playlist.track<n>.mute`, `playlist.track<n>.arm`, `playlist.track<n>.more` (the
 track's menu key; it and the arm light only on a track 40 points tall or more), `playlist.group<id>.fold`, `.mute` and `.name` (a
 group's header row; its menu `playlist.group<id>.menu.<item>`), `playlist.scroll.x` (the overview over the ruler:
-drag its window to scroll, its edges to zoom), `playlist.marker<n>` (a tab of the marker lane: click, drag, double-click), `piano.grid`,
+drag its window to scroll, its edges to zoom), `playlist.marker.<id>` (a tab of the marker lane, by the marker's id: click, drag, double-click), `piano.grid`,
 `piano.note<n>`, `piano.keys`, `piano.ruler`, `piano.tool.<tool>`, `piano.channel`, `piano.stamp`,
 `piano.tools` (its entries are `piano.menu.<item>`, a tool's dialog `piano.menu.dialog.<tool>` with
 the controls `piano.dialog.<param>`, `piano.dialog.go`), `piano.view`, `mixer.<insert>.volume`, `mixer.<insert>.mute`,
@@ -494,7 +532,7 @@ Menus and lists are controls while they are open:
 | A submenu of the main menu | `menu.<name>.sub.<submenu>`: `menu.file.sub.export` |
 | An instrument in the Add menu, a link in the Help menu | `menu.add.<kind>`, `menu.help.<link>` |
 | The menu of a clip on the playlist's grid, and of an automation point | `playlist.menu.<item>`, `playlist.point.<item>` |
-| The handles of an audio clip: its fades and its gain | `playlist.clip<n>.fadeIn`, `playlist.clip<n>.fadeOut` (drag along the clip; with `alt`, up or down by more than 6 pixels picks the curve), `playlist.clip<n>.gain` (drag up or down, 4 pixels a decibel; a double-click is 0 dB) |
+| The handles of an audio clip: its fades and its gain | `playlist.clip.<n>.fadeIn`, `playlist.clip.<n>.fadeOut` (drag along the clip; with `alt`, up or down by more than 6 pixels picks the curve), `playlist.clip.<n>.gain` (drag up or down, 4 pixels a decibel; a double-click is 0 dB) |
 | The dialog of a clip tool that takes numbers (`playlist.menu.consolidate`, `.pitch`, `.fitBars`, `.chop`, `.stripSilence`) | `piano.dialog.<param>` with `.less` and `.more`, `piano.dialog.go`, `piano.dialog.cancel`: the piano roll's tool dialog, on a clip. Its settings are in `view.piano.dialog` |
 | The piano roll's Tools menu (also a right-click on empty space), and its View menu | `piano.menu.<item>`, `piano.view.<item>` |
 | The submenus of those menus, which open on a click | `piano.menu.chord`, `piano.menu.flip`, `piano.menu.transpose` (entries `piano.menu.<submenu>.<item>`: `piano.menu.transpose.octaveUp`); a clip's `playlist.menu.gain` (entries `playlist.menu.gain<dB>`: `playlist.menu.gain-6`) and `playlist.menu.fadeCurve` (`playlist.menu.curveLinear`, `curveEqualPower`, `curveSCurve`); a track's `playlist.track<n>.menu.height` |

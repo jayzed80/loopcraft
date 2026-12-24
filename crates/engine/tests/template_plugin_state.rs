@@ -1,0 +1,72 @@
+//! Save as template keeps what an installed plugin's own editor changed since it loaded, as Save
+//! does. Its own process: the plugin loader is set once for the process, and the data folder the
+//! templates are kept in is one in the temp dir.
+
+use loopcraft_audio::hosted::{self, Loader, Note, Transport};
+use loopcraft_engine::{Session, autosave};
+use loopcraft_project::{Hosted, Plugin, Project};
+use serde_json::json;
+
+/// A plugin whose state, once changed in its editor, is `tweaked`.
+struct Tweaked;
+
+impl hosted::Plugin for Tweaked {
+    fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
+    fn save(&mut self) -> Option<Vec<u8>> {
+        Some(b"tweaked".to_vec())
+    }
+}
+
+struct Loads;
+
+impl Loader for Loads {
+    fn load(&self, _: &Hosted, _: &[u8], _: f32, _: usize) -> Result<Box<dyn hosted::Plugin>, String> {
+        Ok(Box::new(Tweaked))
+    }
+}
+
+fn kept(project: &Project) -> Option<Vec<u8>> {
+    project.hosted().next().map(Hosted::state_bytes)
+}
+
+#[test]
+fn the_template_keeps_an_installed_plugins_state_as_save_does() {
+    let root = std::env::temp_dir().join(format!("loopcraft-template-plugin-state-{}", std::process::id()));
+    autosave::set_data_dir(root.clone());
+    hosted::set_loader(Box::new(Loads));
+
+    let mut project = Project::default();
+    project.channels[0].plugin = Plugin::of_hosted(Hosted { id: "synth".into(), name: "Synth".into(), uid: 7, ..Hosted::default() }, true);
+    let mut s = Session::new(project);
+    s.execute("channel.select", &json!({"channel": 0})).unwrap();
+    let loaded = (0..500).any(|_| {
+        let loaded = s.with_renderer(|r| r.hosts().get(7).is_some());
+        if !loaded {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        loaded
+    });
+    assert!(loaded, "the plugin loads");
+    assert_eq!(kept(&s.project), Some(Vec::new()), "nothing kept yet: its defaults");
+
+    // Something to undo and something to redo, unsaved.
+    for bpm in [99, 100] {
+        s.execute("transport.tempo", &json!({"bpm": bpm})).unwrap();
+    }
+    s.execute("edit.undo", &json!({})).unwrap();
+    let (history, project) = (s.history(), s.project.clone());
+    assert!(!history.0.is_empty() && !history.1.is_empty() && s.dirty);
+
+    s.execute("file.saveAsTemplate", &json!({"name": "With a plugin"})).unwrap();
+    assert_eq!(s.history(), history, "saving a template is no edit: no undo step, the redo kept");
+    assert!(s.dirty && std::sync::Arc::ptr_eq(&s.project, &project), "the open project as it was, still unsaved");
+    let mut fresh = Session::default();
+    fresh.execute("file.newFromTemplate", &json!({"template": "With a plugin", "own": true})).unwrap();
+    let saved = root.join("saved.loopcraft");
+    s.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
+    let on_disk: Project = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+
+    assert_eq!(kept(&on_disk), Some(b"tweaked".to_vec()), "Save keeps what is heard");
+    assert_eq!(kept(&fresh.project), kept(&on_disk), "the template keeps what is heard, as Save does");
+}

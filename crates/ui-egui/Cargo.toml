@@ -10,24 +10,25 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+# The facade modules the sources reach: the keymap and its egui keys, the control channel, the
+# timeline and its time, the piano roll, keys and pads (`audio`, whose UI the facade's `ui` turns
+# on), the link opener and the window system (`ui-app` and `window` come from the workspace), the
+# menus, the theme store and the colour picker. `update` and `dialogs` are native only, below.
+craft = { workspace = true, features = ["keymap", "keymap-egui", "automation", "time", "timeline", "audio", "platform", "window", "menu", "theme-store", "color-ui"] }
 loopcraft-dsp = { workspace = true }
 loopcraft-project = { workspace = true }
 # The one place a channel's notes become what it plays: the rack's lights follow it.
 loopcraft-audio = { workspace = true }
+# The audio formats the file choosers offer.
+loopcraft-audiofile = { workspace = true }
 loopcraft-engine = { workspace = true }
 craft-midi = { workspace = true }
 loopcraft-midi = { workspace = true }
-# egui 0.37 moved the symbol and emoji fallbacks its default fonts had (★, ▸) behind this feature.
-egui = { workspace = true, features = ["monochrome_emoji_fonts"] }
+egui = { workspace = true }
 eframe = { workspace = true, features = ["default_fonts", "wgpu"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
-# PNG encoding for ui.screenshot.
-image = { version = "0.25", default-features = false, features = ["png"] }
-# Shared with the other Crafting Apps: quitting the platform's way, the title-bar strip, and the
-# optional craft-fonts faces (embedded by build.rs only when CRAFT_FONTS_DIR names a checkout).
-craft-quit = { workspace = true }
-craft-window = { workspace = true }
+# Optional shared typefaces, embedded by build.rs when CRAFT_FONTS_DIR names a checkout.
 craft-fonts-build = { workspace = true }
 
 [build-dependencies]
@@ -38,8 +39,11 @@ egui_kittest = { workspace = true, features = ["eframe", "wgpu"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 eframe = { workspace = true, features = ["links"] }
-craft-update = { git = "https://github.com/storytold/craft-libs", rev = "19c7739dcc45458722cb2c3767f0cf9ea3f9e568" }
+# The updater (`craft::update`) downloads and installs, and the native file panels
+# (`craft::dialogs`) show the system's choosers, which the browser cannot.
+craft = { workspace = true, features = ["update", "dialogs"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+craft-update = { workspace = true, features = ["screen-testing"] }
 # Unit tests need a Linux window backend without the desktop binary's feature unification.
 eframe = { workspace = true, features = ["x11"] }

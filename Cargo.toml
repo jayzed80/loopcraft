@@ -12,7 +12,7 @@ rust-version = "1.95"
 repository = "https://github.com/storytold/loopcraft"
 
 [workspace.dependencies]
-craft-mime = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0f4758c01581d79577b9bf5046c06f4e77b1f18" }
+craft-mime = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
 # internal (layer order: dsp < project < audio, audiofile < engine < automation, plugins < ui-egui)
 loopcraft-dsp = { path = "crates/dsp" }
 loopcraft-midi = { path = "crates/midi" }
@@ -25,16 +25,18 @@ loopcraft-plugins = { path = "crates/plugins" }
 loopcraft-ui-egui = { path = "crates/ui-egui" }
 
 # Shared Crafting Apps libraries (craftrules standards/shared-libraries.md). One pinned rev, bumped
-# deliberately: the craft-libs commit that moved to egui 0.37.
-craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "a0916808f7d78bed8c7b90cdf937176015454a7f" }
-craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "a0916808f7d78bed8c7b90cdf937176015454a7f" }
-craft-midi = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "48c57b5fafa170eb9c77c1d9fef0be0f09876f1f" }
-craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "d7464f20edfef63deabe3cb272d9e92cf57f6c80" }
-craft-quit = { git = "https://github.com/storytold/craft-libs", rev = "a0916808f7d78bed8c7b90cdf937176015454a7f", features = ["egui"] }
-craft-window = { git = "https://github.com/storytold/craft-libs", rev = "a0916808f7d78bed8c7b90cdf937176015454a7f", features = ["egui"] }
-craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "630c5707", features = ["decode", "pcm-encode", "flac-encode", "mp3-encode"] }
-craft-sf2 = { git = "https://github.com/storytold/craft-libs", rev = "b9c1dfa1" }
-craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "b9c1dfa1" }
+# deliberately alongside the egui and winit pins declared by the framework.
+craft = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b", features = ["ui-app", "quit", "window"] }
+craft-update = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
+craft-mcp = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
+craft-automation = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
+craft-atomic = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
+craft-fonts-build = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
+craft-midi = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
+craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
+craft-audio = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b", features = ["decode", "pcm-encode", "flac-encode", "mp3-encode"] }
+craft-sf2 = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
+craft-zip = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
 
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -52,7 +54,6 @@ symphonia = { version = "0.5", features = ["all"] }
 egui = "0.37"
 eframe = { version = "0.37", default-features = false }
 egui_kittest = "0.37"
-rfd = "0.18"
 cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1" }
 # MIDI input ports (MIT); the desktop app only.
 midir = "=0.11.2"
@@ -85,3 +86,33 @@ opt-level = 3
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+[patch.crates-io]
+hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
+hayro-jbig2 = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
+linesweeper = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
+skrifa = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
+kurbo = { git = "https://github.com/storytold/craft-libs", rev = "5383656fad25a938a7f17f2b59fde1c1a972515b" }
+ecolor = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+emath = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+epaint = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+epaint_default_fonts = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+egui = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+egui-winit = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+egui-wgpu = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+egui_glow = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+egui_kittest = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+eframe = { git = "https://github.com/storytold/egui.git", rev = "3825167ffcd80f99c1c72993f084d7cd86c50ba9" }
+winit = { git = "https://github.com/storytold/winit.git", rev = "60d49bec0ab21a0f085dd0f89587771d42fdeda4" }
+# egui-winit at the egui rev above calls `with_tool_window`, which this winit rev adds. Move the two
+# pins together; craft::egui_fork::{WINIT_GIT, WINIT_REV} must equal this entry.
+
+[workspace.metadata.cl]
+# Include the native test targets alongside the desktop and UI feature contributors.
+selection = ["loopcraft", "loopcraft-audio", "loopcraft-audiofile", "loopcraft-automation", "loopcraft-cli", "loopcraft-dsp", "loopcraft-engine", "loopcraft-midi", "loopcraft-plugins", "loopcraft-project", "loopcraft-ui-egui", "loopcraft-web", "xtask"]
+tracked = ["egui", "eframe", "craft"]
+
+[workspace.metadata.cl.expected_features]
+egui = ["bytemuck", "default", "default_fonts"]
+eframe = ["accesskit", "clipboard", "default_fonts", "links", "wayland", "wgpu", "wgpu_no_default_features", "x11"]
+craft = ["keymap", "quit", "ui", "ui-app", "window"]

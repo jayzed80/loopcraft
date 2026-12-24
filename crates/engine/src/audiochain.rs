@@ -276,7 +276,7 @@ impl Job for EffectJob {
         if self.0.as_mut().is_some_and(|render| render.step(frames)) {
             return Ok(None);
         }
-        Ok(Some(Output { value: Value::Null, audio: self.0.take().map(FxRender::finish) }))
+        Ok(Some(Output { audio: self.0.take().map(FxRender::finish).into_iter().collect(), ..Output::default() }))
     }
 
     fn progress(&self) -> Progress {
@@ -334,7 +334,7 @@ impl Job for BatchJob {
         let Some(file) = self.files.get(self.done).cloned() else {
             self.finished = true;
             let value = json!({"out": self.out, "files": self.written, "skipped": self.skipped});
-            return Ok(Some(Output { value, audio: None }));
+            return Ok(Some(Output { value, ..Output::default() }));
         };
         if !self.out.is_dir() {
             std::fs::create_dir_all(&self.out).map_err(|e| Error::Io(format!("{}: {e}", self.out.display())))?;

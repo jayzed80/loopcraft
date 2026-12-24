@@ -25,12 +25,11 @@ pub fn install() {
 /// Wakes the interface when a plugin leaves it work, and looks for the installed plugins on a
 /// thread of its own, each file in a process of its own: the picker lists them once they are
 /// found, and Options ▸ Manage plugins looks again (`plugin.rescan`).
-pub fn start(ctx: &egui::Context) {
-    let waker = ctx.clone();
-    loopcraft_plugins::set_waker(move || waker.request_repaint());
-    let ctx = ctx.clone();
+pub fn start(wake: craft::host::Wake) {
+    let waker = wake.clone();
+    loopcraft_plugins::set_waker(move || waker.wake());
     loopcraft_engine::hosting::set_scanner(Box::new(move |folders| {
-        let ctx = ctx.clone();
+        let wake = wake.clone();
         let looked = std::thread::Builder::new().name("plugin scan".into()).spawn(move || {
             let exe = std::env::current_exe().unwrap_or_default();
             let more: Vec<std::path::PathBuf> = folders.into_iter().map(std::path::PathBuf::from).collect();
@@ -39,7 +38,7 @@ pub fn start(ctx: &egui::Context) {
                 log::warn!("plugin left out: {why}");
             }
             loopcraft_engine::hosting::finish_scan(found, skipped);
-            ctx.request_repaint();
+            wake.wake();
         });
         if let Err(e) = looked {
             loopcraft_engine::hosting::finish_scan(Vec::new(), vec![format!("installed plugins were not looked for: {e}")]);

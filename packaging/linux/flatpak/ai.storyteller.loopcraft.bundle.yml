@@ -33,7 +33,7 @@ finish-args:
   - --device=dri
   # Sound out: cpal's ALSA backend reaches PipeWire/PulseAudio through the runtime's ALSA plugin.
   - --socket=pulseaudio
-  # Open/Save dialogs go through the file-chooser portal (rfd's xdg-portal backend), so picked
+  # Open/Save dialogs go through the file-chooser portal (the host's file chooser, `craft_host::Files`), so picked
   # files work anywhere without broad filesystem access. Music and Documents are granted so
   # projects and samples passed by path (the command line, samples a project refers to) work in
   # the usual places.

@@ -203,6 +203,7 @@ fn busy() -> (Arc<Project>, Arc<SampleBank>) {
         slide: false,
         muted: false,
         porta: false,
+        color: 0,
     });
     p.patterns[0].notes.insert(p.channels[at].id, notes.collect());
     (Arc::new(p), Arc::new(bank))

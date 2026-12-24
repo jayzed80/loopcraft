@@ -8,7 +8,7 @@
 //! commands work on when they are given no channel), its groups and the filter that shows one, and
 //! the length a pattern is set to.
 
-use loopcraft_project::{MAX_PATTERN_BARS, Note, ROOT_KEY, STEP};
+use loopcraft_project::{MAX_PATTERN_BARS, Note, NoteInput, ROOT_KEY, STEP};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -113,6 +113,27 @@ fn group(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"group": name, "channels": list}))
 }
 
+fn input(s: &mut Session, p: &Value) -> Result<Value> {
+    let port: String =
+        text(p, "port").ok_or_else(|| Error::BadParam("'port' (a MIDI input's name; empty is none) is required".into()))?.chars().take(256).collect();
+    let midi = match &p["midiChannel"] {
+        Value::Null => None,
+        value => {
+            let m = value
+                .as_f64()
+                .filter(|m| (1.0..=16.0).contains(m) && m.fract() == 0.0)
+                .ok_or_else(|| Error::BadParam(format!("'midiChannel' must be a whole number from 1 to 16, not {value}")))?;
+            Some(m as u8 - 1)
+        }
+    };
+    let input = (!port.is_empty()).then_some(NoteInput { port, channel: midi });
+    let list = targets(s, p)?;
+    for &i in &list {
+        s.edit().channels.get_mut(i).ok_or_else(|| missing("channel", i))?.input.clone_from(&input);
+    }
+    Ok(json!({"input": input, "channels": list}))
+}
+
 fn filter(s: &mut Session, p: &Value) -> Result<Value> {
     let group = match p.get("group") {
         None | Some(Value::Null) => None,
@@ -149,6 +170,14 @@ pub const COMMANDS: &[Command] = &[
         "",
         "channel?, channels?, group (a name, cut to 32 characters; empty is unsorted; a new name makes the group)",
         group,
+    ),
+    cmd(
+        "channel.input",
+        "Receive notes from",
+        "",
+        "",
+        "channel?, channels?, port (a MIDI input's name; empty follows the focused channel again), midiChannel? (1–16; every channel when omitted)",
+        input,
     ),
     no_history(cmd(
         "channel.filter",
@@ -261,19 +290,19 @@ fn copy_row(s: &mut Session, p: &Value) -> Result<Value> {
     let pattern = s.project.patterns.get(pat).ok_or_else(|| missing("pattern", pat))?;
     let steps: Vec<Note> = pattern.notes.get(&id).into_iter().flatten().filter(|n| is_step(n)).cloned().collect();
     let count = steps.len();
-    s.steps = steps;
+    s.steps = Some(steps);
     Ok(json!({"steps": count}))
 }
 
 fn paste_row(s: &mut Session, p: &Value) -> Result<Value> {
-    let steps = s.steps.clone();
-    if steps.is_empty() {
+    let Some(steps) = s.steps.clone() else {
         return Err(Error::BadParam("no steps have been copied (step.copyRow)".into()));
-    }
+    };
+    let count = steps.len();
     let notes = notes_mut(s, p)?;
     notes.retain(|n| !is_step(n));
-    notes.extend(steps.iter().cloned());
-    Ok(json!({"steps": steps.len()}))
+    notes.extend(steps);
+    Ok(json!({"steps": count}))
 }
 
 #[cfg(test)]
@@ -327,6 +356,21 @@ mod tests {
         assert_eq!(row(&s, 0).len(), 1, "switching a lit step on adds nothing");
         assert_eq!(run(&mut s, "channel.step", json!({"channel": 0, "step": 2}))["on"], false);
         assert!(row(&s, 0).is_empty());
+    }
+
+    #[test]
+    fn channel_step_keeps_longer_notes_in_its_cell() {
+        let mut s = Session::default();
+        for key in [ROOT_KEY + 4, ROOT_KEY + 7, ROOT_KEY + 12] {
+            run(&mut s, "note.add", json!({"channel": 0, "start": 4 * STEP, "key": key, "len": 384}));
+        }
+        let chord = row(&s, 0);
+        assert_eq!(run(&mut s, "channel.step", json!({"channel": 0, "step": 4}))["on"], true, "a chord is not a step");
+        assert_eq!(row(&s, 0), [vec![(4 * STEP, ROOT_KEY)], chord.clone()].concat());
+        assert_eq!(run(&mut s, "channel.step", json!({"channel": 0, "step": 4}))["on"], false);
+        assert_eq!(row(&s, 0), chord, "toggling the step off keeps the chord");
+        assert_eq!(run(&mut s, "channel.step", json!({"channel": 0, "step": 4, "on": false}))["on"], false);
+        assert_eq!(row(&s, 0), chord);
     }
 
     #[test]
@@ -493,6 +537,34 @@ mod tests {
     }
 
     #[test]
+    fn a_channel_receives_notes_from_its_own_keyboard_and_keeps_it_in_the_file() {
+        let mut s = Session::default();
+        assert_eq!(run(&mut s, "channel.input", json!({"channel": 2, "port": "Keys", "midiChannel": 3}))["input"], json!({"port": "Keys", "channel": 2}));
+        run(&mut s, "channel.input", json!({"channel": 1, "port": "Keys"}));
+        assert_eq!(s.project.input_channels("Keys", 2), [1, 2]);
+        assert_eq!(s.project.input_channels("Keys", 0), [1]);
+        assert!(s.project.input_channels("Pads", 0).is_empty());
+        run(&mut s, "channel.input", json!({"channel": 1, "port": ""}));
+        assert_eq!(s.project.input_channels("Keys", 2), [2]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project.input_channels("Keys", 0), [1]);
+        for invalid in [json!("2"), json!(true), json!([]), json!(17)] {
+            assert!(matches!(s.execute("channel.input", &json!({"channel": 2, "port": "Pads", "midiChannel": invalid})), Err(Error::BadParam(_))));
+            assert_eq!(s.project.channels[2].input, Some(NoteInput { port: "Keys".into(), channel: Some(2) }));
+        }
+        run(&mut s, "channel.input", json!({"channel": 2, "port": "Keys", "midiChannel": null}));
+        assert_eq!(s.project.input_channels("Keys", 0), [1, 2]);
+        for bad in [json!({}), json!({"port": "Keys", "midiChannel": 0}), json!({"port": "Keys", "midiChannel": 1.5}), json!({"channel": 9, "port": "Keys"})] {
+            assert!(s.execute("channel.input", &bad).is_err(), "{bad}");
+        }
+        // The assignment is project data: it comes back from the file, and a channel without one writes none.
+        let json = serde_json::to_string(&*s.project).unwrap();
+        let back = serde_json::from_str::<loopcraft_project::Project>(&json).unwrap();
+        assert_eq!((back.input_channels("Keys", 2), back.channels[0].input.clone()), (vec![1, 2], None));
+        assert_eq!(json.matches("\"input\"").count(), 2);
+    }
+
+    #[test]
     fn a_set_pattern_length_wins_over_the_notes() {
         let mut s = Session::default();
         run(&mut s, "note.add", json!({"channel": 0, "start": 500, "key": 64}));
@@ -528,8 +600,9 @@ mod tests {
         assert_eq!(run(&mut s, "step.clear", json!({"channel": 0}))["steps"], 2);
         assert_eq!(row(&s, 0), [(96, 62)]);
         assert!(s.execute("step.clear", &json!({"channel": 9})).is_err() && s.execute("step.copyRow", &json!({"pattern": 9})).is_err());
-        // Copying a row without steps empties the clipboard.
+        // An empty copy replaces the previous copy and clears only the target's steps.
         assert_eq!(run(&mut s, "step.copyRow", json!({"channel": 0}))["steps"], 0);
-        assert!(s.execute("step.pasteRow", &json!({"channel": 1})).is_err());
+        assert_eq!(run(&mut s, "step.pasteRow", json!({"channel": 1}))["steps"], 0);
+        assert_eq!(row(&s, 1), [(192, 70)]);
     }
 }

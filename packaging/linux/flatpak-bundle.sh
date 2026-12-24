@@ -23,7 +23,7 @@ FLATHUB=https://dl.flathub.org/repo/flathub.flatpakrepo
 TEST=1
 OCI=0
 TARBALL=""
-while [ $# -gt 0 ]; do
+while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-test) TEST=0; shift ;;
     --oci) OCI=1; shift ;;
@@ -41,7 +41,7 @@ case "$ARCH" in
 esac
 BASENAME="loopcraft-$VERSION-linux-$ARCH"
 TARBALL="${TARBALL:-$DIST/$BASENAME.tar.gz}"
-[ -f "$TARBALL" ] || { echo "error: $TARBALL not found (run packaging/linux/package.sh --formats tar first)" >&2; exit 1; }
+[[ -f "$TARBALL" ]] || { echo "error: $TARBALL not found (run packaging/linux/package.sh --formats tar first)" >&2; exit 1; }
 command -v flatpak >/dev/null || { echo "error: flatpak not found" >&2; exit 1; }
 
 echo "==> LoopCraft $VERSION Flatpak bundle for $ARCH from $(basename "$TARBALL")"
@@ -50,7 +50,7 @@ WORK="${WORK:-$CARGO_TARGET_DIR/flatpak-bundle}"
 rm -rf "$WORK"
 mkdir -p "$WORK/stage"
 tar -xzf "$TARBALL" -C "$WORK/stage" --strip-components=1
-[ -x "$WORK/stage/bin/loopcraft" ] || { echo "error: $TARBALL has no bin/loopcraft" >&2; exit 1; }
+[[ -x "$WORK/stage/bin/loopcraft" ]] || { echo "error: $TARBALL has no bin/loopcraft" >&2; exit 1; }
 if [[ "$FLATPAK_ID" != "$APP_ID" ]]; then
   mv "$WORK/stage/bin/loopcraft" "$WORK/stage/bin/loopcraft-bin"
   cat >"$WORK/stage/bin/loopcraft" <<'WRAPPER'
@@ -147,14 +147,14 @@ OUT="$DIST/$BASENAME.flatpak"
 flatpak build-bundle --runtime-repo="$FLATHUB" "$WORK/repo" "$OUT" "$FLATPAK_ID" "$FLATPAK_BRANCH"
 echo "wrote $OUT"
 
-if [ "$OCI" = 1 ]; then
+if [[ "$OCI" = 1 ]]; then
   OUT_OCI="$DIST/$BASENAME-oci"
   rm -rf "$OUT_OCI"
   flatpak build-bundle --oci "$WORK/repo" "$OUT_OCI" "$FLATPAK_ID" "$FLATPAK_BRANCH"
   echo "wrote OCI layout to $OUT_OCI"
 fi
 
-if [ "$TEST" = 1 ]; then
+if [[ "$TEST" = 1 ]]; then
   flatpak install --user -y --noninteractive --reinstall "$OUT"
   flatpak info --user "$FLATPAK_ID"
   flatpak run --command=loopcraft-cli "$FLATPAK_ID" --version

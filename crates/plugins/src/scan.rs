@@ -8,6 +8,7 @@ use std::collections::HashMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use loopcraft_engine::hosting::Found;
@@ -69,22 +70,7 @@ pub fn look_inside(path: &Path) -> Result<Vec<Found>, String> {
     let is_vst3 = path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("vst3"));
     let text = path.to_string_lossy().into_owned();
     if is_vst3 {
-        let module = vst3::Module::open(path)?;
-        let found = module
-            .plugins
-            .iter()
-            .map(|d| Found {
-                format: Format::Vst3,
-                path: text.clone(),
-                id: d.id.clone(),
-                name: d.name.clone(),
-                vendor: d.vendor.clone(),
-                instrument: d.instrument,
-            })
-            .collect();
-        // A bundle that crashes as it is let go is left out too, as a crash that ends this process is.
-        vst3::Module::close(module)?;
-        return Ok(found);
+        return vst3_found(vst3::Module::open(path)?, &text);
     }
     let lib = clap::Library::open(path)?;
     Ok(lib
@@ -94,9 +80,33 @@ pub fn look_inside(path: &Path) -> Result<Vec<Found>, String> {
         .collect())
 }
 
+/// The classes `module`, the bundle at `path`, offers, once it is let go. One that crashes as it is
+/// let go is left out, as one that crashes this process is.
+pub(crate) fn vst3_found(module: Arc<vst3::Module>, path: &str) -> Result<Vec<Found>, String> {
+    let found = module
+        .plugins
+        .iter()
+        .map(|d| Found {
+            format: Format::Vst3,
+            path: path.to_string(),
+            id: d.id.clone(),
+            name: d.name.clone(),
+            vendor: d.vendor.clone(),
+            instrument: d.instrument,
+        })
+        .collect();
+    vst3::Module::close(module)?;
+    Ok(found)
+}
+
 /// What the scanning process prints for `path`: one line of JSON, the plugins or why there are none.
 pub fn answer(path: &Path) -> String {
-    let answer = match look_inside(path) {
+    reply(look_inside(path))
+}
+
+/// The line of JSON that says what a file was found to offer.
+pub(crate) fn reply(looked: Result<Vec<Found>, String>) -> String {
+    let answer = match looked {
         Ok(found) => serde_json::json!({"found": found}),
         Err(why) => serde_json::json!({"error": why}),
     };
@@ -104,7 +114,7 @@ pub fn answer(path: &Path) -> String {
 }
 
 /// Reads what a scanning process printed: its last line of JSON.
-fn read_answer(out: &str) -> Result<Vec<Found>, String> {
+pub(crate) fn read_answer(out: &str) -> Result<Vec<Found>, String> {
     let line = out.lines().rev().find(|l| l.trim_start().starts_with('{')).ok_or("the plugin file gave no answer")?;
     let value: serde_json::Value = serde_json::from_str(line).map_err(|e| format!("the answer could not be read: {e}"))?;
     if let Some(why) = value.get("error").and_then(serde_json::Value::as_str) {
@@ -171,11 +181,11 @@ pub fn candidates(more: &[PathBuf]) -> Vec<PathBuf> {
 /// its own (`exe`), and those unchanged since `cache` last saw them not again. Answers what was
 /// found, sorted by name, and why the files left out were.
 pub fn scan(exe: &Path, more: &[PathBuf], cache: Option<&Path>) -> (Vec<Found>, Vec<String>) {
-    scan_files(exe, candidates(more), cache)
+    scan_files(|path| ask(exe, path), candidates(more), cache)
 }
 
-/// [`scan`] of exactly `files`, without the standard folders.
-fn scan_files(exe: &Path, files: Vec<PathBuf>, cache: Option<&Path>) -> (Vec<Found>, Vec<String>) {
+/// [`scan`] of exactly `files`, without the standard folders, each looked at by `look`.
+pub(crate) fn scan_files(look: impl Fn(&Path) -> Result<Vec<Found>, String>, files: Vec<PathBuf>, cache: Option<&Path>) -> (Vec<Found>, Vec<String>) {
     let kept: HashMap<String, Entry> = cache
         .and_then(|path| std::fs::read(path).ok())
         .and_then(|bytes| serde_json::from_slice::<Cache>(&bytes).ok())
@@ -188,7 +198,7 @@ fn scan_files(exe: &Path, files: Vec<PathBuf>, cache: Option<&Path>) -> (Vec<Fou
         let text = path.to_string_lossy().into_owned();
         let entry = match kept.get(&text).filter(|e| e.size == size && e.modified == modified) {
             Some(entry) => entry.clone(),
-            None => match ask(exe, &path) {
+            None => match look(&path) {
                 Ok(found) => Entry { path: text, size, modified, found, error: None },
                 Err(why) => Entry { path: text, size, modified, found: Vec::new(), error: Some(why) },
             },
@@ -242,11 +252,11 @@ mod tests {
         std::fs::write(&cache, serde_json::to_vec(&kept).unwrap()).unwrap();
         // The executable named does not exist: any file looked at again would be left out. Only
         // this file is scanned, not the machine's standard folders and whatever they hold.
-        let (got, skipped) = scan_files(&dir.join("no-such-exe"), vec![file.clone()], Some(&cache));
+        let (got, skipped) = scan_files(|path| ask(&dir.join("no-such-exe"), path), vec![file.clone()], Some(&cache));
         assert!(got == [found("keys")] && skipped.is_empty(), "{got:?} {skipped:?}");
         // Once it changes it is looked at again, and here that fails and says why.
         std::fs::write(&file, b"a different file now").unwrap();
-        let (got, skipped) = scan_files(&dir.join("no-such-exe"), vec![file.clone()], Some(&cache));
+        let (got, skipped) = scan_files(|path| ask(&dir.join("no-such-exe"), path), vec![file.clone()], Some(&cache));
         assert!(!got.contains(&found("keys")) && skipped.iter().any(|why| why.contains("keys.clap")), "{got:?} {skipped:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

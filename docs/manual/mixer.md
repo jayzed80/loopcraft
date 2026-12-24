@@ -19,14 +19,15 @@ From top to bottom of a strip:
 |---|---|
 | Number and name | Click to select the track and see its effects. <kbd>Ctrl</kbd>+click (or <kbd>Ctrl</kbd>+<kbd>Shift</kbd>+click) to add a track to the selection or take it out, <kbd>Shift</kbd>+click to select every track from the selected one to this one; a plain click selects one track again, and so does moving, adding or deleting a mixer track, or an undo or redo. Double-click to rename it. Right-click for the track menu |
 | Light | Mute. Right-click to solo. <kbd>Ctrl</kbd>+click to solo this track alone. <kbd>Alt</kbd>+click (or <kbd>Alt</kbd>+<kbd>S</kbd> for the selected track) to solo it with every track routed into or out of it, so a bus keeps its sources and its way to the master; do it again to end the solo |
-| Upper knob | Pan |
-| Lower knob | Stereo width. Turn it clockwise to narrow toward 0% (mono) and counterclockwise to widen toward 200%. Hold <kbd>Shift</kbd> for fine adjustment. Hover to read the value or double-click to reset to 100% |
+| First knob | Pan |
+| Second knob | Stereo width. Turn it clockwise to narrow toward 0% (mono) and counterclockwise to widen toward 200%. Hold <kbd>Shift</kbd> for fine adjustment. Hover to read the value or double-click to reset to 100% |
 | Readout | The highest peak since the last reset, in dB. It turns red once the track has gone over 0 dB. Click to reset |
 | Fader and meter | Level. Drag; hold <kbd>Alt</kbd> for fine steps; double-click for 0 dB. With several tracks selected, the fader of any of them sets them all to the same level, as one undo step. Right-click for **Create automation clip**, **Link to controller…** and **Reset this track** |
 | Small knob and light at the foot | Routing from the selected track: see below |
 
-The master stays in view while the other strips scroll with the bar underneath. In a short mixer
-pane, use **Stereo width** in the track menu when the lower knob is hidden.
+The master stays in view while the other strips scroll with the bar underneath. In **Compact**,
+the stereo width knob sits below pan. In **Wide** and **Large**, the two knobs sit side by side
+when they fit. If the pane is too short for the second knob, use **Stereo width** in the track menu.
 
 ## Routing, sends and sidechain
 
@@ -82,16 +83,44 @@ an effect from the [browser](browser.md) onto a strip.
 
 ## The track menu
 
-Right-click a strip's name: **Rename…**, **Color…**, **Route *channel* here** (the channel selected
-in the rack), **Copy state to** (name, colour, level, pan, polarity, width and effects to another
-track; routing stays), **Reverse polarity**, **Stereo width**, **Move left**, **Move right**,
+Right-click a strip's name: **Rename…**, **Color…**, **Route selected channels here** (every channel
+selected in the rack goes to this track), **Route selected channels starting here** (the selected
+channels, in rack order, go to this track and the ones after it, one each: three channels from track 4
+go to tracks 4, 5 and 6; it is greyed out on the master or when the run would pass the last track),
+**Copy state to** (name, colour, level, pan, polarity, swap, width and effects to another
+track; routing stays), **Reverse polarity**, **Swap left and right**, **Stereo width**, **Render to audio file**, **Move left**, **Move right**,
 **Solo with its routing** (as <kbd>Alt</kbd>+click on the light), **Add track after**, **Save state…** and **Load state…** (a `.loopmix` file), **Reset**,
-**Delete track**.
+**Delete track**, **Trim unused tracks**.
+
+**Trim unused tracks** offers two choices. **Remove empty unused tracks** keeps unused tracks that
+have effects. **Remove all unused tracks** removes those too. Both choices keep the master and
+preserve the order and routing of the surviving tracks. One undo restores the removed tracks.
+
+A track is in use if a channel, the metronome or live input plays through it, a Playlist track links
+to it, or an automation clip or controller targets it. Sends from tracks that stay also keep their
+destinations, including sidechains.
+
+**Render to audio file** (<kbd>Shift</kbd>+<kbd>Alt</kbd>+<kbd>R</kbd> for the selected tracks)
+renders the song through the track's own output, after its effects and fader, with what reaches it
+over sends: the same sound as its file in a Mixer-tracks stem export. When the track is one of
+several selected together, each of them is rendered. Each track becomes `<track name>.wav` in the
+`recordings` folder beside the project; an earlier file is never overwritten, the next one gets a
+number. Each file is then placed as an audio clip at the start of the song, on the first empty
+unlocked playlist track, playing straight to the master at full channel level. The render runs in the
+background with progress and **Cancel** in the render strip. Undo removes the clips and keeps the
+files. If any selected track is silent or there are too few empty unlocked tracks for placement,
+the render ends with an error and keeps no files. `mixer.renderTracks` with
+`"place": false` only writes the files.
 
 **Reverse polarity** flips both channels after the track's level and pan controls. If two aligned
 recordings of the same signal have opposite polarity, reversing one makes them add together. If the
 recordings are identical, aligned and at equal levels, reversing one makes them cancel to silence.
 A tick shows that polarity is reversed. The project saves this setting. Choose it again to turn it off.
+
+**Swap left and right** exchanges the track's two channels after its effects, before its width, level
+and pan, so pan still means the left and right of the screen. Use it to fix a stereo recording whose
+cables were crossed, or to make recorded panning match the picture. A tick shows it is on; the project,
+**Copy state to** and `.loopmix` files keep it, and `mixer.set` takes it as `swap`.
 
 **Stereo width** narrows or widens the track's stereo image before its level and pan: **Mono** sends
 the same signal to both sides, **100%** leaves it as it comes, and **150%** and **200%** raise the
@@ -113,8 +142,9 @@ with taller meters. **+** beside it adds a track after the selected one.
 ## From the keyboard
 
 <kbd>←</kbd> and <kbd>→</kbd> go from a control to the same control of the strip beside it, and
-the mixer scrolls along; <kbd>↑</kbd> and <kbd>↓</kbd> go along a strip, except on the pan knob,
-stereo width knob, fader and send knob, which they turn (<kbd>Tab</kbd> steps off those). See
+the mixer scrolls along. <kbd>↑</kbd> and <kbd>↓</kbd> move along a strip. On a fader they
+change the level. To turn a focused knob, use <kbd>+</kbd> or <kbd>−</kbd>. For larger changes
+use <kbd>Page Up</kbd> or <kbd>Page Down</kbd>. See
 [Keyboard and screen readers](interface.md#keyboard-and-screen-readers).
 
 ## Known limits

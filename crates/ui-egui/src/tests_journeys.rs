@@ -2,52 +2,49 @@
 //! (a click, a drag, a key, typed text), and the engine is only looked at (`engine.inspect`, the
 //! project, the sound the renderer makes). `listen` stands in for the sound card.
 
+use craft::host::Picked;
+use craft::ui::runtime::access::Role;
 use egui::pos2;
 use loopcraft_engine::Session;
 use loopcraft_project::{ClipSource, Project, STEP};
 use serde_json::{Value, json};
 
+use crate::LoopcraftApp;
 use crate::rig::{Rig, sandbox};
 
 pub(super) const PACE: f32 = 0.25;
 
-/// The app as it starts with no project named, in a sandbox of its own: the file dialog answers
-/// with `<dir>/picked <n>` the n-th time it is asked.
+/// The app as it starts with no project named, in a sandbox of its own with an empty folder of
+/// sounds. Every file dialog a journey opens is answered by an [`answer`] queued before the step
+/// that opens it: one nobody answered is cancelled.
 pub(super) fn start(name: &str, setup: impl FnOnce(&mut Session)) -> (Rig, std::path::PathBuf) {
-    let (rig, dir, _) = start_answering(name, setup);
-    (rig, dir)
+    start_with(name, setup, |app| app)
 }
 
-/// The paths the file dialog answers with first, in order: a file that is there to be opened.
-pub(super) type Answers = std::rc::Rc<std::cell::RefCell<std::collections::VecDeque<String>>>;
-
-/// As [`start`], with the answers the file dialog gives before it makes up names of its own.
-pub(super) fn start_answering(name: &str, setup: impl FnOnce(&mut Session)) -> (Rig, std::path::PathBuf, Answers) {
+/// As [`start`], the app set up as its host would (`with_custom_chrome`).
+pub(super) fn start_with(name: &str, setup: impl FnOnce(&mut Session), host: impl FnOnce(LoopcraftApp) -> LoopcraftApp + 'static) -> (Rig, std::path::PathBuf) {
     let dir = sandbox(name);
-    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::create_dir_all(dir.join("sounds")).unwrap();
     let mut session = Session::default();
     session.keep_recent = true;
     // Renders in the background move with the frames and the harness clock.
     session.jobs.sliced = true;
     session.view.browser = false;
     setup(&mut session);
-    let (folder, mut asked, answers) = (dir.clone(), 0, Answers::default());
-    std::fs::create_dir_all(dir.join("sounds")).unwrap();
-    let queued = answers.clone();
-    let rig = Rig::hosted(session, PACE, move |app| {
-        app.with_file_picker(Box::new(move |dialog| {
-            if let Some(path) = queued.borrow_mut().pop_front() {
-                return Some(path);
-            }
-            // A folder that is asked for is the folder of sounds.
-            if dialog == crate::FileDialog::ExportFolder {
-                return Some(folder.join("sounds").to_str().unwrap().to_string());
-            }
-            asked += 1;
-            Some(folder.join(format!("picked {asked}")).to_str().unwrap().to_string())
-        }))
-    });
-    (rig, dir, answers)
+    (Rig::hosted(session, PACE, host), dir)
+}
+
+/// The key that picks the menu row keyed `key` at once: its access letter, as the access tree tells it (L-192).
+pub(super) fn letter_of(rig: &Rig, key: &str) -> String {
+    let tree = rig.tree();
+    let letter = tree.find_key(key).into_iter().find_map(|node| tree.access_key_of(node));
+    letter.map(|letter| letter.to_ascii_uppercase().to_string()).unwrap_or_else(|| panic!("{key} has no access letter"))
+}
+
+/// The answer of the next file dialog the app opens: `path`, as the user would pick it (a save
+/// adds its file type's extension to a name without one).
+pub(super) fn answer(rig: &Rig, path: &std::path::Path) {
+    rig.files().queue(Picked::Paths(vec![path.to_path_buf()]));
 }
 
 pub(super) fn project(rig: &Rig) -> Project {
@@ -207,6 +204,7 @@ fn journey_1_a_first_beat_from_an_empty_project() {
 
     // File > Save asks where to (the host's dialog), and the project is on disk.
     let saved = project(&rig);
+    answer(&rig, &dir.join("picked 1"));
     rig.click("menu.file");
     rig.click("menu.file.save");
     let file = dir.join("picked 1.loopproj");
@@ -216,7 +214,7 @@ fn journey_1_a_first_beat_from_an_empty_project() {
     // File > New is an empty project again; File > Recent brings the saved one back as it was.
     rig.click("menu.file");
     rig.click("menu.file.new");
-    assert!(!rig.has("confirm.dontsave") && rig.app().session.project.clips.is_empty() && rig.app().session.path.is_none());
+    assert!(!rig.has("confirm.dontSave") && rig.app().session.project.clips.is_empty() && rig.app().session.path.is_none());
     for id in ["menu.file", "menu.file.sub.recent", "menu.file.recent.0"] {
         rig.click(id);
     }
@@ -231,7 +229,7 @@ fn journey_2_a_melody_in_the_piano_roll_and_back_through_the_history() {
 
     // F8: the plugin picker. An instrument picked there is a channel, selected, its editor open.
     rig.key("F8");
-    assert!(rig.has("picker.search"));
+    assert!(rig.has("picker.panel"));
     rig.click("picker.plugin.pluck");
     let app = rig.app();
     assert_eq!((app.session.project.channels.len(), app.session.channel, app.plugin_windows.len(), app.session.view.tools.picker), (5, 4, 1, None));
@@ -245,8 +243,12 @@ fn journey_2_a_melody_in_the_piano_roll_and_back_through_the_history() {
 
     // F7: the piano roll, on that channel. A point a tick, key 84 in the top row.
     rig.key("F7");
-    let (grid, row) = (rig.rect("piano.grid"), rig.app().session.view.piano.key_height);
-    let at = move |tick: f32, key: f32| pos2(grid.left() + tick, grid.top() + (84.5 - key) * row);
+    let (c5, c6) = (rig.rect("piano.keys.key60"), rig.rect("piano.keys.key72"));
+    let row = (c5.center().y - c6.center().y) / 12.0;
+    let (scroll, px) = (rig.app().piano.scroll(), rig.app().piano.px_per_tick());
+    // The grid begins at the gutter's right edge, on the view's time axis; the rows are spaced as the gutter's two Cs
+    // an octave apart, and key 60's row is the reference for the rest.
+    let at = move |tick: f32, key: f32| pos2(c5.right() + (tick - scroll) * px, c5.center().y - (key - 60.0) * row);
     // The pencil: a click is a note on the grid; with Alt, off it.
     rig.click_at(at(3.0, 60.0), json!({}));
     rig.click_at(at(99.0, 62.0), json!({}));
@@ -284,7 +286,7 @@ fn journey_2_a_melody_in_the_piano_roll_and_back_through_the_history() {
 
     // The lane under the grid: a note's stem dragged down is a softer note.
     let lane = rig.rect("piano.lane");
-    let stem = pos2(grid.left() + 97.0, lane.bottom() - notes(&rig)[0].3 * lane.height());
+    let stem = pos2(at(97.0, 60.0).x, lane.bottom() - notes(&rig)[0].3 * lane.height());
     rig.drag(stem, pos2(stem.x, lane.bottom() - lane.height() * 0.25));
     let vel = notes(&rig)[0].3;
     assert!((0.15..0.35).contains(&vel) && notes(&rig)[1].3 > 0.7, "{vel}");
@@ -402,7 +404,7 @@ fn journey_3_mixing_routing_effects_presets_sidechain_and_automation() {
     rig.key("Escape");
     assert!(rig.app().plugin_windows.is_empty());
     // In the playlist a click on the clip is a point there.
-    let clip = rig.rect(&format!("playlist.clip{bars}"));
+    let clip = rig.rect(&format!("playlist.clip.{bars}"));
     rig.click_at(pos2(clip.center().x, clip.top() + clip.height() * 0.3), json!({}));
     assert!(points(&rig).len() == 3 && points(&rig)[1].1 > dark, "{:?}", points(&rig));
     // A double-click opens the editor (and adds nothing); the line tool lays a ramp from open to shut.
@@ -500,8 +502,9 @@ fn journey_4_audio_from_the_browser_to_an_exported_file() {
     // The browser's Files tab: Add a folder… asks the host for it, and the sound is listed.
     chord(&mut rig, "alt", "F8");
     rig.click("browser.tab.files");
+    answer(&rig, &dir.join("sounds"));
     rig.click("browser.addFolder");
-    let row = |rig: &Rig, tail: &str| rig.app().last_widgets.iter().map(|(id, _)| id.clone()).find(|id| id.starts_with("browser.") && id.ends_with(tail));
+    let row = |rig: &Rig, tail: &str| rig.keys("browser.").into_iter().find(|id| id.ends_with(tail));
     let folder = row(&rig, "sounds").expect("the folder is listed");
     rig.click(&folder);
     let file = row(&rig, "tone.wav").expect("the sound is listed");
@@ -517,22 +520,22 @@ fn journey_4_audio_from_the_browser_to_an_exported_file() {
     assert!(!rig.app().session.view.browser);
 
     // The handles: a fade in and out dragged along the clip, the gain dragged down (4 pixels a decibel).
-    let shown = rig.rect("playlist.clip0");
+    let shown = rig.rect("playlist.clip.0");
     let per_tick = shown.width() / clip.len as f32;
-    let handle = rig.rect("playlist.clip0.fadeIn").center();
+    let handle = rig.rect("playlist.clip.0.fadeIn").center();
     rig.drag(handle, handle + egui::vec2(96.0 * per_tick, 0.0));
-    let handle = rig.rect("playlist.clip0.fadeOut").center();
+    let handle = rig.rect("playlist.clip.0.fadeOut").center();
     rig.drag(handle, handle - egui::vec2(96.0 * per_tick, 0.0));
-    let handle = rig.rect("playlist.clip0.gain").center();
+    let handle = rig.rect("playlist.clip.0.gain").center();
     rig.drag(handle, handle + egui::vec2(0.0, 24.0));
     let clip = audio(&rig, 0);
     assert!((80..=112).contains(&clip.audio.fade_in) && (80..=112).contains(&clip.audio.fade_out), "{:?}", clip.audio);
     assert!((-6.5..=-5.5).contains(&clip.audio.gain), "{}", clip.audio.gain);
-    rig.double_click("playlist.clip0.gain");
+    rig.double_click("playlist.clip.0.gain");
     assert_eq!(audio(&rig, 0).audio.gain, 0.0, "a double-click on the gain handle is 0 dB");
     // The clip's menu has the gain and the fades' curve too, each in a submenu.
     for (submenu, item) in [("gain", "gain-6"), ("fadeCurve", "curveSCurve")] {
-        for id in ["playlist.clip0.menu".to_string(), format!("playlist.menu.{submenu}"), format!("playlist.menu.{item}")] {
+        for id in ["playlist.clip.0.menu".to_string(), format!("playlist.menu.{submenu}"), format!("playlist.menu.{item}")] {
             rig.click(&id);
         }
     }
@@ -543,14 +546,14 @@ fn journey_4_audio_from_the_browser_to_an_exported_file() {
         "{}",
         rig.app().status
     );
-    rig.double_click("playlist.clip0.gain");
+    rig.double_click("playlist.clip.0.gain");
 
     // A second clip of the sound (the menu's Duplicate), dragged back over the first, and Ctrl+F:
     // the first fades out and the second in over the overlap.
-    rig.click("playlist.clip0.menu");
+    rig.click("playlist.clip.0.menu");
     rig.click("playlist.menu.duplicate");
     assert_eq!((audio(&rig, 1).start, audio(&rig, 1).source.clone()), (clip.len, clip.source.clone()));
-    let second = rig.rect("playlist.clip1");
+    let second = rig.rect("playlist.clip.1");
     let hold = pos2(second.center().x, second.bottom() - 6.0);
     rig.drag(hold, hold - egui::vec2(96.0 * per_tick, 0.0));
     let start = audio(&rig, 1).start;
@@ -560,7 +563,7 @@ fn journey_4_audio_from_the_browser_to_an_exported_file() {
     assert_eq!((a.audio.fade_out, b.audio.fade_in), (clip.len - start, clip.len - start), "{}", rig.app().status);
 
     // Shift+drag on a clip's end stretches it: longer, the same audio.
-    let second = rig.rect("playlist.clip1");
+    let second = rig.rect("playlist.clip.1");
     let end = pos2(second.right() - 1.0, second.bottom() - 6.0);
     rig.send("ui.drag", json!({"from": [end.x, end.y], "to": [end.x + 96.0 * per_tick, end.y], "shift": true}));
     let b = audio(&rig, 1);
@@ -571,7 +574,7 @@ fn journey_4_audio_from_the_browser_to_an_exported_file() {
     let ruler = rig.rect("playlist.ruler");
     rig.click_at(pos2(rig.rect("playlist.grid").left() + 96.0 * per_tick + 1.0, ruler.center().y), json!({}));
     assert_eq!(rig.app().transport.tick, 96.0);
-    let first = rig.rect("playlist.clip0");
+    let first = rig.rect("playlist.clip.0");
     rig.click_at(pos2(first.left() + 6.0, first.bottom() - 6.0), json!({}));
     assert_eq!(rig.app().playlist.selected, [0]);
     chord(&mut rig, "ctrl", "E");
@@ -603,7 +606,7 @@ fn journey_4_audio_from_the_browser_to_an_exported_file() {
     // Consolidate to audio, from the clip's menu: the dialog, a render in the background, and
     // the clip plays the new file.
     let before = rig.app().session.project.clips.len();
-    rig.click("playlist.clip1.menu");
+    rig.click("playlist.clip.1.menu");
     rig.click("playlist.menu.consolidate");
     rig.click("piano.dialog.go");
     finish_jobs(&mut rig);
@@ -613,6 +616,7 @@ fn journey_4_audio_from_the_browser_to_an_exported_file() {
     assert!(project.clips.iter().any(|c| c.source == ClipSource::Audio { channel: rendered[0] }));
 
     // File > Export > WAV file…: 16 bit, as a job in the background, and the strip says when it is done.
+    answer(&rig, &dir.join("picked 1"));
     for id in ["menu.file", "menu.file.sub.export", "menu.file.export", "export.bits.16", "export.go"] {
         rig.click(id);
     }
@@ -724,11 +728,48 @@ fn journey_5_recording_from_the_typing_keyboard() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-/// The control the keyboard is on. (The entries of a menu are egui's own widgets: the one with the
-/// keyboard is known by its place.)
+#[test]
+fn rack_input_channel_sixteen_is_reachable_at_double_scale() {
+    let dir = sandbox("rack-input-scroll");
+    for keyboard in [false, true] {
+        let mut session = Session::default();
+        session.view.browser = false;
+        crate::rig::tiled(&mut session);
+        let count = if keyboard { 16 } else { 1 };
+        let ports: Vec<_> = (1..=count).map(|n| format!("Keys {n:02}")).collect();
+        session.execute("options.set", &json!({"midi_inputs": ports})).unwrap();
+        let mut rig = Rig::sized(session, 1.0 / 60.0, egui::vec2(512.0, 300.0), 2.0, |app| app);
+        let port = format!("rack.0.menu.input.{}", count - 1);
+        let last = format!("{port}.ch16");
+        if keyboard {
+            rig.send("ui.focus", json!({"id":"rack.0.name"}));
+            chord(&mut rig, "shift", "F10");
+            let letter = letter_of(&rig, "rack.0.menu.input");
+            rig.key(&letter);
+            for (key, expected) in [("End", port.as_str()), ("ArrowUp", "rack.0.menu.input.14"), ("ArrowDown", port.as_str())] {
+                rig.key(key);
+                assert_eq!(on(&rig), expected);
+                assert!(!out_of_sight(&rig, expected) && rig.h.ctx.content_rect().contains_rect(rig.rect(expected)), "{key} focused a clipped port");
+            }
+            rig.key("ArrowRight");
+            rig.key("End");
+            assert_eq!(on(&rig), last);
+            assert!(rig.h.ctx.content_rect().contains_rect(rig.rect(&last)));
+            rig.key("Enter");
+        } else {
+            rig.click_at(rig.rect("rack.0.name").center(), json!({"button": "secondary"}));
+            rig.click("rack.0.menu.input");
+            rig.click(&port);
+            rig.click(&last);
+        }
+        assert_eq!(rig.app().session.project.input_channels(ports.last().unwrap(), 15), [0]);
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The key of the control the keyboard is on; empty when it is on none.
 pub(super) fn on(rig: &Rig) -> String {
-    let rect = rig.h.ctx.memory(|m| m.focused()).and_then(|id| rig.h.ctx.read_response(id)).map(|resp| resp.rect);
-    rig.app().last_widgets.iter().rev().find(|(_, of)| Some(*of) == rect).map(|(id, _)| id.clone()).unwrap_or_default()
+    rig.focused().unwrap_or_default()
 }
 
 #[test]
@@ -743,7 +784,8 @@ fn journey_6_the_keyboard_alone() {
     // A beat by keys: Ctrl+F6 goes from panel to panel, Tab walks the controls of one in the
     // order they are laid out (a row of the rack is two stops: its controls, then its steps) and
     // Enter presses the one the keyboard is on. The kick's first step, then every fourth: Ctrl+Right is a beat on.
-    let focused = |rig: &Rig, id: &str| rig.h.ctx.memory(|m| m.focused()) == Some(egui::Id::unique(id));
+    let focused = |rig: &Rig, id: &str| rig.focused().as_deref() == Some(id);
+    // Ctrl+F6 lands on a panel's title (L-233).
     let mut keys = 0;
     while !focused(&rig, "panel.channelRack.tab") {
         chord(&mut rig, "ctrl", "F6");
@@ -787,10 +829,9 @@ fn journey_6_the_keyboard_alone() {
     rig.key("ArrowLeft");
     chord(&mut rig, "shift", "F10");
     assert_eq!(on(&rig), "rack.2.menu.rename");
-    rig.key("R");
-    rig.key("R");
-    assert_eq!(on(&rig), "rack.2.menu.rotateRight");
-    rig.key("Enter");
+    // A row's own letter picks it at once (L-192): Rotate right's.
+    let letter = letter_of(&rig, "rack.2.menu.rotateRight");
+    rig.key(&letter);
     assert!(!rig.has("rack.2.menu.rotateRight") && steps(&rig, 0, 2) == [1, 3, 5, 7], "{:?} {}", steps(&rig, 0, 2), rig.app().status);
     chord(&mut rig, "ctrl", "Z");
 
@@ -800,8 +841,10 @@ fn journey_6_the_keyboard_alone() {
     assert!(rig.app().session.live.armed, "Shift+R arms Record");
     chord(&mut rig, "shift", "R");
     assert!(!rig.app().session.live.armed);
-    // The menu bar: F10 puts the keyboard on it, the arrows go along it and into a menu, a letter
-    // goes to an entry, Enter chooses it. Options > Step edit, and off again by its key.
+    // The menu bar: F10 puts the keyboard on it, the arrows go along it and into a menu, an entry's
+    // own letter chooses it (L-192). Options > Step edit, and off again by its key. The pick gives the keyboard
+    // back to the control that held it before the menu bar took it (L-230).
+    let before = on(&rig);
     rig.key("F10");
     assert_eq!(on(&rig), "menu.file");
     for _ in 0..5 {
@@ -810,29 +853,32 @@ fn journey_6_the_keyboard_alone() {
     assert_eq!(on(&rig), "menu.options");
     rig.key("ArrowDown");
     assert!(rig.has("menu.options.stepEdit") && on(&rig).starts_with("menu.options."), "{}", on(&rig));
-    for _ in 0..4 {
-        if on(&rig) != "menu.options.stepEdit" {
-            rig.key("S");
-        }
-    }
-    assert_eq!(on(&rig), "menu.options.stepEdit");
-    rig.key("Enter");
-    assert!(rig.app().session.record.step_edit && !rig.has("menu.options.stepEdit") && on(&rig) == "menu.options", "{}", on(&rig));
+    let letter = letter_of(&rig, "menu.options.stepEdit");
+    rig.key(&letter);
+    assert!(rig.app().session.record.step_edit && !rig.has("menu.options.stepEdit") && on(&rig) == before, "{} after, {before} before", on(&rig));
     chord(&mut rig, "ctrl", "E");
     assert!(!rig.app().session.record.step_edit, "Ctrl+E is Step edit");
-    // Tools is the next menu: its Macros are a submenu (Right goes in, Escape comes out), and the
+    // Tools is the menu after Options: its Macros are a submenu (Right goes in, Escape comes out), and the
     // riff machine opens from it and closes by Escape.
-    rig.key("ArrowRight");
+    rig.key("F10");
+    for _ in 0..6 {
+        rig.key("ArrowRight");
+    }
+    assert_eq!(on(&rig), "menu.tools");
     rig.key("ArrowDown");
-    rig.key("M");
+    for _ in 0..30 {
+        if on(&rig) == "menu.tools.sub.macros" {
+            break;
+        }
+        rig.key("ArrowDown");
+    }
     assert_eq!(on(&rig), "menu.tools.sub.macros");
     rig.key("ArrowRight");
     assert_eq!(on(&rig), "menu.transport.cancelRecording");
     rig.key("Escape");
     assert!(on(&rig) == "menu.tools.sub.macros" && !rig.has("menu.transport.cancelRecording") && rig.has("menu.tools.riffMachine"), "{}", on(&rig));
-    rig.key("R");
-    assert_eq!(on(&rig), "menu.tools.riffMachine");
-    rig.key("Enter");
+    let letter = letter_of(&rig, "menu.tools.riffMachine");
+    rig.key(&letter);
     assert!(rig.app().session.view.composer.riff.is_some(), "{}", rig.app().status);
     rig.key("Escape");
     assert!(rig.app().session.view.composer.riff.is_none());
@@ -992,6 +1038,7 @@ fn journey_6_the_keyboard_alone() {
 
     // Save by Ctrl+S (the host's dialog names the file), New by Ctrl+N; the question about
     // unsaved work is answered by Escape (cancel).
+    answer(&rig, &dir.join("picked 1"));
     chord(&mut rig, "ctrl", "S");
     assert!(dir.join("picked 1.loopproj").is_file() && !rig.app().session.dirty, "{}", rig.app().status);
     let count = rig.app().session.project.patterns.len();
@@ -999,24 +1046,53 @@ fn journey_6_the_keyboard_alone() {
     rig.run("pattern.select", json!({"pattern": count - 1}));
     chord(&mut rig, "ctrl", "F4");
     chord(&mut rig, "ctrl", "N");
-    assert!(rig.has("confirm.dontsave"));
+    assert!(rig.has("confirm.dontSave"));
     rig.key("Escape");
-    assert!(!rig.has("confirm.dontsave") && rig.app().session.project.patterns.len() == count + 1);
+    assert!(!rig.has("confirm.dontSave") && rig.app().session.project.patterns.len() == count + 1);
     let _ = std::fs::remove_dir_all(dir);
 }
 
 /// The app window at another size.
 pub(super) fn resize(rig: &mut Rig, width: f32, height: f32) {
-    rig.h.set_size(egui::vec2(width, height));
+    rig.set_size(egui::vec2(width, height));
     rig.frames(4);
 }
 
-/// The control ids on screen with one of `prefixes`, and their rects.
+/// The controls in view with one of `prefixes`: each node's key and bounds.
 pub(super) fn controls(rig: &Rig, prefixes: &[&str]) -> Vec<(String, egui::Rect)> {
-    let listed = rig.app().last_widgets.iter().enumerate();
-    // (What a scroll area has out of sight is reached by scrolling: not a fault.)
-    let shown = listed.filter(|(n, (id, _))| prefixes.iter().any(|prefix| id.starts_with(prefix)) && !rig.app().last_clipped.contains(n));
-    shown.map(|(_, (id, rect))| (id.clone(), *rect)).collect()
+    let tree = rig.tree();
+    let mut shown = Vec::new();
+    for node in tree.keys() {
+        let Some(key) = tree.key_of(node) else { continue };
+        // (What a scroll area has out of sight is reached by scrolling: not a fault.)
+
+        if !prefixes.iter().any(|prefix| key.starts_with(prefix)) || tree.clipped(node) {
+            continue;
+        }
+        if let Some(rect) = tree.bounds_of(node) {
+            shown.push((key.to_owned(), rect));
+        }
+    }
+    shown
+}
+
+/// Whether no node keyed `key` is in view: none in the tree, or each cut by its scroll area.
+fn out_of_sight(rig: &Rig, key: &str) -> bool {
+    let tree = rig.tree();
+    tree.find_key(key).into_iter().all(|node| tree.clipped(node))
+}
+
+/// Picks `row` of `panel`'s panel menu (`undock`, `dock`, `close`, `minimize`), whose rows are in
+/// the tree only while it is open. `float` is the float toggle: `undock` where the open menu
+/// offers it (the panel is docked), else `dock`.
+pub(super) fn panel_row(rig: &mut Rig, panel: &str, row: &str) {
+    rig.click(&format!("panel.{panel}.menu"));
+    let row = match row {
+        "float" if rig.has(&format!("panel.{panel}.undock")) => "undock",
+        "float" => "dock",
+        row => row,
+    };
+    rig.click(&format!("panel.{panel}.{row}"));
 }
 
 /// What is wrong with the layout at this window size: controls of the toolbar, of the panels'
@@ -1026,12 +1102,12 @@ fn layout_faults(rig: &Rig, size: egui::Vec2) -> Vec<String> {
     let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size).expand(0.5);
     let mut faults = Vec::new();
     // The toolbar, and the windows that float over the workspace (dialogs and tool windows).
-    let whole = ["menu.", "transport.", "master.", "view.", "snap", "pattern.", "edit.", "options.metronome", "window.m", "window.close"];
+    let whole = ["menu.", "transport.", "master.", "view.", "snap", "pattern.", "edit.", "options.metronome"];
     let floating = [
         "export.",
         "settings.",
         "picker.plugin",
-        "picker.search",
+        "picker.panel",
         "welcome.",
         "about.",
         "piano.dialog",
@@ -1049,14 +1125,7 @@ fn layout_faults(rig: &Rig, size: egui::Vec2) -> Vec<String> {
             faults.push(format!("{id} is cut off by the window: {rect:?}"));
         }
     }
-    // Nothing of the toolbar lies under the window's own buttons.
-    let bar = controls(rig, &whole);
-    for (id, rect) in bar.iter().filter(|(id, _)| !id.starts_with("window.")) {
-        if bar.iter().any(|(other, taken)| other.starts_with("window.") && taken.intersects(*rect)) {
-            faults.push(format!("{id} lies under the window buttons: {rect:?}"));
-        }
-    }
-    // The workspace panels: the header's buttons, then the strip of tools under it.
+    // The workspace panels: the header's tab and menu button, then the strip of tools under it.
     let view = &rig.app().session.view;
     let floats = [view.floating.channel_rack, view.floating.mixer, view.floating.playlist, view.floating.piano_roll];
     let panels = [
@@ -1067,7 +1136,7 @@ fn layout_faults(rig: &Rig, size: egui::Vec2) -> Vec<String> {
             "pianoRoll",
             view.piano_roll,
             &["piano.tool.", "piano.channel", "piano.scale.", "piano.ghosts", "piano.stamp", "piano.view", "piano.tools"][..],
-            "piano.grid",
+            "piano",
         ),
     ];
     for ((panel, open, strip, body), floats) in panels.into_iter().zip(floats) {
@@ -1075,18 +1144,20 @@ fn layout_faults(rig: &Rig, size: egui::Vec2) -> Vec<String> {
         if !open || !rig.has(body) {
             continue;
         }
-        let (close, tab) = (rig.rect(&format!("panel.{panel}.close")), rig.rect(&format!("panel.{panel}.tab")));
         if floats {
             // A floating window may hang off the edge, as long as its title bar can be taken hold
-            // of: by its tab, or by the tools before it (a drag that starts on a key moves the window).
-            let bar = |rect: &egui::Rect| (rect.center().y - tab.center().y).abs() < tab.height() / 2.0;
-            if !screen.contains_rect(tab) && !controls(rig, strip).iter().any(|(_, rect)| bar(rect) && screen.contains_rect(*rect)) {
-                faults.push(format!("the floating {panel} is out of reach: its tab is at {tab:?}"));
+            // of: by its grip, or by the tools on it (a drag that starts on a key moves the window).
+            let grip = rig.rect(&format!("panel.{panel}.titlebar"));
+            let bar = |rect: &egui::Rect| (rect.center().y - grip.center().y).abs() < grip.height() / 2.0;
+            if !screen.intersects(grip) && !controls(rig, strip).iter().any(|(_, rect)| bar(rect) && screen.contains_rect(*rect)) {
+                faults.push(format!("the floating {panel} is out of reach: its title bar is at {grip:?}"));
             }
             continue;
         }
+        // The header ends in the panel's menu button, which every docked header has.
+        let (close, tab) = (rig.rect(&format!("panel.{panel}.menu")), rig.rect(&format!("panel.{panel}.tab")));
         if !screen.contains_rect(close) || !screen.contains_rect(tab) || close.left() < tab.right() {
-            faults.push(format!("the header of {panel} is cut off or folded: tab {tab:?} close {close:?}"));
+            faults.push(format!("the header of {panel} is cut off or folded: tab {tab:?} menu {close:?}"));
         }
         let body_rect = rig.rect(body);
         if body_rect.width() < 16.0 || body_rect.height() < 16.0 || !screen.intersects(body_rect) {
@@ -1109,25 +1180,23 @@ fn layout_faults(rig: &Rig, size: egui::Vec2) -> Vec<String> {
 
 #[test]
 fn journey_7_window_management_at_three_sizes_in_three_themes() {
-    let (mut rig, dir) = start("journey7", |_| {});
-    // As on the desktop, where the window's own buttons are at the right end of the toolbar.
-    rig.h.state_mut().chrome = true;
-    rig.frames(2);
+    // As on the desktop, where the app draws its own title bar with the window's buttons.
+    let (mut rig, dir) = start_with("journey7", |_| {}, |app| app.with_custom_chrome());
     let floating = |rig: &Rig| {
         let floats = rig.app().session.view.floating;
         [floats.channel_rack, floats.mixer, floats.playlist, floats.piano_roll]
     };
-    // Each panel floats from its header and docks again from the same button.
+    // Each panel floats from its header's menu and docks again from the same menu.
     rig.key("F7");
     for (n, panel) in ["channelRack", "mixer", "playlist", "pianoRoll"].into_iter().enumerate() {
         // (The playlist and the piano roll share a place: the one behind comes forward by its tab.)
-        if !rig.has(&format!("panel.{panel}.float")) {
+        if !rig.has(&format!("panel.{panel}.menu")) {
             rig.click(&format!("panel.{panel}.tab"));
         }
-        rig.click(&format!("panel.{panel}.float"));
+        panel_row(&mut rig, panel, "undock");
         assert!(floating(&rig)[n], "{panel} floats");
         assert!(layout_faults(&rig, egui::vec2(1400.0, 900.0)).is_empty(), "{panel} floating: {:#?}", layout_faults(&rig, egui::vec2(1400.0, 900.0)));
-        rig.click(&format!("panel.{panel}.float"));
+        panel_row(&mut rig, panel, "dock");
         assert!(!floating(&rig)[n], "{panel} docks again");
     }
     rig.click("panel.playlist.tab");
@@ -1149,15 +1218,19 @@ fn journey_7_window_management_at_three_sizes_in_three_themes() {
             rig.click("panel.playlist.tab");
             // Every panel floating at once, and docked again by View > Dock all windows.
             for panel in ["channelRack", "mixer", "playlist"] {
-                rig.click(&format!("panel.{panel}.float"));
+                panel_row(&mut rig, panel, "float");
             }
             note(&rig, "floating");
-            // On the widest window the playlist is dragged off to the far corner: when the window
-            // is narrow again, it is still within reach.
+            // On the widest window the playlist is dragged off to the far corner by its title bar:
+            // when the window is narrow again, it is still within reach.
             if width > 2000.0 {
-                let tab = rig.rect("panel.playlist.tab");
-                rig.drag(pos2(tab.right() + 40.0, tab.center().y), pos2(width - 80.0, height - 80.0));
-                assert!(rig.rect("panel.playlist.tab").left() > 1400.0, "a floating window is dragged by its header");
+                let grip = rig.rect("panel.playlist.titlebar");
+                rig.drag(pos2(grip.left() + 40.0, grip.center().y), pos2(width - 80.0, height - 80.0));
+                assert!(rig.rect("panel.playlist.titlebar").left() > 1400.0, "a floating window is dragged by its title bar");
+                resize(&mut rig, 1400.0, 900.0);
+                let reach = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+                assert!(reach.intersects(rig.rect("panel.playlist.titlebar")), "the dragged window is within reach of a narrower window");
+                resize(&mut rig, width, height);
             }
             chord(&mut rig, "ctrl+shift", "H");
             assert_eq!(floating(&rig), [false; 4]);
@@ -1166,7 +1239,7 @@ fn journey_7_window_management_at_three_sizes_in_three_themes() {
             rig.key("F7");
             rig.click("panel.playlist.tab");
             // The tool windows and dialogs, one at a time, each opened from its menu and closed by Escape.
-            let windows: [(&str, &str, fn(&loopcraft_engine::View) -> bool); 10] = [
+            let windows: [(&str, &str, fn(&loopcraft_engine::View) -> bool); 11] = [
                 ("file", "", |view| view.export.is_some()),
                 ("options", "options.audio", |view| view.settings.is_some()),
                 ("options", "options.files", |view| view.workspace.is_some()),
@@ -1175,6 +1248,7 @@ fn journey_7_window_management_at_three_sizes_in_three_themes() {
                 ("view", "view.touchController", |view| view.touch_controller),
                 ("tools", "tools.riffMachine", |view| view.composer.riff.is_some()),
                 ("tools", "tools.chordProgression", |view| view.composer.chords.is_some()),
+                ("tools", "tools.controlCreator", |view| view.control_creator),
                 ("help", "help.welcome", |view| view.welcome),
                 ("help", "help.about", |view| view.about),
             ];
@@ -1233,24 +1307,26 @@ fn tool_windows_and_dialogs_fit_a_1920x1080_window_at_twice_the_interface_scale(
     let mut faults = Vec::new();
     let mut check = |rig: &mut Rig, what: &str, prefix: &str| {
         rig.frames(4);
-        let all: Vec<String> = rig.app().last_widgets.iter().filter(|(id, _)| id.starts_with(prefix)).map(|(id, _)| id.clone()).collect();
+        let all = rig.keys(prefix);
         let cut: Vec<String> = controls(rig, &[prefix]).into_iter().filter(|(_, rect)| !screen.contains(rect.center())).map(|(id, _)| id).collect();
         if all.is_empty() || !cut.is_empty() {
             faults.push(format!("{what}: {} controls, cut off by the window: {cut:?}", all.len()));
         }
-        let windows = rig.h.ctx.memory(|m| {
-            let shown = m.layer_ids().filter(|layer| layer.order == egui::Order::Middle && m.areas().is_visible(layer));
-            shown.filter_map(|layer| m.area_rect(layer.id)).collect::<Vec<_>>()
-        });
-        for window in windows.into_iter().filter(|window| !screen.contains_rect(*window)) {
-            faults.push(format!("{what}: its window hangs off the screen: {window:?}"));
+        // The windows on screen: the dialog nodes of the tree, named by their title.
+        let tree = rig.tree();
+        let windows = [Role::DIALOG, Role::ALERT_DIALOG].into_iter().flat_map(|role| tree.with_role(role));
+        for window in windows {
+            let Some(bounds) = tree.bounds_of(window) else { continue };
+            if !screen.contains_rect(bounds) {
+                faults.push(format!("{what}: its window {:?} hangs off the screen: {bounds:?}", tree.name_of(window).unwrap_or_default()));
+            }
         }
         // What is out of sight is scrolled to with the wheel over the window: to its far corner, here.
-        let hidden = |rig: &Rig| all.iter().filter(|id| rig.app().out_of_sight(id)).cloned().collect::<Vec<_>>();
+        let hidden = |rig: &Rig| all.iter().filter(|id| out_of_sight(rig, id)).cloned().collect::<Vec<_>>();
         let (before, over) = (hidden(rig), controls(rig, &[prefix]).first().map(|(_, rect)| rect.center()));
         if let (false, Some(over)) = (before.is_empty(), over) {
             rig.send("ui.scroll", json!({"x": over.x, "y": over.y, "dx": -4000, "dy": -4000}));
-            if before.iter().all(|id| rig.app().out_of_sight(id)) {
+            if before.iter().all(|id| out_of_sight(rig, id)) {
                 faults.push(format!("{what}: {before:?} stay out of sight when the window is scrolled"));
             }
         }
@@ -1313,7 +1389,7 @@ const SPARED: [&str; 3] = ["menu.", "welcome.", "settings.tab.keyboard"];
 /// double-click, a right-click, a drag from it to anywhere, then Escape, Enter or Delete, and now
 /// and then a moment of the song.
 pub(super) fn hammer(rig: &mut Rig, dice: &mut Dice, prefixes: &[&str], spared: &[&str]) -> usize {
-    let size = rig.h.ctx.content_rect().size();
+    let size = rig.size();
     let mut targets: Vec<_> =
         controls(rig, prefixes).into_iter().filter(|(id, rect)| rect.is_positive() && !spared.iter().any(|spared| id.starts_with(spared))).collect();
     for n in (1..targets.len()).rev() {
@@ -1395,7 +1471,7 @@ fn journey_8_a_hostile_user_breaks_nothing_and_undo_goes_all_the_way_back() {
         assert!(steps < 200, "{name}: {steps} undo steps: more than the history keeps");
         edits += steps;
         for _ in 0..steps {
-            jab(&mut rig, "ui.key", json!({"key": "Z", "ctrl": true}), 2);
+            chord(&mut rig, "ctrl", "Z");
         }
         let left = rig.app().session.history().0;
         assert!(left.is_empty(), "{name}: Ctrl+Z does not get past {:?} ({})", left.last(), rig.app().status);

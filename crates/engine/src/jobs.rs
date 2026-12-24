@@ -16,9 +16,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
+use loopcraft_audio::hosted::Place;
 use loopcraft_audio::{Offline, PlayMode, SampleBank};
 use loopcraft_dsp::AudioBuffer;
-use loopcraft_project::{ClipSource, Project};
+use loopcraft_project::{ClipSource, Plugin, Project};
 use serde::Serialize;
 use serde_json::{Value, json};
 
@@ -103,11 +104,69 @@ impl Progress {
 }
 
 /// What a finished job hands back: the result of its command, and for a render that is not
-/// written by the job itself (a bounce, which the session places) the audio.
+/// written by the job itself (a bounce, which the session places) the audio of each part.
 #[derive(Debug, Default)]
 pub struct Output {
     pub value: Value,
-    pub audio: Option<AudioBuffer>,
+    pub audio: Vec<AudioBuffer>,
+    pub(crate) recordings: Option<Recordings>,
+}
+
+/// Encoded mixer outputs owned by the job until placement succeeds.
+#[derive(Debug)]
+pub(crate) struct Recordings {
+    paths: Vec<(String, String)>,
+    folder: Option<String>,
+}
+
+impl Recordings {
+    /// Reserve each destination before renaming, including when two jobs chose the same name.
+    fn publish(&mut self) -> Result<()> {
+        for (owned, target) in &mut self.paths {
+            let target = std::path::Path::new(target);
+            let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled");
+            let mut named = false;
+            for n in 1..=10_000 {
+                let file = target.with_file_name(if n == 1 { format!("{stem}.wav") } else { format!("{stem} {n}.wav") });
+                let path = file.to_string_lossy();
+                match std::fs::File::create_new(&file) {
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    result => drop(result.map_err(io(&path))?),
+                }
+                if let Err(e) = std::fs::rename(&*owned, &file) {
+                    let _ = std::fs::remove_file(&file);
+                    return Err(io(&path)(e));
+                }
+                *owned = path.into_owned();
+                named = true;
+                break;
+            }
+            if !named {
+                return Err(Error::Io(format!("{}: no free file name", target.display())));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn files(&self) -> impl Iterator<Item = &String> {
+        self.paths.iter().map(|(path, _)| path)
+    }
+
+    pub fn keep(mut self) {
+        self.paths.clear();
+        self.folder = None;
+    }
+}
+
+impl Drop for Recordings {
+    fn drop(&mut self) {
+        for (path, _) in &self.paths {
+            let _ = std::fs::remove_file(path);
+        }
+        if let Some(folder) = &self.folder {
+            let _ = std::fs::remove_dir(folder);
+        }
+    }
 }
 
 /// One file and the channel, insert output or playlist lane it renders.
@@ -134,6 +193,12 @@ pub(crate) struct Source {
     pub seconds: f64,
 }
 
+struct RecordingOptions {
+    place: bool,
+    /// Frames available for the active render after accounting for buffers kept for placement.
+    remaining_frames: usize,
+}
+
 /// An export or a bounce in progress. Dropped before it has finished, it removes what it wrote.
 pub struct RenderJob {
     source: Source,
@@ -143,6 +208,8 @@ pub struct RenderJob {
     /// The folder the parts of a split export go into.
     folder: Option<String>,
     made_folder: bool,
+    /// Mixer recordings stage every file, retaining audio only for requested placement.
+    recording_options: Option<RecordingOptions>,
     /// (parts in all, parts rendered, frames a part is expected to have)
     count: (usize, usize, usize),
     rendering: Option<(Offline, String)>,
@@ -152,6 +219,9 @@ pub struct RenderJob {
     temps: Vec<(String, String)>,
     stage: Stage,
     files: Vec<String>,
+    /// The installed plugins that did not load where a part would have heard them, each place
+    /// once, with why: what the result warns of.
+    unloaded: Vec<(Place, String)>,
     out: Output,
 }
 
@@ -174,6 +244,19 @@ fn staging_file(file: &str) -> std::io::Result<(std::fs::File, String)> {
     }
 }
 
+/// Writes `bytes` beside `file` and renames them over that name, as a job does: a link there is
+/// replaced, not written through.
+pub(crate) fn replace_name(file: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
+    let (mut staged, temp) = staging_file(&file.to_string_lossy())?;
+    let written = staged.write_all(bytes);
+    drop(staged);
+    let renamed = written.and_then(|()| std::fs::rename(&temp, file));
+    if renamed.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    renamed
+}
+
 impl RenderJob {
     /// A job that writes each of `parts` as `write` says (into `folder`, when they are the files of a split export).
     pub(crate) fn export(source: Source, write: RenderOptions, parts: Vec<Part>, folder: Option<String>) -> Self {
@@ -185,6 +268,11 @@ impl RenderJob {
         Self::new(source, None, vec![Part::default()], None)
     }
 
+    pub(crate) fn recordings(source: Source, options: RenderOptions, parts: Vec<Part>, folder: String, place: bool, render_limit: usize) -> Self {
+        let mut job = Self::export(source, options, parts, Some(folder));
+        job.recording_options = Some(RecordingOptions { place, remaining_frames: render_limit });
+        job
+    }
     fn new(source: Source, write: Option<RenderOptions>, parts: Vec<Part>, folder: Option<String>) -> Self {
         let expected = ((source.seconds.max(0.0) + f64::from(source.tail.max(0.0))) * f64::from(source.sample_rate)) as usize + 1;
         RenderJob {
@@ -194,11 +282,13 @@ impl RenderJob {
             parts: parts.into(),
             folder,
             made_folder: false,
+            recording_options: None,
             rendering: None,
             rendered: None,
             temps: Vec::new(),
             stage: Stage::Rendering,
             files: Vec::new(),
+            unloaded: Vec::new(),
             out: Output::default(),
         }
     }
@@ -252,7 +342,15 @@ impl RenderJob {
     pub fn step(&mut self, frames: usize) -> Result<Option<Output>> {
         if let Some(((audio, file), o)) = self.rendered.take().zip(self.write) {
             self.make_folder()?;
-            let bytes = o.encode(audio)?;
+            let bytes = if let Some(options) = &self.recording_options {
+                let bytes = loopcraft_audiofile::try_encode_wav(&audio, loopcraft_audiofile::WavFormat::Pcm24).map_err(|e| Error::Io(e.to_string()))?;
+                if options.place {
+                    self.out.audio.push(audio);
+                }
+                bytes
+            } else {
+                o.encode(audio)?
+            };
             let (mut staged, temp) = staging_file(&file).map_err(io(&file))?;
             self.temps.push((temp, file.clone()));
             staged.write_all(&bytes).map_err(io(&file))?;
@@ -268,14 +366,29 @@ impl RenderJob {
             }
             return Ok(None);
         };
-        if render.step(frames) {
+        let frames = self.recording_options.as_ref().map_or(frames, |o| frames.min(o.remaining_frames.saturating_sub(render.rendered()).saturating_add(1)));
+        let more = render.step(frames);
+        if let Some(options) = &mut self.recording_options {
+            if render.rendered() > options.remaining_frames {
+                return Err(Error::BadParam("mixer tracks exceed the render frame limit: render a shorter song or fewer tracks".into()));
+            }
+            if !more && options.place {
+                options.remaining_frames -= render.rendered();
+            }
+        }
+        if more {
             return Ok(None);
         }
         let Some((render, file)) = self.rendering.take() else { return Ok(None) };
         self.count.1 += 1;
+        for (place, why) in render.unloaded() {
+            if !self.unloaded.iter().any(|(was, _)| *was == place) {
+                self.unloaded.push((place, why.to_string()));
+            }
+        }
         let (audio, body) = render.finish();
         let Some(o) = self.write else {
-            self.out.audio = Some(audio);
+            self.out.audio.push(audio);
             return Ok(None);
         };
         // A stem is heard when its stereo render is: the one side a file keeps may be silent.
@@ -283,6 +396,9 @@ impl RenderJob {
         let audio = o.shape(audio, body);
         let (frames, peak) = (audio.frames(), audio.peak());
         let quiet = |peak: f32| peak == 0.0 || (o.split != Split::Lanes && peak < 1e-5);
+        if self.recording_options.is_some() && quiet(peak) {
+            return Err(Error::BadParam(format!("mixer track output '{file}' is silent in the song: there is nothing to render")));
+        }
         if o.split == Split::Single {
             self.out.value = json!({"path": file, "frames": frames, "seconds": frames as f64 / f64::from(o.sample_rate), "peak": peak});
         } else if quiet(peak) && (o.channels == Channels::Stereo || quiet(heard)) {
@@ -294,18 +410,55 @@ impl RenderJob {
     }
 
     fn finish(&mut self) -> Result<Output> {
-        self.make_folder()?;
-        // Nothing is renamed that would leave a half-made set behind on a cancel: this is the last step.
-        while let Some((temp, file)) = self.temps.first() {
-            std::fs::rename(temp, file).map_err(io(file))?;
-            self.temps.remove(0);
+        if self.recording_options.is_some() {
+            let mut recordings = Recordings { paths: std::mem::take(&mut self.temps), folder: self.folder.take().filter(|_| self.made_folder) };
+            recordings.publish()?;
+            self.out.recordings = Some(recordings);
+        } else {
+            self.make_folder()?;
+            // Nothing is renamed that would leave a half-made set behind on a cancel: this is the last step.
+            while let Some((temp, file)) = self.temps.first() {
+                std::fs::rename(temp, file).map_err(io(file))?;
+                self.temps.remove(0);
+            }
+            self.made_folder = false;
+            if self.folder.is_some() {
+                self.out.value = json!({"files": self.files});
+            }
         }
-        self.made_folder = false;
-        if self.folder.is_some() {
-            self.out.value = json!({"files": self.files});
+        if self.write.is_some() {
+            self.unloaded.sort_by_key(|(place, _)| *place);
+            self.out.value["warnings"] = json!(unloaded(&self.source.project, &self.unloaded));
         }
         Ok(std::mem::take(&mut self.out))
     }
+}
+
+/// What each installed plugin a render missed costs it, in words, by its place in `project` and
+/// why it did not load: an instrument leaves its channel silent, an effect passes the sound
+/// through. The renderer says which it missed ([`Offline::unloaded`]): only what it would have
+/// heard, so a channel with no notes in the range, a track that does not reach the output and an
+/// effect switched off (by automation too) are not mentioned.
+fn unloaded(project: &Project, missed: &[(Place, String)]) -> Vec<String> {
+    let name = |plugin: &Plugin| plugin.hosted.as_deref().map(|h| format!("{} ({})", h.name, h.format.label()));
+    let said = |(place, why): &(Place, String)| match *place {
+        Place::Channel(ch) => {
+            let channel = project.channels.get(ch)?;
+            Some(format!("channel \"{}\": {} is not loaded, so the channel is silent in this render ({why})", channel.name, name(&channel.plugin)?))
+        }
+        Place::Effect { insert, slot } => {
+            let track = project.mixer.get(insert)?;
+            let plugin = &track.effects.get(slot)?.plugin;
+            let track = match (track.name.is_empty(), insert) {
+                (false, _) => track.name.clone(),
+                (true, 0) => "Master".into(),
+                (true, _) => format!("Insert {insert}"),
+            };
+            // The slot tells two copies of one plugin on a track apart.
+            Some(format!("mixer track \"{track}\", slot {}: {} is not loaded, so the sound passes through it unchanged ({why})", slot + 1, name(plugin)?))
+        }
+    };
+    missed.iter().filter_map(said).collect()
 }
 
 impl Job for RenderJob {
@@ -386,7 +539,7 @@ pub struct Jobs {
     /// How many have ended in all: a host that tells of each keeps count against it.
     pub ended: u64,
     /// The audio of the job whose command is being run to place it.
-    ready: Option<(u64, AudioBuffer)>,
+    ready: Option<(u64, Output)>,
     /// Jobs are advanced by [`Session::poll_jobs`] alone, a slice a call, also where there are
     /// threads: what a test or a scripted run wants, where a frame is the only clock.
     pub sliced: bool,
@@ -425,10 +578,14 @@ pub(crate) fn run<J: Job + 'static>(
     job: impl FnOnce(&Session) -> Result<J>,
 ) -> Result<Output> {
     if let Some(id) = p.get("job").and_then(Value::as_u64) {
-        let audio = s.jobs.ready.take_if(|(ready, _)| *ready == id).map(|(_, audio)| audio);
-        return Ok(Output { value: Value::Null, audio: Some(audio.ok_or_else(|| Error::BadParam(format!("job {id} has no audio waiting to be placed")))?) });
+        return s
+            .jobs
+            .ready
+            .take_if(|(ready, _)| *ready == id)
+            .map(|(_, out)| out)
+            .ok_or_else(|| Error::BadParam(format!("job {id} has no audio waiting to be placed")));
     }
-    let background = flag(p, "background") == Some(true);
+    let background = flag(p, "background")? == Some(true);
     if background && s.jobs.running.len() >= MAX_JOBS {
         return Err(Error::BadParam(format!("{MAX_JOBS} renders are running already: wait for one to end, or cancel one (job.cancel)")));
     }
@@ -456,7 +613,7 @@ pub(crate) fn run<J: Job + 'static>(
     let mut params = p.clone();
     params["job"] = json!(id);
     s.jobs.running.push(Running { id, label: label.clone(), then: then.map(|command| (command, params)), shared, local, thread });
-    Ok(Output { value: json!({"job": id, "label": label}), audio: None })
+    Ok(Output { value: json!({"job": id, "label": label}), ..Output::default() })
 }
 
 impl Session {
@@ -492,8 +649,8 @@ impl Session {
             let Some(at) = self.jobs.running.iter().position(|job| job.id == id) else { continue };
             let job = self.jobs.running.remove(at);
             let result = match (result, job.then) {
-                (Ok(Output { audio: Some(audio), .. }), Some((command, params))) => {
-                    self.jobs.ready = Some((id, audio));
+                (Ok(out), Some((command, params))) if !out.audio.is_empty() || out.recordings.is_some() => {
+                    self.jobs.ready = Some((id, out));
                     let placed = self.execute(command, &params);
                     self.jobs.ready = None;
                     placed

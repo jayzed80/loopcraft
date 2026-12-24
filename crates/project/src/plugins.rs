@@ -286,7 +286,7 @@ pub mod bass_line {
 }
 
 /// Drum Machine parameter indexes. Its pieces play on the keys from [`super::ROOT_KEY`] up, in the
-/// order of [`PIECES`], and again every `PIECES.len()` keys above and below.
+/// order of `PIECES`, and again every `PIECES.len()` keys above and below.
 pub mod drum_machine {
     pub const KICK_TUNE: usize = 0;
     pub const KICK_DECAY: usize = 1;

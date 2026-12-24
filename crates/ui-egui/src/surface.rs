@@ -1,357 +1,378 @@
 //! Tools ▸ Control creator: the user's own control surface. Knobs, sliders and buttons are added
-//! from the strip along the top, laid out in a grid in the order they were added, and each one's
+//! from the row along the top, laid out in a grid in the order they were added, and each one's
 //! right-click menu links it to the last tweaked parameter, unlinks, renames, changes its kind or
 //! removes it. What the surface holds is the project's (`loopcraft_engine::surface`); every change
 //! goes through a command.
 
-use egui::accesskit::Role;
-use egui::{Align2, Rect, Sense, Ui, pos2, vec2};
+use craft::behavior::{Axis, ColumnWidth, EditEvents};
+use craft::theme::variant::Tone;
+use craft::ui::buttons::{Button, ToggleButton};
+use craft::ui::contract::{Bind, Gap, Props as _, Show as _, ShowContainer as _};
+use craft::ui::display::{Divider, Shade, Text};
+use craft::ui::layout::{CellAlign, GridFit};
+use craft::ui::layout_components::{Grid, Row, Stack};
+use craft::ui::menu::{Menu, MenuItem};
+use craft::ui::value_drag::{AngleDial, DialDrag, DialFill, Slider, SliderThumb};
+use egui::{Align2, Response, Ui, vec2};
+use loopcraft_engine::Session;
 use loopcraft_engine::surface::{kind_name, level, linked_name, steps};
 use loopcraft_project::{ControlKind, SurfaceControl};
-use serde_json::json;
+use serde_json::{Value, json};
 
-use crate::LoopcraftApp;
-use crate::focus;
-use crate::theme::{self as t, font};
-use crate::widgets::{self, LINE};
+use crate::{LoopcraftApp, gesture, widgets};
 
-const PAD: f32 = 12.0;
-/// Controls in a row, and the room each takes.
+/// Controls in a row of the grid.
 const COLUMNS: usize = 5;
-const CELL: egui::Vec2 = vec2(96.0, 120.0);
-/// Where the controls themselves sit in a cell, above its two lines of lettering.
-const FACE: f32 = 72.0;
+/// Where the window opens, from the workspace's top left corner.
+const OPEN_AT: egui::Vec2 = vec2(120.0, 90.0);
+/// The window's first size, in controls.
+const OPEN_SIZE: egui::Vec2 = vec2(18.5, 7.5);
+/// What a key moves a control over a parameter that goes smoothly: a hundredth of its travel.
+const SMOOTH_STEP: f64 = 0.01;
 
-pub fn show(app: &mut LoopcraftApp, ctx: &egui::Context, workspace: Rect, frame: egui::Frame) {
+/// The buttons along the top: the kind each adds, its key, its caption and its hint.
+const ADD: [(&str, &str, &str, &str); 3] = [
+    ("knob", "surface.addKnob", "Add knob", "Add a knob to the surface: it sweeps the parameter it is linked to"),
+    ("slider", "surface.addSlider", "Add slider", "Add a slider to the surface: it sweeps the parameter it is linked to"),
+    ("button", "surface.addButton", "Add button", "Add a button to the surface: it switches the parameter it is linked to off and on"),
+];
+
+/// The window (`surface`), while the view has it open; closing it writes that back.
+pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     if !app.session.view.control_creator {
         return;
     }
-    let at = workspace.min + vec2(120.0, 90.0);
-    app.session.view.control_creator = widgets::window(app, ctx, egui::Id::unique("surface"), "Control creator", at, workspace, frame, body);
+    let room = ui.max_rect();
+    let mut open = true;
+    let window = widgets::tool_window("surface", "Control creator", &mut open).first_place(room.min + OPEN_AT, Align2::LEFT_TOP);
+    let shown = widgets::opening(window, ui, OPEN_SIZE).show(ui, |ui, _| widgets::inset().fill().show(ui, |ui, _| body(app, ui)));
+    open &= !app.escaped(ui.ctx(), shown.output.response.id);
+    if !open {
+        app.session.view.control_creator = false;
+    }
+}
+
+/// What the window asked for this pass: the commands to run, and the control to rename.
+#[derive(Default)]
+struct Asked {
+    runs: Vec<(&'static str, Value)>,
+    rename: Option<usize>,
 }
 
 fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
-    let controls = app.session.project.surface.clone();
-    let rows = controls.len().div_ceil(COLUMNS).max(1);
-    let size = vec2(COLUMNS as f32 * CELL.x + 2.0 * (PAD + 8.0), LINE + 8.0 + rows as f32 * CELL.y + 2.0 * (PAD + 8.0));
-    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, egui::CornerRadius { nw: 0, ne: 0, sw: 4, se: 4 }, t::RACK());
-    let panel = rect.shrink(PAD);
-    widgets::sunken(p, panel, 4.0, t::INSET());
-    let area = panel.shrink(8.0);
-    let (strip, grid) = area.split_top_bottom_at_y(area.top() + LINE);
-
-    // The strip: a button for each kind of control.
-    let mut x = strip.left();
-    for (kind, id, caption, hint) in [
-        ("knob", "surface.addKnob", "Add knob", "Add a knob to the surface: it sweeps the parameter it is linked to"),
-        ("slider", "surface.addSlider", "Add slider", "Add a slider to the surface: it sweeps the parameter it is linked to"),
-        ("button", "surface.addButton", "Add button", "Add a button to the surface: it switches the parameter it is linked to off and on"),
-    ] {
-        let button = Rect::from_min_size(pos2(x, strip.top()), vec2(84.0, LINE));
-        if widgets::text_button(app, ui, id, button, caption, false, hint) {
-            app.exec("surface.add", json!({"kind": kind}));
-        }
-        x = button.right() + 6.0;
-    }
-
-    let grid = grid.with_min_y(grid.top() + 8.0);
-    if controls.is_empty() {
-        let line = "Add a control, then right-click it to link it to the last parameter you tweaked";
-        widgets::label(ui.painter(), Rect::from_min_size(grid.min, vec2(grid.width(), LINE)), line, 12.0, t::TEXT_DIM());
-        return;
-    }
-    for (n, control) in controls.iter().enumerate() {
-        let (column, row) = ((n % COLUMNS) as f32, (n / COLUMNS) as f32);
-        let cell = Rect::from_min_size(grid.min + vec2(column * CELL.x, row * CELL.y), CELL).shrink(4.0);
-        cell_ui(app, ui, n, control, cell);
-    }
-}
-
-/// One control: its face, what it is called and what it moves, and its right-click menu.
-fn cell_ui(app: &mut LoopcraftApp, ui: &mut Ui, n: usize, control: &SurfaceControl, cell: Rect) {
-    let id = format!("surface.{n}");
-    let (face, text) = cell.split_top_bottom_at_y(cell.top() + FACE);
-    let linked = linked_name(&app.session, control);
-    let at = level(&app.session, control);
-    let hint = match &linked {
-        Some(target) => format!("{}: moves {target}. Right-click to link, rename or remove", control.name),
-        None => format!("{}: linked to nothing. Tweak a parameter, then right-click this and link it", control.name),
-    };
-    let resp = match control.kind {
-        ControlKind::Knob => {
-            let rect = Rect::from_center_size(face.center(), vec2(48.0, 48.0));
-            // While it is dragged the knob goes from where the drag has taken it, not from where its
-            // parameter landed: a parameter of choices rounds every move, and a drag made of moves
-            // smaller than half a choice would otherwise never get to the next one.
-            let (held, widget) = (egui::Id::unique(&id).with("held"), egui::Id::unique(&id));
-            let dragged = ui.ctx().is_being_dragged(widget);
-            if !dragged {
-                ui.ctx().data_mut(|d| d.remove::<(u64, f32)>(held));
+    let mut asked = Asked::default();
+    let _ = Row::new().show(ui, |ui, _| {
+        // A body may run twice in a pass: only the last run's presses count.
+        asked = Asked::default();
+        for (kind, key, caption, hint) in ADD {
+            if Button::new(caption).automation_key(key).tooltip(hint).show(ui).clicks > 0 {
+                asked.runs.push(("surface.add", json!({"kind": kind})));
             }
-            let from = ui.ctx().data(|d| d.get_temp::<(u64, f32)>(held)).filter(|(gesture, _)| dragged && *gesture == app.gesture).map_or(at, |(_, v)| v);
-            let moved = widgets::knob(app, ui, &id, rect, from, at, &hint);
-            let resp = ui.ctx().read_response(widget);
-            // A key goes a choice at a time on a parameter of choices.
-            let keyed = resp.as_ref().and_then(|resp| app.focus.nudge(ui, resp)).map(|nudge| nudged(nudge, at, steps(&app.session, control)));
-            if let Some(to) = keyed.or(moved).filter(|_| linked.is_some()) {
-                // A drag is one undo step; each key is a step of its own.
-                let mut params = json!({"control": n, "value": to});
-                if keyed.is_none() && resp.as_ref().is_some_and(egui::Response::dragged) {
-                    ui.ctx().data_mut(|d| d.insert_temp(held, (app.gesture, to)));
-                    params["drag"] = json!(app.drag_key(&id));
-                }
-                app.exec("surface.move", params);
-            }
-            resp
-        }
-        ControlKind::Slider => Some(slider(app, ui, n, Rect::from_center_size(face.center(), vec2(24.0, face.height() - 8.0)), at, linked.is_some(), &hint)),
-        ControlKind::Button => {
-            let rect = Rect::from_center_size(face.center(), vec2(64.0, 30.0));
-            let on = at >= 0.5;
-            let resp = widgets::hit(app, ui, &id, rect, Sense::click(), &hint);
-            widgets::button_face(ui.painter(), rect, &resp, t::RACK_BUTTON(), on);
-            ui.painter().text(rect.center(), Align2::CENTER_CENTER, if on { "On" } else { "Off" }, font(12.0), if on { t::TEXT_DARK() } else { t::TEXT() });
-            widgets::access(app, ui, resp.id, |node| {
-                node.set_role(Role::Switch);
-                node.set_toggled(on.into());
-            });
-            if resp.clicked() && linked.is_some() {
-                app.exec("surface.move", json!({"control": n, "value": if on { 0.0 } else { 1.0 }}));
-            }
-            Some(resp)
-        }
-    };
-
-    let (name, target) = text.split_top_bottom_at_fraction(0.5);
-    let p = ui.painter();
-    p.with_clip_rect(name).text(name.center(), Align2::CENTER_CENTER, &control.name, font(12.0), t::TEXT());
-    let (moves, color) = linked.map_or(("Not linked".to_string(), t::TEXT_DIM()), |target| (target, t::ACCENT()));
-    p.with_clip_rect(target).text(target.center(), Align2::CENTER_CENTER, moves, font(10.0), color);
-
-    if let Some(resp) = resp {
-        if matches!(control.kind, ControlKind::Knob | ControlKind::Slider) {
-            widgets::access(app, ui, resp.id, |node| {
-                if let Some(intervals) = steps(&app.session, control) {
-                    // Slider values are percentages. One increment moves to the next choice.
-                    node.set_numeric_value_step(100.0 / intervals as f64);
-                }
-            });
-        }
-        menu(app, &resp, n, control);
-    }
-}
-
-/// The slider of control `n`, standing up: the bottom of its slot is the bottom of the parameter's range.
-fn slider(app: &mut LoopcraftApp, ui: &Ui, n: usize, rect: Rect, at: f32, linked: bool, hint: &str) -> egui::Response {
-    let id = format!("surface.{n}");
-    let resp = widgets::hit(app, ui, &id, rect, Sense::click_and_drag(), hint);
-    let p = ui.painter();
-    let travel = rect.shrink2(vec2(0.0, 6.0));
-    widgets::sunken(p, Rect::from_center_size(rect.center(), vec2(4.0, travel.height())), 2.0, t::INSET_DARK());
-    let y = travel.bottom() - travel.height() * at.clamp(0.0, 1.0);
-    p.line_segment([pos2(rect.center().x, travel.bottom()), pos2(rect.center().x, y)], t::line(if linked { t::ACCENT() } else { t::TEXT_DIM() }));
-    let cap = Rect::from_center_size(pos2(rect.center().x, y), vec2(rect.width() - 4.0, 10.0));
-    widgets::raised(p, cap, 2.0, widgets::tint(t::FADER_CAP(), 0.3 * widgets::hover(p, &resp)), false);
-    widgets::access(app, ui, resp.id, |node| focus::slider(node, at, None));
-    let new = if let Some(nudge) = app.focus.nudge(ui, &resp) {
-        Some(nudged(nudge, at, app.session.project.surface.get(n).and_then(|control| steps(&app.session, control))))
-    } else {
-        resp.interact_pointer_pos().filter(|_| resp.dragged() || resp.clicked()).map(|ptr| (travel.bottom() - ptr.y) / travel.height().max(1.0))
-    };
-    if let Some(to) = new.filter(|_| linked) {
-        // A drag is one undo step; each click in the slot, and each key, is a step of its own.
-        let mut params = json!({"control": n, "value": to.clamp(0.0, 1.0)});
-        if resp.dragged() {
-            params["drag"] = json!(app.drag_key(&id));
-        }
-        app.exec("surface.move", params);
-    }
-    resp
-}
-
-/// Where a key (or assistive technology) puts a control that stands at `at`: on a parameter of
-/// `steps` choices an arrow goes to the next choice that way, where its small step would round back
-/// to the one it is on.
-fn nudged(nudge: focus::Nudge, at: f32, steps: Option<usize>) -> f32 {
-    let to = nudge.of(at, at);
-    match (nudge, steps) {
-        (focus::Nudge::By(_), Some(steps)) if to != at => (at + (to - at).signum() / steps as f32).clamp(0.0, 1.0),
-        _ => to,
-    }
-}
-
-/// The right-click menu of control `n`.
-fn menu(app: &mut LoopcraftApp, resp: &egui::Response, n: usize, control: &SurfaceControl) {
-    let menu = format!("surface.{n}.menu");
-    let tweaked = app.session.controllers.last_tweaked.as_ref().map(|tweak| tweak.label.clone());
-    let mut picked: Option<(&str, serde_json::Value)> = None;
-    let mut rename = false;
-    resp.context_menu(|ui| {
-        let link = tweaked.as_ref().map_or_else(|| "Link to last tweaked parameter".to_string(), |label| format!("Link to {label}"));
-        if widgets::menu_item(app, ui, &menu, "link", &link, tweaked.is_some()) {
-            picked = Some(("surface.link", json!({"control": n})));
-        }
-        if widgets::menu_item(app, ui, &menu, "unlink", "Unlink", control.target.is_some()) {
-            picked = Some(("surface.unlink", json!({"control": n})));
-        }
-        ui.separator();
-        rename = widgets::menu_item(app, ui, &menu, "rename", "Rename…", true);
-        for (kind, item) in [("knob", ControlKind::Knob), ("slider", ControlKind::Slider), ("button", ControlKind::Button)] {
-            let label = format!("Make it a {}", kind_name(item).to_lowercase());
-            if widgets::menu_item(app, ui, &menu, kind, &label, control.kind != item) {
-                picked = Some(("surface.set", json!({"control": n, "kind": kind})));
-            }
-        }
-        ui.separator();
-        if widgets::menu_item(app, ui, &menu, "remove", "Remove", true) {
-            picked = Some(("surface.remove", json!({"control": n})));
         }
     });
-    if rename {
-        app.ask("Rename control", &control.name, "surface.set", json!({"control": n}));
+    let session = &app.session;
+    if session.project.surface.is_empty() {
+        Text::new("Add a control, then right-click it to link it to the last parameter you tweaked").shade(Shade::Muted).show(ui);
+    } else {
+        let tweaked = session.controllers.last_tweaked.as_ref().map(|tweak| tweak.label.clone());
+        let grid = Grid::of_columns(vec![ColumnWidth::Content; COLUMNS]).fit(GridFit::Fixed).cells(CellAlign::Top).label("Controls");
+        let mut cells = Asked::default();
+        let _ = grid.show(ui, |ui, _| {
+            cells = Asked::default();
+            for (n, control) in session.project.surface.iter().enumerate() {
+                let one = cell(ui, session, tweaked.as_deref(), n, control);
+                cells.runs.extend(one.runs);
+                cells.rename = one.rename.or(cells.rename);
+            }
+        });
+        asked.runs.extend(cells.runs);
+        asked.rename = cells.rename;
     }
-    if let Some((command, params)) = picked {
+    if let Some(n) = asked.rename {
+        let name = app.session.project.surface.get(n).map(|control| control.name.clone()).unwrap_or_default();
+        app.ask("Rename control", &name, "surface.set", json!({"control": n}));
+    }
+    for (command, params) in asked.runs {
         app.exec(command, params);
     }
 }
 
+/// One control (`surface.<n>`): its face, what it is called and what it moves, and its right-click
+/// menu (`surface.<n>.menu`). Unlinked, it moves nothing.
+fn cell(ui: &mut Ui, session: &Session, tweaked: Option<&str>, n: usize, control: &SurfaceControl) -> Asked {
+    let key = format!("surface.{n}");
+    let linked = linked_name(session, control);
+    let at = f64::from(level(session, control));
+    let hint = match &linked {
+        Some(target) => format!("{}: moves {target}. Right-click to link, rename or remove", control.name),
+        None => format!("{}: linked to nothing. Tweak a parameter, then right-click this and link it", control.name),
+    };
+    // A key goes a choice at a time on a parameter of choices: a choice is the step.
+    let choices = steps(session, control);
+    let step = choices.map_or(SMOOTH_STEP, |intervals| 1.0 / intervals.max(1) as f64);
+    let mut asked = Asked::default();
+    let _ = Stack::new().gap(Gap::Tight).show(ui, |ui, _| {
+        asked = Asked::default();
+        let moved = |events: &EditEvents<f64>| -> Vec<(&'static str, Value)> {
+            if linked.is_none() {
+                return Vec::new();
+            }
+            // A drag is one undo step; each click and each key is a step of its own.
+            let moves = gesture::steps(events, &key).into_iter().map(|(value, drag)| {
+                let mut params = json!({"control": n, "value": value.clamp(0.0, 1.0)});
+                if let Some(drag) = drag {
+                    params["drag"] = json!(drag);
+                }
+                ("surface.move", params)
+            });
+            moves.collect()
+        };
+        let percent = format!("{:.0}%", at * 100.0);
+        let response: Response = match control.kind {
+            ControlKind::Knob => {
+                let out = AngleDial::new(Bind::given(at))
+                    .label(control.name.clone())
+                    .range(0.0..=1.0)
+                    .step(step)
+                    .shift_fine_arrows(choices.is_none())
+                    .drag(DialDrag::Relative)
+                    .sweep(135.0)
+                    .fill(DialFill::FromStart)
+                    .value_text(percent)
+                    .automation_key(key.clone())
+                    .tooltip(hint.clone())
+                    .show(ui);
+                asked.runs = moved(&out.events);
+                out.response
+            }
+            ControlKind::Slider => {
+                let slider = Slider::new(Bind::given(at), 0.0..=1.0);
+                // Fine key turns on a smooth control can land between the pointer's stops.
+                let slider = if choices.is_some() { slider.step(step) } else { slider.pointer_model_step(step).shift_fine_arrows(true) };
+                let out = slider
+                    .label(control.name.clone())
+                    .axis(Axis::Y)
+                    .thumb(SliderThumb::Cap)
+                    .value_text(percent)
+                    .automation_key(key.clone())
+                    .tooltip(hint.clone())
+                    .show(ui);
+                asked.runs = moved(&out.events);
+                out.response
+            }
+            ControlKind::Button => {
+                let was = at >= 0.5;
+                let mut on = was;
+                let out = ToggleButton::new(control.name.clone(), Bind::bound(&mut on))
+                    .painted(if was { "On" } else { "Off" })
+                    .automation_key(key.clone())
+                    .tooltip(hint.clone())
+                    .show(ui);
+                if on != was && linked.is_some() {
+                    asked.runs.push(("surface.move", json!({"control": n, "value": if on { 1.0 } else { 0.0 }})));
+                }
+                out.edit.response
+            }
+        };
+        Text::new(control.name.clone()).show(ui);
+        match &linked {
+            Some(target) => Text::new(target.clone()).tone(Tone::Accent).show(ui),
+            None => Text::new("Not linked").shade(Shade::Muted).show(ui),
+        };
+        let menu = format!("{key}.menu");
+        let picked = Menu::context(control.name.clone(), &response)
+            .automation_key(menu.clone())
+            .show(ui, |ui, _| control_menu(ui, tweaked, &menu, n, control))
+            .inner
+            .flatten();
+        match picked {
+            Some(Pick::Run(command, params)) => asked.runs.push((command, params)),
+            Some(Pick::Rename) => asked.rename = Some(n),
+            None => {}
+        }
+    });
+    asked
+}
+
+/// What a control's menu picked.
+enum Pick {
+    Run(&'static str, Value),
+    Rename,
+}
+
+/// The rows of control `n`'s menu `menu`: link to the last tweaked parameter (named), unlink,
+/// rename, the other kinds it can be made, and remove.
+fn control_menu(ui: &mut Ui, tweaked: Option<&str>, menu: &str, n: usize, control: &SurfaceControl) -> Option<Pick> {
+    let item =
+        |ui: &mut Ui, key: &str, label: String, enabled: bool| MenuItem::new(label).enabled(enabled).automation_key(format!("{menu}.{key}")).show(ui).ran;
+    let mut picked = None;
+    let link = tweaked.map_or_else(|| "Link to last tweaked parameter".to_string(), |label| format!("Link to {label}"));
+    if item(ui, "link", link, tweaked.is_some()) {
+        picked = Some(Pick::Run("surface.link", json!({"control": n})));
+    }
+    if item(ui, "unlink", "Unlink".to_string(), control.target.is_some()) {
+        picked = Some(Pick::Run("surface.unlink", json!({"control": n})));
+    }
+    let _ = Divider::horizontal().show(ui);
+    if item(ui, "rename", "Rename…".to_string(), true) {
+        picked = Some(Pick::Rename);
+    }
+    for (kind, made) in [("knob", ControlKind::Knob), ("slider", ControlKind::Slider), ("button", ControlKind::Button)] {
+        let label = format!("Make it a {}", kind_name(made).to_lowercase());
+        if item(ui, kind, label, control.kind != made) {
+            picked = Some(Pick::Run("surface.set", json!({"control": n, "kind": kind})));
+        }
+    }
+    let _ = Divider::horizontal().show(ui);
+    if item(ui, "remove", "Remove".to_string(), true) {
+        picked = Some(Pick::Run("surface.remove", json!({"control": n})));
+    }
+    picked
+}
+
 #[cfg(test)]
 mod tests {
-    use loopcraft_engine::Session;
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use loopcraft_project::{PluginKind, Target, drum};
 
     use super::*;
-
-    type Harness<'a> = egui_kittest::Harness<'a, LoopcraftApp>;
-
-    fn place(h: &Harness<'_>, id: &str) -> Rect {
-        h.state().widgets.iter().rev().find(|(w, _)| w == id).unwrap_or_else(|| panic!("no control '{id}' on screen")).1
-    }
-
-    /// A click that is whole within one frame: the harness's frames are long, and a slow press is no click.
-    fn click_at(h: &mut Harness<'_>, at: egui::Pos2, button: egui::PointerButton) {
-        h.event(egui::Event::PointerMoved(at));
-        for pressed in [true, false] {
-            h.event(egui::Event::PointerButton { pos: at, button, pressed, modifiers: egui::Modifiers::NONE });
-        }
-        h.run_steps(3);
-    }
-
-    fn click(h: &mut Harness<'_>, id: &str, button: egui::PointerButton) {
-        let at = place(h, id).center();
-        click_at(h, at, button);
-    }
+    use crate::rig::Rig;
 
     /// The app with the Control creator open.
-    fn window() -> Harness<'static> {
+    fn rig() -> Rig {
         let mut session = Session::default();
         session.view.browser = false;
-        let mut h = Harness::builder().with_size(vec2(1400.0, 860.0)).build_eframe(|_| LoopcraftApp::new(session));
-        h.run_steps(3);
-        h.state_mut().invoke("tools.controlCreator");
-        h.run_steps(3);
-        h
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        rig.run("tools.controlCreator", json!({}));
+        rig
     }
 
+    fn secondary(rig: &mut Rig, key: &str) {
+        let at = rig.rect(key).center();
+        rig.click_at(at, json!({"button": "secondary"}));
+    }
+
+    /// Guards building a surface in the window: the row adds each kind; an unlinked control moves
+    /// nothing and says nothing went wrong; the menu links a control to the last tweaked parameter,
+    /// which a click in a slider's slot then moves, each click an undo step of its own; a button
+    /// links to an effect's switch and switches it; the menu removes a control.
     #[test]
     fn controls_are_built_linked_and_moved_in_the_window() {
-        let mut h = window();
-
-        // Added from the strip, one of each kind.
-        for id in ["surface.addKnob", "surface.addSlider", "surface.addButton"] {
-            click(&mut h, id, egui::PointerButton::Primary);
+        let mut rig = rig();
+        for key in ["surface.addKnob", "surface.addSlider", "surface.addButton"] {
+            rig.click(key);
         }
-        let kinds: Vec<_> = h.state().session.project.surface.iter().map(|c| c.kind).collect();
+        let kinds: Vec<_> = rig.app().session.project.surface.iter().map(|c| c.kind).collect();
         assert_eq!(kinds, [ControlKind::Knob, ControlKind::Slider, ControlKind::Button]);
 
         // Unlinked, a slider moves nothing and says nothing went wrong.
-        click(&mut h, "surface.1", egui::PointerButton::Primary);
-        assert!(h.state().status.is_empty(), "{}", h.state().status);
+        rig.click("surface.1");
+        assert!(rig.app().status.is_empty(), "{}", rig.app().status);
 
         // Its menu links it to the last tweaked parameter; a click in its slot moves that.
-        h.state_mut().exec("mixer.set", json!({"insert": 4, "volume": 0.2}));
-        h.run_steps(2);
-        click(&mut h, "surface.1", egui::PointerButton::Secondary);
-        click(&mut h, "surface.1.menu.link", egui::PointerButton::Primary);
-        assert_eq!(h.state().session.project.surface[1].target, Some(Target::InsertVolume { insert: 4 }));
-        let slot = place(&h, "surface.1");
-        click_at(&mut h, slot.center_top() + vec2(0.0, 2.0), egui::PointerButton::Primary);
-        let first = h.state().session.project.mixer[4].volume;
+        rig.run("mixer.set", json!({"insert": 4, "volume": 0.2}));
+        secondary(&mut rig, "surface.1");
+        rig.click("surface.1.menu.link");
+        assert_eq!(rig.app().session.project.surface[1].target, Some(Target::InsertVolume { insert: 4 }));
+        let slot = rig.rect("surface.1");
+        rig.click_at(slot.center_top() + vec2(0.0, 2.0), json!({}));
+        let first = rig.app().session.project.mixer[4].volume;
         assert!(first > 1.0, "near the top of the slot: above unity");
         // Each click is an undo step of its own.
-        click_at(&mut h, slot.center(), egui::PointerButton::Primary);
-        assert!(h.state().session.project.mixer[4].volume < first);
-        h.state_mut().exec("edit.undo", json!({}));
-        assert_eq!(h.state().session.project.mixer[4].volume, first, "undo goes back to the first click");
+        rig.click_at(slot.center(), json!({}));
+        assert!(rig.app().session.project.mixer[4].volume < first);
+        rig.run("edit.undo", json!({}));
+        assert_eq!(rig.app().session.project.mixer[4].volume, first, "undo goes back to the first click");
 
         // A button links to an effect's switch flicked in the mixer, and switches it.
-        h.state_mut().exec("mixer.select", json!({"insert": 1}));
-        h.state_mut().exec("mixer.addEffect", json!({"insert": 1, "kind": "reverb"}));
-        h.state_mut().plugin_windows.clear();
-        h.run_steps(3);
-        click(&mut h, "mixer.slot0.enabled", egui::PointerButton::Primary);
-        let fx = |h: &Harness<'_>| h.state().session.project.mixer[1].effects[0].enabled;
-        assert!(!fx(&h), "the mixer's switch put it off");
-        click(&mut h, "surface.2", egui::PointerButton::Secondary);
-        click(&mut h, "surface.2.menu.link", egui::PointerButton::Primary);
-        assert_eq!(h.state().session.project.surface[2].target, Some(Target::EffectEnabled { insert: 1, slot: 0 }));
-        click(&mut h, "surface.2", egui::PointerButton::Primary);
-        assert!(fx(&h));
-        click(&mut h, "surface.2", egui::PointerButton::Primary);
-        assert!(!fx(&h));
+        rig.run("mixer.select", json!({"insert": 1}));
+        rig.run("mixer.addEffect", json!({"insert": 1, "kind": "reverb"}));
+        rig.h.state_mut().plugin_windows.clear();
+        rig.frames(3);
+        rig.click("mixer.slot0.enabled");
+        let fx = |rig: &Rig| rig.app().session.project.mixer[1].effects[0].enabled;
+        assert!(!fx(&rig), "the mixer's switch put it off");
+        secondary(&mut rig, "surface.2");
+        rig.click("surface.2.menu.link");
+        assert_eq!(rig.app().session.project.surface[2].target, Some(Target::EffectEnabled { insert: 1, slot: 0 }));
+        rig.click("surface.2");
+        assert!(fx(&rig));
+        rig.click("surface.2");
+        assert!(!fx(&rig));
 
         // Removed from its menu.
-        click(&mut h, "surface.0", egui::PointerButton::Secondary);
-        click(&mut h, "surface.0.menu.remove", egui::PointerButton::Primary);
-        assert_eq!(h.state().session.project.surface.len(), 2);
+        secondary(&mut rig, "surface.0");
+        rig.click("surface.0.menu.remove");
+        assert_eq!(rig.app().session.project.surface.len(), 2);
     }
 
     #[test]
-    fn keys_step_a_knob_and_a_slider_through_choices_one_undo_step_a_press() {
-        let mut h = window();
-        let kind = |channel| json!({"type": "channel-param", "channel": channel, "param": drum::KIND});
-        h.state_mut().exec("surface.add", json!({"target": kind(1)}));
-        h.state_mut().exec("surface.add", json!({"kind": "slider", "target": kind(4)}));
-        h.state_mut().exec("surface.add", json!({"target": {"type": "channel-volume", "channel": 3}}));
-        h.run_steps(3);
-        let press = |h: &mut Harness<'_>, id: &str, key: egui::Key, times: usize| {
-            // The control takes the keyboard, as Tab brings it there.
-            h.ctx.memory_mut(|m| m.request_focus(egui::Id::unique(id)));
-            h.run_steps(2);
-            for _ in 0..times {
-                h.key_press(key);
-                h.run_steps(2);
-            }
-        };
-        let choice = |h: &Harness<'_>, at: usize| h.state().session.project.channels[at].plugin.get(drum::KIND);
-
-        // A press is a choice: the knob goes from Kick up two, the slider from Snare (the fourth row) down one.
-        let snare = choice(&h, 3);
-        press(&mut h, "surface.0", egui::Key::ArrowUp, 2);
-        assert_eq!(choice(&h, 0), 2.0);
-        press(&mut h, "surface.1", egui::Key::ArrowDown, 1);
-        assert_eq!(choice(&h, 3), snare - 1.0);
-
-        // On a parameter that goes smoothly, each press is an undo step of its own.
-        let volume = |h: &Harness<'_>| h.state().session.project.channels[2].volume;
-        let was = volume(&h);
-        press(&mut h, "surface.2", egui::Key::ArrowUp, 1);
-        let first = volume(&h);
-        press(&mut h, "surface.2", egui::Key::ArrowUp, 1);
-        assert!(volume(&h) > first && first > was, "{was} {first} {}", volume(&h));
-        h.state_mut().exec("edit.undo", json!({}));
-        assert_eq!(volume(&h), first, "undo goes back to the first press");
+    fn smooth_surface_knobs_and_sliders_take_fine_shift_and_large_command_steps() {
+        for kind in ["knob", "slider"] {
+            let mut rig = rig();
+            rig.run("channel.set", json!({"channel": 0, "volume": 0.5}));
+            rig.run("surface.add", json!({"kind": kind, "target": {"type": "channel-volume", "channel": 1}}));
+            rig.send("ui.focus", json!({"id": "surface.0"}));
+            let volume = |rig: &Rig| rig.app().session.project.channels[0].volume;
+            let start = volume(&rig);
+            rig.key("ArrowUp");
+            let plain = volume(&rig);
+            rig.send("ui.key", json!({"key": "ArrowUp", "shift": true}));
+            let fine = volume(&rig);
+            rig.send("ui.key", json!({"key": "ArrowUp", "ctrl": true}));
+            let large = volume(&rig);
+            assert!(fine > plain && fine - plain < plain - start && large - fine > plain - start, "{kind}");
+            assert_eq!(rig.focused().as_deref(), Some("surface.0"));
+            rig.run("edit.undo", json!({}));
+            assert_eq!(volume(&rig), fine, "one undo returns to the fine adjustment on the {kind}");
+        }
     }
 
+    /// Guards the keys on a parameter of choices going a choice a press (a knob up two from Kick, a
+    /// slider down one from the fourth row's Snare), and each press on a smooth one being an undo
+    /// step of its own.
+    #[test]
+    fn keys_step_a_knob_and_a_slider_through_choices_one_undo_step_a_press() {
+        let mut rig = rig();
+        let kind = |channel| json!({"type": "channel-param", "channel": channel, "param": drum::KIND});
+        rig.run("surface.add", json!({"target": kind(1)}));
+        rig.run("surface.add", json!({"kind": "slider", "target": kind(4)}));
+        rig.run("surface.add", json!({"target": {"type": "channel-volume", "channel": 3}}));
+        let press = |rig: &mut Rig, key: &str, name: &str, times: usize| {
+            // The control takes the keyboard, as Tab brings it there.
+            rig.send("ui.focus", json!({"id": key}));
+            for _ in 0..times {
+                rig.key(name);
+            }
+        };
+        let choice = |rig: &Rig, at: usize| rig.app().session.project.channels[at].plugin.get(drum::KIND);
+
+        let snare = choice(&rig, 3);
+        press(&mut rig, "surface.0", "ArrowUp", 2);
+        assert_eq!(choice(&rig, 0), 2.0);
+        press(&mut rig, "surface.1", "ArrowDown", 1);
+        assert_eq!(choice(&rig, 3), snare - 1.0);
+
+        // On a parameter that goes smoothly, each press is an undo step of its own.
+        let volume = |rig: &Rig| rig.app().session.project.channels[2].volume;
+        let was = volume(&rig);
+        press(&mut rig, "surface.2", "ArrowUp", 1);
+        let first = volume(&rig);
+        press(&mut rig, "surface.2", "ArrowUp", 1);
+        assert!(volume(&rig) > first && first > was, "{was} {first} {}", volume(&rig));
+        rig.run("edit.undo", json!({}));
+        assert_eq!(volume(&rig), first, "undo goes back to the first press");
+    }
+
+    /// Guards the step assistive technology is told: a choice of the parameter, an effect's switch
+    /// the whole travel, a smooth parameter a smaller step than either; and the step told is the one
+    /// an Increment or a Decrement makes.
     #[test]
     fn assistive_technology_is_told_a_choice_is_the_step_and_takes_it() {
         use egui::accesskit::{Action, ActionRequest};
-        use egui_kittest::kittest::{NodeT, Queryable};
 
-        let mut rig = crate::rig::Rig::with(Session::default(), 1.0 / 60.0);
-        rig.run("tools.controlCreator", json!({}));
+        let mut rig = rig();
         rig.run("mixer.addEffect", json!({"insert": 1, "kind": "reverb"}));
         let kind = json!({"type": "channel-param", "channel": 1, "param": drum::KIND});
         rig.run("surface.add", json!({"name": "Choice knob", "target": kind}));
@@ -360,15 +381,12 @@ mod tests {
         rig.frames(4);
         let choices = steps(&rig.app().session, &rig.app().session.project.surface[0]).unwrap_or_default();
         assert!(choices > 1, "the drum's kind is a choice of {choices}");
-        let step = |rig: &crate::rig::Rig, name: &str| rig.h.get_by_role_and_label(Role::Slider, name).accesskit_node().numeric_value_step();
+        let step = |rig: &Rig, name: &str| rig.h.get_by_role_and_label(Role::Slider, name).accesskit_node().numeric_value_step().unwrap_or_default();
 
-        // A choice of the parameter is the step, an effect's switch the whole travel; a smooth one keeps the small step.
-        assert_eq!(step(&rig, "Choice knob"), Some(100.0 / choices as f64));
-        assert_eq!(step(&rig, "Switch slider"), Some(100.0));
-        assert!(step(&rig, "Smooth knob").is_some_and(|small| small < 100.0 / choices as f64));
+        let (choice, switch, smooth) = (step(&rig, "Choice knob"), step(&rig, "Switch slider"), step(&rig, "Smooth knob"));
+        assert!(switch > choice && choice > smooth && smooth > 0.0, "switch {switch}, choice {choice}, smooth {smooth}");
 
-        // And the step it is told is the one it makes.
-        let act = |rig: &mut crate::rig::Rig, name: &str, action: Action| {
+        let act = |rig: &mut Rig, name: &str, action: Action| {
             let (target_node, target_tree) = rig.h.get_by_role_and_label(Role::Slider, name).accesskit_node().locate();
             rig.h.event(egui::Event::AccessKitActionRequest(ActionRequest { action, target_node, target_tree, data: None }));
             rig.frames(3);
@@ -380,26 +398,28 @@ mod tests {
         assert!(!rig.app().session.project.mixer[1].effects[0].enabled);
     }
 
+    /// Guards a slow drag over a parameter of choices: moves each far smaller than half a choice,
+    /// the length of the knob's travel in all, take it the whole way round, as one undo step.
     #[test]
     fn a_slow_drag_steps_a_knob_through_a_parameter_of_choices() {
-        let mut h = window();
-        h.state_mut().exec("surface.add", json!({"target": {"type": "channel-param", "channel": 1, "param": drum::KIND}}));
-        h.run_steps(3);
-        let kind = |h: &Harness<'_>| h.state().session.project.channels[0].plugin.get(drum::KIND);
-        assert_eq!(kind(&h), 0.0);
-        // Moves far smaller than half a choice each, the length of the knob's travel in all.
-        let mut at = place(&h, "surface.0").center();
-        h.event(egui::Event::PointerMoved(at));
-        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
-        h.run_steps(1);
+        let mut rig = rig();
+        rig.run("surface.add", json!({"target": {"type": "channel-param", "channel": 1, "param": drum::KIND}}));
+        let kind = |rig: &Rig| rig.app().session.project.channels[0].plugin.get(drum::KIND);
+        assert_eq!(kind(&rig), 0.0);
+        let steps_before = rig.app().session.history().0.len();
+        let mut at = rig.rect("surface.0").center();
+        let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        rig.h.event(egui::Event::PointerMoved(at));
+        rig.h.event(button(at, true));
+        rig.frames(1);
         for _ in 0..50 {
             at.y -= 3.0;
-            h.event(egui::Event::PointerMoved(at));
-            h.run_steps(1);
+            rig.h.event(egui::Event::PointerMoved(at));
+            rig.frames(1);
         }
-        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
-        h.run_steps(2);
-        assert_eq!(kind(&h), PluginKind::DrumSynth.params()[drum::KIND].max, "the knob went the whole way round");
-        assert_eq!(h.state().session.history().0.len(), 2, "adding it, and the one drag");
+        rig.h.event(button(at, false));
+        rig.frames(2);
+        assert_eq!(kind(&rig), PluginKind::DrumSynth.params()[drum::KIND].max, "the knob went the whole way round");
+        assert_eq!(rig.app().session.history().0.len(), steps_before + 1, "the one drag");
     }
 }

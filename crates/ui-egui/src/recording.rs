@@ -74,11 +74,17 @@ pub(crate) struct State {
     /// at another rate does not change it.
     pub longest: f64,
     pub lap: Option<(u32, u32)>,
+    /// `lap` is the whole song (no loop region or marker): with Loop record turned off before
+    /// Stop, the take is kept whole rather than cut to its first pass.
+    pub whole: bool,
     /// The measurement in progress listens until then, then looks for its sweep in what was heard
     /// on a thread of its own (a cross-correlation of a second of sound is a hitch where it is
     /// drawn); and what the last one found, in seconds.
     pub measuring: Option<f64>,
     pub analysis: Option<std::thread::JoinHandle<Result<f64, String>>>,
+    /// The frame that started the analysis, and the frame now (passes a frame reruns share one).
+    analysing_since: u64,
+    pub frame: u64,
     pub measured: Option<Result<f64, String>>,
 }
 
@@ -115,11 +121,17 @@ impl LoopcraftApp {
         let take = Take {
             compensation: (late * f64::from(rate)).round() as i64,
             punch: prefs.punch.then(|| self.session.view.arrange.time.or_else(|| self.session.looped(pos))).flatten(),
-            lap: self.rec.lap,
+            lap: self.rec.lap.filter(|_| prefs.loop_record || !self.rec.whole),
             stack: prefs.loop_record,
             rate: self.session.with_renderer(|r| r.sample_rate()) as u32,
         };
-        (start as u32, take)
+        // Starting on (or rounding up to) the end of a lap: the song has wrapped, so the first
+        // retained frame is at the next lap's start.
+        let clip_start = match take.lap {
+            Some((from, to)) if start == f64::from(to) => from,
+            _ => start as u32,
+        };
+        (clip_start, take)
     }
 
     /// Once a frame: the input's level, the clip light, the take that has run its longest, and
@@ -212,11 +224,12 @@ impl LoopcraftApp {
     /// the chosen input channel heard, on a thread of its own, and what it finds is taken up in
     /// a frame after.
     fn end_measurement(&mut self) {
-        if self.rec.analysis.as_ref().is_some_and(std::thread::JoinHandle::is_finished) {
+        // Taken up in a frame after the one that started it: a pass the frame reruns is the same frame.
+        if self.rec.analysis.as_ref().is_some_and(std::thread::JoinHandle::is_finished) && self.rec.frame > self.rec.analysing_since {
             let done = self.rec.analysis.take().map(|job| job.join().unwrap_or_else(|_| Err("The measurement failed".into())));
             self.rec.measured = done;
         }
-        if !self.rec.measuring.is_some_and(|until| self.now >= until) {
+        if !self.rec.measuring.is_some_and(|until| self.now >= until) || self.recorder.as_ref().is_some_and(|input| !input.measurement_ready()) {
             return;
         }
         self.rec.measuring = None;
@@ -236,7 +249,7 @@ impl LoopcraftApp {
             })
         };
         match std::thread::Builder::new().name("lc-round-trip".into()).spawn(find) {
-            Ok(job) => self.rec.analysis = Some(job),
+            Ok(job) => (self.rec.analysis, self.rec.analysing_since) = (Some(job), self.rec.frame),
             Err(e) => self.rec.measured = Some(Err(format!("The measurement could not run: {e}"))),
         }
     }
@@ -354,7 +367,11 @@ mod tests {
         let input = Input::default();
         input.0.borrow_mut().heard.sample_rate = RATE;
         let (host, output) = (input.clone(), Output(input.clone()));
-        let mut rig = Rig::hosted(session, 0.01, move |app| app.with_audio_recorder(Box::new(host)).with_audio_settings(Box::new(output)));
+        let mut rig = Rig::hosted(session, 0.01, move |mut app| {
+            app.attach_audio_recorder(Box::new(host));
+            app.attach_audio_settings(Box::new(output));
+            app
+        });
         rig.run("transport.tempo", json!({"bpm": 120}));
         rig.run("transport.mode", json!({"mode": "song"}));
         (rig, input, dir)
@@ -362,21 +379,28 @@ mod tests {
 
     #[test]
     fn tempo_menu_explains_when_half_speed_is_suspended() {
-        use egui::accesskit::Role;
-        use egui_kittest::kittest::Queryable;
+        use egui::accesskit::{Role, Toggled};
+        use egui_kittest::kittest::{NodeT, Queryable};
 
-        let (mut rig, _, _) = rig("half-speed-menu");
+        let (mut rig, _, dir) = rig("half-speed-menu");
+        let checked = |rig: &Rig, label: &str| {
+            let entry = rig.h.get_by_role_and_label(Role::MenuItemCheckBox, label);
+            assert_eq!(entry.accesskit_node().toggled(), Some(Toggled::True));
+        };
         rig.run("options.recordAudio", json!({"on": true}));
         rig.click("transport.record");
         let tempo = rig.rect("transport.tempo").center();
         rig.pick(tempo, "transport.tempo.menu", "halfSpeed");
+        assert!(rig.h.query_by_role_and_label(Role::Menu, "Edit").is_none(), "the field must not leave a second menu open");
         rig.click_at(tempo, json!({"button": "secondary"}));
-        rig.h.get_by_role_and_label(Role::MenuItem, "Half speed (suspended while audio recording is armed)");
+        checked(&rig, "Half speed (suspended while audio recording is armed)");
         rig.key("Escape");
         rig.click("transport.record");
         rig.click_at(tempo, json!({"button": "secondary"}));
-        rig.h.get_by_role_and_label(Role::MenuItem, "Half speed");
+        checked(&rig, "Half speed");
         assert!(rig.app().session.with_renderer(|r| r.half_speed()));
+        drop(rig);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Silence at `rate` with a click `at` frames in, on the channel `on` of `of`.
@@ -387,9 +411,10 @@ mod tests {
     }
 
     /// One take: Record and Play from `from`, `secs` of song, Stop. What the input "heard" is `heard`.
-    fn record(rig: &mut Rig, input: &Input, from: u32, secs: f64, heard: AudioBuffer) {
+    fn record(rig: &mut Rig, input: &Input, from: impl Into<f64>, secs: f64, heard: AudioBuffer) {
         input.0.borrow_mut().heard = heard;
-        rig.run("transport.seek", json!({"tick": from}));
+        let tick: f64 = from.into();
+        rig.run("transport.seek", json!({"tick": tick}));
         rig.run("tools.recordAudio", json!({}));
         rig.send("harness.advance", json!({"seconds": secs}));
         rig.run("transport.stop", json!({}));
@@ -483,7 +508,7 @@ mod tests {
         assert_eq!(stacked, [(96, 2, true, true), (96, 2, true, true), (96, 2, true, true), (96, 2, false, true)]);
         // The clip menu of the one on top makes the next take the one that plays (round to the
         // first), and lets the others go.
-        let (top, fourth) = (format!("playlist.clip{}", clips + 3), project.clips[clips + 3].source.clone());
+        let (top, fourth) = (format!("playlist.clip.{}", clips + 3), project.clips[clips + 3].source.clone());
         rig.run("playlist.zoomSelection", json!({"clips": [clips + 3]}));
         rig.click(&format!("{top}.menu"));
         rig.click("playlist.menu.nextTake");
@@ -497,6 +522,102 @@ mod tests {
         // The light goes out where it went on.
         rig.click("playlist.track2.arm");
         assert_eq!(rig.app().session.view.arrange.armed, None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loop_recording_over_the_whole_song_makes_a_take_of_each_pass() {
+        let (mut rig, input, dir) = rig("whole-song");
+        // Five seconds once the round trip is cut, each frame saying which it is.
+        let late = (OUT + IN) as usize;
+        let heard = |trim: usize| AudioBuffer {
+            sample_rate: RATE,
+            channels: vec![(0..trim + 5 * RATE as usize).map(|n| n.saturating_sub(trim) as f32 / 1e6).collect()],
+        };
+        // No End marker: the armed song plays on, and the take is one.
+        record(&mut rig, &input, 0, 5.0, heard(late));
+        let project = rig.app().session.project.clone();
+        assert_eq!((project.clips.len(), project.clips[0].group, project.clips[0].start), (1, 0, 0));
+        rig.run("edit.undo", json!({}));
+
+        // A one-bar song (two seconds at 120 BPM) that wraps at its end: a take per pass.
+        rig.run("marker.add", json!({"tick": 384, "kind": "end"}));
+        let steps = rig.app().session.history().0.len();
+        record(&mut rig, &input, 0, 5.0, heard(late));
+        // Each take: where it starts, whether it is muted, its length and the frame it begins with.
+        let takes = |session: &Session| -> Vec<(u32, bool, usize, usize)> {
+            let of = |clip: &loopcraft_project::Clip| {
+                let loopcraft_project::ClipSource::Audio { channel } = clip.source else { panic!("not audio") };
+                let kept = session.sample(&session.project.channels.iter().find(|ch| ch.id == channel).unwrap().plugin.sample).unwrap();
+                (clip.start, clip.muted, kept.frames(), (kept.channels[0][0] * 1e6).round() as usize)
+            };
+            session.project.clips.iter().map(of).collect()
+        };
+        let two = 2 * RATE as usize;
+        let expected = [(0, true, two, 0), (0, true, two, two), (0, false, RATE as usize, 2 * two)];
+        assert_eq!(takes(&rig.app().session), expected);
+        let group = rig.app().session.project.clips[0].group;
+        assert!(group != 0 && rig.app().session.project.clips.iter().all(|clip| clip.group == group));
+        // Cycling the takes plays each pass's audio in turn.
+        rig.run("playlist.useTake", json!({"clip": 2, "step": 1}));
+        assert_eq!(takes(&rig.app().session)[2], (0, false, two, 0));
+        rig.run("playlist.useTake", json!({"clip": 2, "step": 1}));
+        assert_eq!(takes(&rig.app().session)[2], (0, false, two, two));
+        // Saved and opened again, the group and the take that plays are kept.
+        let saved = dir.join("whole.loopproj").to_string_lossy().into_owned();
+        rig.run("file.save", json!({"path": saved}));
+        let mut opened = Session::default();
+        opened.execute("file.open", &json!({"path": saved})).unwrap();
+        assert_eq!(takes(&opened), takes(&rig.app().session));
+        assert!(opened.project.clips.iter().all(|clip| clip.group == group));
+        // One undo of the recording (after the two picks) takes all three away.
+        rig.run("edit.undo", json!({}));
+        rig.run("edit.undo", json!({}));
+        assert_eq!(rig.app().session.history().0.len(), steps + 1);
+        rig.run("edit.undo", json!({}));
+        assert!(rig.app().session.project.clips.is_empty() && rig.app().session.history().0.len() == steps);
+
+        // The half tick before the wrap (125 frames) is trimmed along with the round trip.
+        record(&mut rig, &input, 383.5, 5.0, heard(late + 125));
+        assert_eq!(takes(&rig.app().session), expected);
+        let clips = &rig.app().session.project.clips;
+        assert!(clips[0].group != 0 && clips.iter().all(|clip| clip.group == clips[0].group));
+        rig.run("edit.undo", json!({}));
+        // Starting right on the End marker, the song has already wrapped: the same three takes.
+        record(&mut rig, &input, 384, 5.0, heard(late));
+        assert_eq!(takes(&rig.app().session), expected);
+        let clips = &rig.app().session.project.clips;
+        assert!(clips[0].group != 0 && clips.iter().all(|clip| clip.group == clips[0].group));
+        rig.run("edit.undo", json!({}));
+        // Started past the End marker, the song wraps before it plays: the same three takes.
+        record(&mut rig, &input, 480, 5.0, heard(late));
+        assert_eq!(takes(&rig.app().session), expected);
+        rig.run("edit.undo", json!({}));
+
+        // Loop record off keeps the whole recording as one clip, also when turned off during the take.
+        let whole = [(0, false, 5 * RATE as usize, 0)];
+        rig.run("options.loopRecord", json!({"on": false}));
+        record(&mut rig, &input, 0, 5.0, heard(late));
+        assert_eq!(takes(&rig.app().session), whole);
+        rig.run("edit.undo", json!({}));
+        rig.run("options.loopRecord", json!({"on": true}));
+        input.0.borrow_mut().heard = heard(late);
+        rig.run("transport.seek", json!({"tick": 0}));
+        rig.run("tools.recordAudio", json!({}));
+        rig.send("harness.advance", json!({"seconds": 5.0}));
+        rig.run("options.loopRecord", json!({"on": false}));
+        rig.run("transport.stop", json!({}));
+        assert_eq!(takes(&rig.app().session), whole);
+        rig.run("edit.undo", json!({}));
+
+        // A loop region still wins over the song's end: a take a pass with Loop record on, the first pass alone with it off.
+        rig.run("transport.loop", json!({"start": 0, "end": 192}));
+        record(&mut rig, &input, 0, 5.0, heard(late));
+        assert_eq!(takes(&rig.app().session), [(0, false, RATE as usize, 0)]);
+        rig.run("edit.undo", json!({}));
+        rig.run("options.loopRecord", json!({"on": true}));
+        record(&mut rig, &input, 0, 5.0, heard(late));
+        assert_eq!(rig.app().session.project.clips.len(), 5);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -530,7 +651,12 @@ mod tests {
         input.0.borrow_mut().level = 0.1;
         rig.frames(2);
         assert!(rig.app().rec.clipped && rig.app().rec.level == 0.1);
-        rig.click("settings.audio.clip");
+        let meter = rig.rect("settings.audio.level");
+        let clip = rig.rect("settings.audio.level.clip");
+        let track = rig.rect("settings.audio.monitorTrack");
+        assert!(clip.height() >= track.height() && clip.width() >= track.height(), "clear clip should be a control-sized target: {clip:?} beside {track:?}");
+        assert!(meter.contains_rect(clip) && meter.width() > clip.width() * 2.0 && !meter.intersects(track), "the level needs room beside the clip light");
+        rig.click("settings.audio.level.clip");
         assert!(!rig.app().rec.clipped);
         // Switched off from the settings, nothing is passed on any more.
         rig.click("settings.audio.monitor");
@@ -721,7 +847,8 @@ mod tests {
         let dir = sandbox("async_input_probe");
         let probes = Rc::new(RefCell::new(0));
         let ready = Rc::new(RefCell::new(None));
-        let mut app = LoopcraftApp::new(Session::default()).with_audio_recorder(Box::new(AsyncInput { probes: probes.clone(), ready: ready.clone() }));
+        let mut app = LoopcraftApp::new(Session::default());
+        app.attach_audio_recorder(Box::new(AsyncInput { probes: probes.clone(), ready: ready.clone() }));
 
         // Startup with monitoring off and settings closed never probes the capture device.
         app.follow_input();
