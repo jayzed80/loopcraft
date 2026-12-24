@@ -136,8 +136,8 @@ another SoundFont.
 The **Preset** knob selects the same instruments in file order. **Envelope** chooses between the
 file's envelope and your own. [Parameters](_generated/instruments.md#soundfont-player).
 
-The **SoundFont preset** selector on the display shows the preset playing and lists every preset of
-the file by bank and program (`000:012`) and name, under a search field that has the keyboard as
+The **SoundFont preset** selector on the display shows the preset playing and lists the presets
+the player reaches (the first 256 of the file, as the **Preset** knob does) by bank and program (`000:012`) and name, under a search field that has the keyboard as
 the list opens: type part of a name (`piano`), or a bank and program (`128:` for the drum kits of a
 General MIDI font), and the list keeps only the presets that match every word. <kbd>Up</kbd>,
 <kbd>Down</kbd>, <kbd>Page Up</kbd>, <kbd>Page Down</kbd>, <kbd>Home</kbd> and <kbd>End</kbd> walk

@@ -90,7 +90,12 @@ fn choose(s: &mut Session, p: &Value) -> Result<Value> {
     let found = if p.get("index").is_some_and(|v| !v.is_null()) {
         let n = need_index(p, "index")?;
         reachable.get(n).map(|preset| (n, preset)).ok_or_else(|| Error::NotFound(format!("preset {n} (the player reaches {})", reachable.len())))?
-    } else if let (Some(bank), Some(program)) = (num(p, "bank"), num(p, "program")) {
+    } else if p.get("bank").is_some() || p.get("program").is_some() {
+        // Both, as whole numbers, or the request is refused: never passed over for the name.
+        let whole = |key: &str| num(p, key).filter(|v| v.fract() == 0.0);
+        let (Some(bank), Some(program)) = (whole("bank"), whole("program")) else {
+            return Err(Error::BadParam("'bank' and 'program' must both be given, as whole numbers".into()));
+        };
         reachable
             .iter()
             .enumerate()
@@ -198,6 +203,11 @@ mod tests {
             json!({"name": "tuba"}),
             json!({}),
             json!({"channel": 99, "index": 0}),
+            // A bank and program that are not two numbers are refused, not passed over for the name.
+            json!({"bank": "128", "program": 0, "name": "Marimba"}),
+            json!({"bank": 0, "name": "Marimba"}),
+            json!({"program": null, "name": "Marimba"}),
+            json!({"bank": 0, "program": 12.5, "name": "Marimba"}),
         ] {
             assert!(s.execute("soundfont.preset", &bad).is_err(), "{bad}");
         }
