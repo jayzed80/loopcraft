@@ -2605,7 +2605,7 @@ impl Renderer {
         // Where the playhead wraps or jumps inside `out`, one block ends and another starts: the
         // one after reads its tempo where the playhead lands, plays at it, and hands a hosted
         // plugin a block of its own that starts there.
-        self.midi_out.call = out.len() / 2;
+        self.midi_out.begin(out.len() / 2);
         let mut rest = out;
         let mut done = 0;
         loop {

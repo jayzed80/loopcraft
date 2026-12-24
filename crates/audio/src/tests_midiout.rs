@@ -417,3 +417,23 @@ fn nothing_goes_out_while_the_midi_output_is_off() {
     r.drain_midi(|o| out.push(o.message().to_vec()));
     assert!(out.contains(&vec![0x80 | (ch % 16) as u8, 60, 0]) && out.last() == Some(&vec![0xFC]), "{out:?}");
 }
+
+/// Several render calls with no drain between them, as `harness.advance` makes: a note's end in a
+/// later call stays after its start, wherever in their calls the two fall.
+#[test]
+fn what_no_host_drains_stays_in_order_over_several_calls() {
+    let mut p = Project { tempo: 120.0, ..Project::default() };
+    let ch = p.add_channel(Channel::default()).unwrap();
+    let id = p.channels[ch].id;
+    p.patterns[0].notes.insert(id, vec![Note { key: 60, start: 3, len: 2, vel: 1.0, ..Note::default() }]);
+    let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), 48_000.0);
+    r.set_midi_out(true, false);
+    r.play();
+    for _ in 0..3 {
+        r.render(&mut vec![0.0; 2048]);
+    }
+    let mut out = Vec::new();
+    r.drain_midi_unheard(1.0, |o| out.push(o.message().to_vec()));
+    let status = (ch % 16) as u8;
+    assert_eq!(out, [vec![0x90 | status, 60, 127], vec![0x80 | status, 60, 0]]);
+}

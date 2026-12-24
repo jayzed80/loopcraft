@@ -23,8 +23,8 @@ const MAX_HELD: usize = 256;
 /// Room kept free in the list for the note offs of the notes that sound.
 const SPARE: usize = 16;
 
-/// One message for the MIDI output, `at` frames into the render call it came from (between calls,
-/// at 0 of the next one): status byte first, `len` bytes of `bytes`.
+/// One message for the MIDI output, `at` frames into the last render call (0 for one from between
+/// calls, or from an earlier call nothing drained): status byte first, `len` bytes of `bytes`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outgoing {
     pub at: u32,
@@ -90,6 +90,8 @@ pub(crate) struct MidiOut {
     pub base: usize,
     /// A render call is under way.
     pub rendering: bool,
+    /// Messages at the front of the list from before the render call under way: they go first.
+    kept: usize,
     /// The devices that follow were started (or continued) and not stopped since.
     rolling: bool,
     /// Started moving, the song tick at which the continue (or start) goes out: the next sixteenth.
@@ -126,6 +128,7 @@ impl MidiOut {
             count: 0,
             base: 0,
             rendering: false,
+            kept: 0,
             rolling: false,
             waiting: None,
             since: 0.0,
@@ -138,6 +141,14 @@ impl MidiOut {
             call: 0,
             tail: 0,
         }
+    }
+
+    /// A render call of `frames` starts. What no host drained since the calls before is late by
+    /// now: it is due at once, and ahead of all this call notes.
+    pub fn begin(&mut self, frames: usize) {
+        self.call = frames;
+        self.kept = self.out.len();
+        self.out.iter_mut().for_each(|o| o.at = 0);
     }
 
     /// Notes `message` at frame `at` of the block, after what is already noted at or before it.
@@ -165,7 +176,8 @@ impl MidiOut {
         bytes[..len].copy_from_slice(&message[..len]);
         // (Between calls nothing goes before what is still to be drained.)
         let first = first && self.rendering;
-        let place = self.out.partition_point(|o| o.at < at || (o.at == at && !first));
+        let kept = if self.rendering { self.kept.min(self.out.len()) } else { 0 };
+        let place = kept + self.out[kept..].partition_point(|o| o.at < at || (o.at == at && !first));
         self.out.insert(place, Outgoing { at, bytes, len: len as u8 });
         true
     }

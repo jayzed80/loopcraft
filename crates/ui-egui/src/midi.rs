@@ -143,7 +143,9 @@ pub trait MidiInputHost {
 pub trait MidiOutputHost {
     /// The names of the ports that are connected.
     fn ports(&self) -> Vec<String>;
-    /// Closes what is open, then opens the named port; an empty name leaves the output closed. A
+    /// Closes what is open, then opens the named port; an empty name leaves the output closed.
+    /// Before it closes a port, the host must end each note it sent there and has not ended: an
+    /// audio callback may still hold the note offs, and they no longer reach that port. A
     /// name that is not connected is skipped; a port that is there but will not open is the error.
     fn open(&mut self, port: &str) -> Result<(), String>;
     /// Sends one complete message (status byte first) to the open port now; nothing when none is
