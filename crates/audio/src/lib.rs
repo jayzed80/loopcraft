@@ -1336,17 +1336,28 @@ impl Renderer {
     /// of its calls' length (a tenth of a second at least), so what a command noted between two
     /// callbacks waits for the next one, in its place after what the output still holds.
     pub fn drain_midi_unheard(&mut self, now: f64, mut send: impl FnMut(&midiout::Outgoing)) {
-        let out = &mut self.midi_out;
-        if out.drains != out.seen {
-            (out.seen, out.seen_at) = (out.drains, now);
+        if self.watch_midi_drains(now) {
             return;
         }
+        let out = &self.midi_out;
         let call = out.call as f64 / f64::from(self.sample_rate.max(1.0));
         if now - out.seen_at < (2.0 * call).max(0.1) {
             return;
         }
         self.midi_out.out.iter().for_each(&mut send);
         self.midi_out.out.clear();
+    }
+
+    /// Notes, at `now` on the caller's clock, whether a callback has drained since the last look
+    /// (true if so), sending nothing: a caller that holds back from [`Renderer::drain_midi_unheard`]
+    /// for now still tells it when callbacks stopped, so it does not wait again once it may send.
+    pub fn watch_midi_drains(&mut self, now: f64) -> bool {
+        let out = &mut self.midi_out;
+        let drained = out.drains != out.seen;
+        if drained {
+            (out.seen, out.seen_at) = (out.drains, now);
+        }
+        drained
     }
 
     /// Auditions `audio` from its start, straight to the output; `None` stops it. Returns the

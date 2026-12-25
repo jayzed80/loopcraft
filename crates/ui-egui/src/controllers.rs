@@ -113,6 +113,8 @@ impl LoopcraftApp {
     /// own over: one that starts again meanwhile comes after. While callbacks run, nothing is sent here.)
     fn send_unheard(&mut self, now: f64) {
         if self.settings.midi_waiting() {
+            // Callbacks still count as seen meanwhile, so the wait after the last one is not started again.
+            self.session.with_renderer(|r| r.watch_midi_drains(now));
             return;
         }
         let settings = &mut self.settings;
@@ -891,10 +893,10 @@ mod tests {
             app.midi_output(f64::from(now));
         }
         assert!(sent.0.borrow().is_empty(), "the note off and stop went first: {:?}", sent.0.borrow());
-        // They have gone: the note off and the stop follow, once it is clear no callback comes for them.
+        // They have gone: the note off and the stop follow on the first frame after, since no
+        // callback has come for longer than the wait while the output held them.
         holds.set(false);
         app.midi_output(5.0);
-        app.midi_output(6.0);
         assert_eq!(sent.0.borrow()[..2], [vec![0x80, 60, 0], vec![STOP]]);
     }
 
