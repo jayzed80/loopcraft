@@ -25,11 +25,14 @@ pub const COMMANDS: &[Command] = &[
 
 /// Gives `dst` the sound of `src`. `dst` stays the channel it is: its id (and so its notes), its
 /// mixer track, mute, solo, rack group, the keyboard it receives notes from and the channels
-/// layered under it.
+/// layered under it. An installed plugin is loaded anew, in the state `src` has.
 fn adopt(dst: &mut Channel, src: Channel) {
     let layer = std::mem::take(&mut dst.settings.layer);
     *dst = Channel { id: dst.id, insert: dst.insert, muted: dst.muted, solo: dst.solo, group: std::mem::take(&mut dst.group), input: dst.input.take(), ..src };
     dst.settings.layer = layer;
+    if let Some(hosted) = &mut dst.plugin.hosted {
+        hosted.uid = 0;
+    }
 }
 
 fn save_state(s: &mut Session, p: &Value) -> Result<Value> {

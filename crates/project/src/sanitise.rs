@@ -296,7 +296,7 @@ impl Project {
         r.mixer(&mut self.mixer);
         r.cap(&mut self.channels, MAX_CHANNELS, "a channel past the most the rack holds was dropped");
         r.channels(&mut self.channels, self.mixer.len());
-        let given = self.give_uids();
+        let given = self.give_uids(0);
         r.say("a hosted plugin without a copy of its own got one", given);
         let ids: BTreeSet<u32> = self.channels.iter().map(|c| c.id).collect();
         r.patterns(&mut self.patterns, &ids);

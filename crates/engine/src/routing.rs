@@ -619,7 +619,8 @@ fn trim_unused(s: &mut Session, p: &Value) -> Result<Value> {
 /// Gives `dst` the sound of `src`: its name, colour, level, pan and effects. `dst` keeps its own
 /// routing, mute and solo. `src` may come from a file: its numbers are brought into range. What a
 /// Peak or Envelope Controller in it drove comes along, as the place in the mixer or the channel
-/// it named; only a controller has a link ([`unlink_unknown`] drops what a project lacks).
+/// it named; only a controller has a link ([`unlink_unknown`] drops what a project lacks). An
+/// installed plugin is loaded anew, in the state `src` has.
 fn adopt(dst: &mut Insert, src: Insert) {
     let within = |v: f32, min: f32, max: f32, or: f32| if v.is_finite() { v.clamp(min, max) } else { or };
     dst.name = src.name.chars().take(64).collect();
@@ -637,6 +638,9 @@ fn adopt(dst: &mut Insert, src: Insert) {
             let link = fx.link.clone().filter(|_| fx.plugin.kind.controller().is_some());
             let mut fx = EffectSlot { mix: within(fx.mix, 0.0, 1.0, 1.0), link, ..fx };
             fx.renew();
+            if let Some(hosted) = &mut fx.plugin.hosted {
+                hosted.uid = 0;
+            }
             fx
         })
         .collect();
