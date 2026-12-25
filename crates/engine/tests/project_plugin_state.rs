@@ -211,6 +211,32 @@ fn undoing_a_delete_brings_back_the_plugin_settings_as_they_were_turned() {
 }
 
 #[test]
+fn cancelling_a_take_whose_plugin_settings_were_saved_keeps_the_edits_before_it() {
+    let dir = folder("cancel");
+    let path = dir.join("song.loopproj").to_str().unwrap().to_string();
+    for save in ["file.save", "autosave"] {
+        let mut s = Session::new(project("cancel", b"kept"));
+        running(&s);
+        run(&mut s, "transport.tempo", json!({"bpm": 99}));
+        run(&mut s, "transport.record", json!({}));
+        run(&mut s, "transport.play", json!({}));
+        run(&mut s, "record.pass", json!({"from": 0, "drag": "take"}));
+        run(&mut s, "record.pass", json!({"key": 64, "start": 0, "drag": "take"}));
+        // During the take: the settings go into the project without a step of their own.
+        turn(&s, b"turned");
+        match save {
+            "autosave" => assert!(s.autosave().unwrap()),
+            _ => _ = run(&mut s, "file.save", json!({"path": path})),
+        }
+        assert_eq!(run(&mut s, "transport.cancelRecording", json!({}))["notes"], true, "{save}");
+        assert!(s.project.patterns.iter().all(|p| p.notes.values().all(Vec::is_empty)), "{save}: the take is taken back");
+        assert_eq!(s.project.tempo, 99.0, "{save}: the edit before the take stays");
+        assert_eq!(heard(&s), both(b"turned"), "{save}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_script_that_fails_after_a_delete_leaves_the_plugin_settings_as_they_were_turned() {
     folder("fail");
     let mut s = Session::new(project("fail", b"kept"));
