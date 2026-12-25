@@ -2050,4 +2050,89 @@ mod tests {
         assert!(std::fs::read(&mid).unwrap().starts_with(b"MThd"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
+
+    #[test]
+    fn a_layered_channel_is_heard_in_a_channel_stem_export() {
+        let mut s = Session::default();
+        let dir = temp("layer-stems");
+        // A layer parent that makes no sound itself (a sampler with no sample), playing a synth under it.
+        run(&mut s, "channel.add", json!({"kind": "sampler", "name": "Layer"}));
+        let parent = s.project.channels.len() - 1;
+        run(&mut s, "channel.add", json!({"kind": "triple-osc", "name": "Pad"}));
+        let child = s.project.channels.len() - 1;
+        run(&mut s, "channel.layer", json!({"channel": parent, "children": [child]}));
+        run(&mut s, "note.add", json!({"channel": parent, "start": 0, "key": 60, "len": 96}));
+        let options = json!({"mode": "pattern", "tail_mode": "cut", "sample_rate": 22050});
+        let mix = export(&mut s, "file.export", &dir.join("mix.wav"), std::slice::from_ref(&options));
+        assert!(mix["peak"].as_f64().unwrap() > 0.01, "the mix has the pad: {mix}");
+        let stems = export(&mut s, "file.export", &dir.join("stems"), &[options, json!({"split": "channels"})]);
+        let files = stems["files"].as_array().unwrap();
+        assert!(!files.is_empty(), "the pad heard in the mix is in no stem: {stems}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Channel stems add up to the mix when layers play channels: each sound is in one file, once.
+    #[test]
+    fn channel_stems_of_layers_add_up_to_the_mix() {
+        let synth = |s: &mut Session, name: &str| {
+            run(s, "channel.add", json!({"kind": "triple-osc", "name": name}));
+            s.project.channels.len() - 1
+        };
+        let holder = |s: &mut Session, name: &str| {
+            run(s, "channel.add", json!({"kind": "sampler", "name": name}));
+            s.project.channels.len() - 1
+        };
+        let note = |s: &mut Session, channel: usize, start: u32, key: u8| {
+            run(s, "note.add", json!({"channel": channel, "start": start, "key": key, "len": 96}));
+        };
+        let layer = |s: &mut Session, parent: usize, children: &[usize]| {
+            run(s, "channel.layer", json!({"channel": parent, "children": children}));
+        };
+        // A child with notes of its own: its notes in its file, the parent's through it in the parent's.
+        let own_notes = |s: &mut Session| {
+            let (parent, child) = (holder(s, "Layer"), synth(s, "Pad"));
+            layer(s, parent, &[child]);
+            note(s, parent, 0, 60);
+            note(s, child, 192, 67);
+        };
+        // A layer inside a layer: the top channel's notes reach the synth two levels down.
+        let nested = |s: &mut Session| {
+            let (top, middle, child) = (holder(s, "Top"), holder(s, "Middle"), synth(s, "Pad"));
+            layer(s, top, &[middle]);
+            layer(s, middle, &[child]);
+            note(s, top, 0, 60);
+        };
+        // A child the user muted stays silent in every file; its unmuted sibling sounds.
+        let muted = |s: &mut Session| {
+            let (parent, quiet, loud) = (holder(s, "Layer"), synth(s, "Quiet"), synth(s, "Loud"));
+            layer(s, parent, &[quiet, loud]);
+            note(s, parent, 0, 60);
+            run(s, "channel.set", json!({"channel": quiet, "muted": true}));
+        };
+        let cases: [(&str, &dyn Fn(&mut Session)); 3] = [("own-notes", &own_notes), ("nested", &nested), ("muted", &muted)];
+        for (name, build) in cases {
+            let mut s = Session::default();
+            build(&mut s);
+            // Without effects mixing is a sum, so the stems add up to the mix exactly.
+            let mut project = (*s.project).clone();
+            project.mixer.iter_mut().for_each(|insert| insert.effects.clear());
+            s.replace_project(project, None);
+            let dir = temp(&format!("layer-sum-{name}"));
+            let options = json!({"mode": "pattern", "tail_mode": "cut", "sample_rate": 22050, "bits": 32});
+            export(&mut s, "file.export", &dir.join("mix.wav"), std::slice::from_ref(&options));
+            let mix = read(dir.join("mix.wav").to_str().unwrap());
+            let stems = export(&mut s, "file.export", &dir.join("stems"), &[options, json!({"split": "channels"})]);
+            let mut sum = mix.channels.iter().map(|c| vec![0.0f32; c.len()]).collect::<Vec<_>>();
+            for file in stems["files"].as_array().unwrap() {
+                let stem = read(file.as_str().unwrap());
+                for (total, side) in sum.iter_mut().zip(&stem.channels) {
+                    total.iter_mut().zip(side).for_each(|(t, x)| *t += x);
+                }
+            }
+            let peak = mix.channels.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+            let off = sum.iter().flatten().zip(mix.channels.iter().flatten()).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+            assert!(peak > 0.01 && off < peak * 1e-3, "{name}: the stems differ from the mix by {off} (peak {peak}): {stems}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
 }

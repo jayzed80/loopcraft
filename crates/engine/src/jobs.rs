@@ -309,8 +309,30 @@ impl RenderJob {
         let mut project = project.clone();
         // Mute and solo so that only the stem's channels sound: effects and levels are as heard.
         if let Some(sounding) = &part.solo {
+            // The channels the stem's channels play through their layers (none the user muted, as in
+            // playback) sound too, but only for them: their own notes and clips are in their own files.
+            let mut layered = Vec::new();
+            let mut pending = sounding.clone();
+            while let Some(i) = pending.pop() {
+                for id in project.channels.get(i).map_or(&[][..], |c| &c.settings.layer[..]) {
+                    if let Some(child) = project.channels.iter().position(|c| c.id == *id && !c.muted)
+                        && !sounding.contains(&child)
+                        && !layered.contains(&child)
+                    {
+                        layered.push(child);
+                        pending.push(child);
+                    }
+                }
+            }
             for (i, channel) in project.channels.iter_mut().enumerate() {
-                (channel.muted, channel.solo) = (!sounding.contains(&i), false);
+                (channel.muted, channel.solo) = (!sounding.contains(&i) && !layered.contains(&i), false);
+            }
+            let ids: Vec<u32> = layered.iter().filter_map(|i| project.channels.get(*i)).map(|c| c.id).collect();
+            for pattern in &mut project.patterns {
+                pattern.notes.retain(|id, _| !ids.contains(id));
+            }
+            for clip in project.clips.iter_mut().filter(|c| matches!(c.source, ClipSource::Audio { channel } if ids.contains(&channel))) {
+                clip.muted = true;
             }
         }
         // Only the lane's clips sound; automation clips on every lane go on moving what they move.
