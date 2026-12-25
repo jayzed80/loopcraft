@@ -426,6 +426,13 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
             {
                 app.status = "The project changed while you were asked: the template was not saved".into();
             }
+            // The template it named went while it asked: one spelled otherwise is not replaced.
+            (Some(PromptChoice::Proceed), None, Some((command, params, _)))
+                if command == "file.saveAsTemplate"
+                    && params["name"].as_str().is_some_and(|name| loopcraft_engine::bounce::template_taken(name).is_some_and(|taken| taken != name)) =>
+            {
+                app.status = "The template you were asked about is gone: the template was not saved".into();
+            }
             (Some(PromptChoice::Proceed), None, Some((command, mut params, _))) => {
                 if command == "file.saveAsTemplate" {
                     set_param(&mut params, "replace", json!(true));

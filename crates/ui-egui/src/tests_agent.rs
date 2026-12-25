@@ -874,13 +874,29 @@ fn the_template_replace_asks_about_is_the_one_named_and_the_project_is_the_one_a
     // Replace replaces the template it named, though one spelled as typed came while it asked
     // (where the folder tells case apart).
     ask(&mut rig, "a_b");
-    let other = dir.join("templates").join(format!("a_b.{}", loopcraft_engine::PROJECT_EXTENSION));
-    std::fs::copy(dir.join("templates").join(format!("A_B.{}", loopcraft_engine::PROJECT_EXTENSION)), &other).unwrap();
+    let (named, other) = (
+        dir.join("templates").join(format!("A_B.{}", loopcraft_engine::PROJECT_EXTENSION)),
+        dir.join("templates").join(format!("a_b.{}", loopcraft_engine::PROJECT_EXTENSION)),
+    );
+    // Only where it is another file: where case is ignored the two names are one file.
+    if !other.exists() {
+        std::fs::copy(&named, &other).unwrap();
+    }
     rig.click("confirm.replace");
     assert_eq!(tempo("A_B"), Some(140.0), "{}", rig.app().status);
     if bounce::templates().len() == 2 {
         assert_eq!(tempo("a_b"), Some(87.0), "the other one is left alone");
+        std::fs::remove_file(&other).unwrap();
     }
+
+    // The template it named went while it asked, and one spelled otherwise is there: that one
+    // is not the one asked about, and is left alone.
+    rig.run("transport.tempo", json!({"bpm": 160}));
+    ask(&mut rig, "a_b");
+    std::fs::rename(&named, &other).unwrap();
+    rig.click("confirm.replace");
+    assert_eq!((bounce::templates(), tempo("a_b")), (vec!["a_b".to_string()], Some(140.0)), "{}", rig.app().status);
+    assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
     let _ = std::fs::remove_dir_all(dir);
 }
 
