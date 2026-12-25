@@ -1038,11 +1038,18 @@ impl Session {
                         self.undo.remove(0);
                     }
                     self.last_drag = drag;
-                } else if self.undo.last().is_some_and(|(began, _, _, ids)| same_project(began, &self.project) && ids == &self.pattern_ids) {
-                    // The gesture is back where it began: its step would undo nothing. What it
-                    // does next starts a step again.
-                    self.undo.pop();
-                    self.last_drag = None;
+                } else {
+                    // A plugin the gesture lets go of later leaves its settings in its step too.
+                    if let Some(mut began) = self.undo.pop() {
+                        hosting::keep_removed(self, &mut began.0, &self.project);
+                        self.undo.push(began);
+                    }
+                    if self.undo.last().is_some_and(|(began, _, _, ids)| same_project(began, &self.project) && ids == &self.pattern_ids) {
+                        // The gesture is back where it began: its step would undo nothing. What it
+                        // does next starts a step again.
+                        self.undo.pop();
+                        self.last_drag = None;
+                    }
                 }
                 self.redo.clear();
                 self.dirty = true;

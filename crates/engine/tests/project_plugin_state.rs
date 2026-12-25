@@ -237,6 +237,23 @@ fn cancelling_a_take_whose_plugin_settings_were_saved_keeps_the_edits_before_it(
 }
 
 #[test]
+fn undoing_deletes_merged_into_one_step_brings_back_every_plugin_as_it_was_turned() {
+    folder("merged");
+    let mut project = project("merged", b"kept");
+    let mut second = project.mixer[0].effects[0].clone();
+    second.plugin.hosted.as_mut().unwrap().uid = 3;
+    project.mixer[0].effects.push(second);
+    let mut s = Session::new(project);
+    turn(&s, b"turned");
+    for _ in 0..2 {
+        run(&mut s, "mixer.removeEffect", json!({"insert": 0, "slot": 0, "drag": "remove"}));
+    }
+    assert_eq!(running(&s).len(), 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(heard(&s), vec![b"turned".to_vec(); 3]);
+}
+
+#[test]
 fn a_script_that_fails_after_a_delete_leaves_the_plugin_settings_as_they_were_turned() {
     folder("fail");
     let mut s = Session::new(project("fail", b"kept"));
