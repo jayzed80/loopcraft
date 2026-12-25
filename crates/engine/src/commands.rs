@@ -579,9 +579,12 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(finish_save(s, path, out))
 }
 
-fn project_bytes(s: &mut Session) -> Result<Vec<u8>> {
-    crate::hosting::store_states(s);
-    serde_json::to_vec_pretty(&*s.project).map_err(|e| Error::Io(e.to_string()))
+/// The project as saved, with what the installed plugins' own editors changed since they loaded, in
+/// a copy: the open project is not edited (no undo step, no unsaved work).
+fn project_bytes(s: &Session) -> Result<Vec<u8>> {
+    let mut project = (*s.project).clone();
+    s.with_renderer(|r| r.hosts()).store(&mut project);
+    serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))
 }
 
 fn finish_save(s: &mut Session, path: String, mut out: Value) -> Value {
