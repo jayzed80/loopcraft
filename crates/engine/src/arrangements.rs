@@ -45,28 +45,33 @@ pub(crate) fn removes_current(before: &loopcraft_project::Project, id: &str, p: 
     id == "arrangement.remove" && index(p, "arrangement", before.arrangement).is_ok_and(|i| i == before.arrangement)
 }
 
-/// Puts `arrangement` after the current one and makes it current.
-fn insert(s: &mut Session, arrangement: Arrangement) -> Result<Value> {
+/// Puts `arrangement` after arrangement `after` and makes it current.
+fn insert(s: &mut Session, arrangement: Arrangement, after: usize) -> Result<Value> {
     if s.project.arrangements.len() >= MAX_ARRANGEMENTS {
         return Err(Error::BadParam(format!("a project holds {MAX_ARRANGEMENTS} arrangements at most")));
     }
     let project = s.edit();
-    let at = project.arrangement + 1;
+    let at = (after + 1).min(project.arrangements.len());
     project.arrangements.insert(at, arrangement);
+    // The current one moves up a place when the new one goes in before it.
+    if at <= project.arrangement {
+        project.arrangement += 1;
+    }
     project.switch_arrangement(at);
     Ok(json!({"arrangement": at}))
 }
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let name = name(p).unwrap_or_else(|| format!("Arrangement {}", s.project.arrangements.len() + 1));
-    insert(s, Arrangement::new(name))
+    let current = s.project.arrangement;
+    insert(s, Arrangement::new(name), current)
 }
 
 fn clone(s: &mut Session, p: &Value) -> Result<Value> {
     let i = place(s, p)?;
     let mut copy = s.project.arrangement_at(i).ok_or_else(|| missing("arrangement", i))?;
     copy.name = name(p).unwrap_or_else(|| format!("{} (copy)", copy.name).chars().take(64).collect());
-    insert(s, copy)
+    insert(s, copy, i)
 }
 
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
@@ -317,6 +322,40 @@ mod tests {
         }
         run(&mut s, "arrangement.layer", json!({"arrangement": 0, "at": MAX_TICK - 2}));
         assert_eq!(s.project.clips[3].start, MAX_TICK);
+    }
+
+    /// `arrangement.clone` says the copy follows the arrangement it copies.
+    #[test]
+    fn a_clone_of_another_arrangement_follows_it() {
+        let mut s = Session::default();
+        run(&mut s, "arrangement.rename", json!({"name": "A"}));
+        run(&mut s, "arrangement.add", json!({"name": "B"}));
+        run(&mut s, "arrangement.add", json!({"name": "C"}));
+        // C is current; clone A.
+        run(&mut s, "arrangement.clone", json!({"arrangement": 0}));
+        assert_eq!(names(&s), vec!["A", "A (copy)", "B", "C"]);
+    }
+
+    /// A copy put in before the current arrangement leaves every arrangement's clips with it, and
+    /// undo brings back the list and the arrangement that was current.
+    #[test]
+    fn a_clone_put_before_the_current_arrangement_keeps_each_ones_clips() {
+        let mut s = Session::default();
+        run(&mut s, "arrangement.rename", json!({"name": "A"}));
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "arrangement.add", json!({"name": "B"}));
+        run(&mut s, "playlist.addClip", json!({"start": 96}));
+        let (a, b) = (s.project.arrangement_at(0).unwrap(), s.project.arrangement_at(1).unwrap());
+        let before = (*s.project).clone();
+        // B is current; clone A.
+        assert_eq!(run(&mut s, "arrangement.clone", json!({"arrangement": 0}))["arrangement"], 1);
+        assert_eq!((names(&s), s.project.arrangement), (vec!["A", "A (copy)", "B"], 1));
+        let copy = Arrangement { name: "A (copy)".into(), ..a.clone() };
+        let all: Vec<_> = (0..3).filter_map(|i| s.project.arrangement_at(i)).collect();
+        assert_eq!(all, vec![a, copy, b]);
+        assert!((*s.project).clone().sanitise().is_empty());
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(*s.project, before);
     }
 
     #[test]
