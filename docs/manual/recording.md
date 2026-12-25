@@ -236,7 +236,7 @@ notes there, and **Options ▸ Enable MIDI master sync** sends clock, start, con
 song position: on Play, and when you move the playhead while it plays (or a jump or skip marker
 moves it, after a stop at the marker's sample), a song position and a continue (a start, from
 the top) go out at the next sixteenth note, then the clock, 24 to the quarter note, through loops
-without a gap. A note ends where its sound does, also when a cut group or the polyphony limit
+without a gap. Moving the playhead while stopped sends the song position alone. A note ends where its sound does, also when a cut group or the polyphony limit
 cuts it short; a note that ends where the next one on its key starts is let go first. The notes and the clock are placed by the audio
 engine at the exact sample they fall on, not at the start of the audio buffer they are in, and
 leave as that sample is heard: the app holds each one until its moment (the MIDI library it uses
@@ -282,4 +282,3 @@ It listens on the MIDI inputs switched on in the settings.
 - A VST3 instrument is not handed channel pressure or the pitch wheel.
 - MIDI output notes are the song's: notes you play live are not sent on. When the output queue
   is full, note starts and clock ticks are dropped first; a note's end and stop are kept.
-- A song position is not sent while stopped: it goes with the continue when the song plays.

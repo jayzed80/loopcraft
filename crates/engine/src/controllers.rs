@@ -573,6 +573,7 @@ fn program_change(s: &mut Session, p: &Value) -> Result<Value> {
     let change = ProgramChange { channel, program, msb: byte("msb")?, lsb: byte("lsb")? };
     let port = s.prefs().midi_output_port;
     let c = &mut s.controllers;
+    let mut queued = false;
     let mut out = json!(change);
     if !c.has_output_host {
         out["warning"] = json!("no MIDI output host: connect to the desktop app with loopcraft-cli mcp --bridge <port>");
@@ -586,8 +587,13 @@ fn program_change(s: &mut Session, p: &Value) -> Result<Value> {
             out["warning"] = json!(format!("MIDI output port '{port}' has not been confirmed open"));
         }
         c.outbox.push((port, change));
+        queued = true;
     }
     c.program = change;
+    // Played from here, the song's first notes wait for the sound they are to play.
+    if queued {
+        s.with_renderer(|r| r.hold_midi());
+    }
     Ok(out)
 }
 
@@ -1535,6 +1541,37 @@ mod tests {
             r.drain_midi(|o| after.push(o.message().to_vec()));
         });
         assert_eq!(after, [vec![0x80, 60, 0], vec![0xFC]]);
+    }
+
+    #[test]
+    fn a_patch_queued_before_play_goes_before_the_first_note() {
+        let mut s = Session::default();
+        s.controllers.has_output_host = true;
+        run(&mut s, "note.add", json!({"channel": 0, "start": 0, "key": 60, "len": 96, "vel": 1.0}));
+        run(&mut s, "options.set", json!({"midi_output": true, "midi_output_port": "Keys"}));
+        run(&mut s, "script.run", json!({"text": "midi.programChange {\"program\":19}\ntransport.play {}"}));
+        // What an audio callback of `frames` hands the port.
+        let callback = |s: &Session, frames: usize| {
+            let mut sent = Vec::new();
+            s.with_renderer(|r| {
+                r.render(&mut vec![0.0; 2 * frames]);
+                r.drain_midi(|o| sent.push(o.message().to_vec()));
+            });
+            sent
+        };
+        assert!(callback(&s, 512).is_empty(), "the frontend has still to send the patch");
+        s.controllers.outbox.clear();
+        s.with_renderer(|r| r.midi_patched());
+        assert_eq!(callback(&s, 512), [[0x90, 60, 127]]);
+        // While it plays a patch holds nothing up, and a frontend that never sends it does so for a moment only.
+        run(&mut s, "midi.programChange", json!({"program": 20}));
+        run(&mut s, "transport.stop", json!({}));
+        assert_eq!(callback(&s, 512), [[0x80, 60, 0]]);
+        run(&mut s, "midi.programChange", json!({"program": 21}));
+        run(&mut s, "transport.play", json!({}));
+        assert!(callback(&s, 512).is_empty());
+        let rate = s.with_renderer(|r| r.sample_rate());
+        assert_eq!(callback(&s, (rate / 4.0) as usize), [[0x90, 60, 127]]);
     }
 
     #[test]

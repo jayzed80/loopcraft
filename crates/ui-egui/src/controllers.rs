@@ -96,17 +96,27 @@ impl LoopcraftApp {
         let wrap = Some((f64::from(start), f64::from(end)));
         let bpm = f64::from(project.tempo) * if session.half_speed_active() { 0.5 } else { 1.0 };
         self.settings.midi_cue(Cue { clock: false, timecode, rolling, tick, bpm, wrap });
-        self.session.with_renderer(|r| r.set_midi_out(midi_output, midi_sync));
+        let patched = self.session.controllers.outbox.is_empty();
+        self.session.with_renderer(|r| {
+            r.set_midi_out(midi_output, midi_sync);
+            // The patches the notes waited for went out before this ([`Self::send_program_changes`]).
+            if patched {
+                r.midi_patched();
+            }
+        });
         self.send_unheard(now);
     }
 
-    /// What the renderer noted for the MIDI output and no audio callback took goes to the open port.
+    /// What the renderer noted for the MIDI output and no audio callback took goes to the open
+    /// port, once what the callbacks took before has gone: a note off or stop never passes the
+    /// note on or start it is for. (Sent under the hold of the renderer, as a callback hands its
+    /// own over: one that starts again meanwhile comes after. While callbacks run, nothing is sent here.)
     fn send_unheard(&mut self, now: f64) {
-        let mut late = Vec::new();
-        self.session.with_renderer(|r| r.drain_midi_unheard(now, |o| late.push(o.message().to_vec())));
-        for message in late {
-            self.settings.midi_send(&message);
+        if self.settings.midi_waiting() {
+            return;
         }
+        let settings = &mut self.settings;
+        self.session.with_renderer(|r| r.drain_midi_unheard(now, |o| settings.midi_send(o.message())));
     }
 
     /// Before another port opens: the notes that sound on the open one end there. (With an audio
@@ -814,6 +824,8 @@ mod tests {
         run(&mut app, "channel.set", json!({"channel": 0, "muted": true}));
         run(&mut app, "transport.seek", json!({"tick": 90}));
         advance(&mut app, &sent, 0);
+        // (Moved while stopped, the devices that follow are told there already.)
+        assert_eq!(sent.0.borrow().last(), Some(&vec![0xF2, 4, 0]));
         sent.take([]);
         run(&mut app, "transport.play", json!({}));
         advance(&mut app, &sent, 2400);
@@ -832,6 +844,58 @@ mod tests {
         assert_eq!(messages.iter().find(|m| m[0] == 0xF0).map(|m| m[5..9].to_vec()), Some(vec![0, 0, 0, 0]), "{messages:?}");
         assert_eq!(messages.iter().filter(|m| m[0] == 0xF1).count(), 5, "24 frames a second, 4 quarter frames each, for 50 ms");
         assert!(!messages.iter().any(|m| [START, CLOCK].contains(&m[0])));
+    }
+
+    #[test]
+    fn what_no_audio_callback_took_waits_for_what_the_output_still_holds() {
+        /// An output that holds messages for their time while the cell says so.
+        struct Holding(Sent, Rc<std::cell::Cell<bool>>);
+        impl MidiOutputHost for Holding {
+            fn ports(&self) -> Vec<String> {
+                self.0.ports()
+            }
+            fn open(&mut self, port: &str) -> Result<(), String> {
+                self.0.open(port)
+            }
+            fn send(&mut self, message: &[u8]) {
+                self.0.send(message);
+            }
+            fn send_to(&mut self, port: &str, messages: &[Vec<u8>]) -> Result<(), String> {
+                self.0.send_to(port, messages)
+            }
+            fn waiting(&self) -> bool {
+                self.1.get()
+            }
+            fn cue(&mut self, cue: Cue) {
+                self.0.cue(cue);
+            }
+        }
+        let (sent, holds) = (Sent::default(), Rc::new(std::cell::Cell::new(true)));
+        let mut app = LoopcraftApp::new(Session::default());
+        app.attach_midi_output(Box::new(Holding(sent.clone(), holds.clone())));
+        for (id, p) in [
+            ("note.add", json!({"channel": 0, "start": 0, "key": 60, "len": 96})),
+            ("options.midiOutput", json!({"on": true})),
+            ("options.midiSync", json!({"on": true})),
+            ("transport.play", json!({})),
+        ] {
+            app.session.execute(id, &p).unwrap();
+        }
+        // The last audio callback handed the start and the note on over, and the output holds them.
+        app.session.with_renderer(|r| {
+            r.render(&mut [0.0; 512]);
+            r.drain_midi(|_| {});
+        });
+        app.session.execute("transport.stop", &json!({})).unwrap();
+        for now in 0..5 {
+            app.midi_output(f64::from(now));
+        }
+        assert!(sent.0.borrow().is_empty(), "the note off and stop went first: {:?}", sent.0.borrow());
+        // They have gone: the note off and the stop follow, once it is clear no callback comes for them.
+        holds.set(false);
+        app.midi_output(5.0);
+        app.midi_output(6.0);
+        assert_eq!(sent.0.borrow()[..2], [vec![0x80, 60, 0], vec![STOP]]);
     }
 
     #[test]

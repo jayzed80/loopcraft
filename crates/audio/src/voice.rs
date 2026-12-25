@@ -1052,6 +1052,11 @@ impl Voice {
         self.counted = self.counted.max(at);
     }
 
+    /// The block frame the voice has played the block up to; where it starts, before it plays.
+    pub fn played_up_to(&self) -> usize {
+        self.counted
+    }
+
     /// A new block starts, `frames` after the last: the voice's frames count from its first, or
     /// from the new block's first.
     pub fn next_block(&mut self, frames: usize) {

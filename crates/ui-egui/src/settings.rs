@@ -209,6 +209,11 @@ impl State {
         }
     }
 
+    /// Whether the MIDI output still holds messages for their time.
+    pub fn midi_waiting(&self) -> bool {
+        self.midi_out.as_ref().is_some_and(|host| host.waiting())
+    }
+
     /// Sends messages to another MIDI output port, leaving the open one as it is.
     pub fn midi_send_to(&mut self, port: &str, messages: &[Vec<u8>]) -> Result<(), String> {
         self.midi_out.as_mut().map_or(Ok(()), |host| host.send_to(port, messages))

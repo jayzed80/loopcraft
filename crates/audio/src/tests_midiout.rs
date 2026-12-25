@@ -56,8 +56,8 @@ fn notes_and_clock_go_out_at_their_frame_not_the_blocks() {
     assert_eq!(out[..2], [(0, vec![0xFA]), (0, vec![0xF8])]);
     let clocks: Vec<_> = out.iter().filter(|(at, m)| m[0] == 0xF8 && *at < 30_000).map(|(at, _)| *at).collect();
     assert_eq!(clocks, (0..30).map(|i| i * 1000).collect::<Vec<_>>());
-    // Stopped: stop goes at the start of the next block.
-    assert_eq!(out.last(), Some(&(30_208, vec![0xFC])));
+    // Stopped: stop goes at the start of the next block, then the song position it goes back to.
+    assert_eq!(out[out.len() - 2..], [(30_208, vec![0xFC]), (30_208, vec![0xF2, 0, 0])]);
     // In order, and the same frames whatever the block size.
     assert!(out.windows(2).all(|w| w[0].0 <= w[1].0));
     let (other, _) = sent(100, 30_000);
@@ -326,7 +326,8 @@ fn the_sync_starts_on_the_sixteenth_a_marker_it_plays_through_lies_on() {
     r.render(&mut vec![0.0; 2 * 8192]);
     let mut out = Vec::new();
     r.drain_midi(|o| out.push((o.at, o.message().to_vec())));
-    let position = out.iter().find(|(_, m)| m[0] == 0xF2);
+    // (The last: the seek with the song stopped told the devices the same place.)
+    let position = out.iter().rfind(|(_, m)| m[0] == 0xF2);
     let tick = 96.0 - 90.0;
     let frame = tick / (130.0 / 60.0 * 96.0) * f64::from(SR);
     assert!(position.is_some_and(|(at, m)| *m == vec![0xF2, 4, 0] && (f64::from(*at) - frame).abs() <= 1.0), "{out:?}");
@@ -356,6 +357,49 @@ fn a_note_goes_out_as_late_as_the_mix_that_looks_ahead_plays_it() {
     let ((plain, none), (late, latency)) = (first_on(false), first_on(true));
     assert!(none == 0 && latency > 0, "{latency}");
     assert!(plain.is_some() && late == plain.map(|at| at + latency), "{plain:?} {late:?} {latency}");
+}
+
+#[test]
+fn a_voice_taken_for_another_note_ends_its_note() {
+    // One long note more than there are voices, one a tick (250 frames): the last takes the voice of
+    // the first, which ends there. A key a player holds down before them has its voice taken a tick
+    // sooner, and that ends no note of the song, not even the one on its own key.
+    let mut p = Project { tempo: 120.0, ..Project::default() };
+    p.patterns[0].notes.clear();
+    let channels: Vec<_> = (0..4)
+        .map(|_| {
+            let ch = p.add_channel(Channel { plugin: Plugin::new(PluginKind::TripleOsc), ..Channel::default() }).unwrap();
+            (ch, p.channels[ch].id)
+        })
+        .collect();
+    let count = MAX_VOICES as u32 + 1;
+    for n in 0..count {
+        let note = Note { key: (n % 100) as u8, start: n, len: 2 * count, vel: 0.1, ..Note::default() };
+        p.patterns[0].notes.entry(channels[n as usize / 100].1).or_default().push(note);
+    }
+    let p = Arc::new(p);
+    for held in [false, true] {
+        let mut r = Renderer::new(p.clone(), Arc::new(SampleBank::new()), SR as f32);
+        r.set_midi_out(true, false);
+        if held {
+            r.note_on(channels[0].0, 0, 0.5);
+        }
+        r.play();
+        let (mut offs, mut done, mut block) = (Vec::new(), 0, vec![0.0; 2 * 100]);
+        while done < count as usize * 250 {
+            r.render(&mut block);
+            r.drain_midi(|o| {
+                if o.bytes[0] & 0xF0 == 0x80 {
+                    offs.push((done + o.at as usize, o.bytes[0] & 0x0F, o.bytes[1]));
+                }
+            });
+            done += 100;
+        }
+        let ended: Vec<_> = offs.iter().map(|(_, channel, key)| (*channel, *key)).collect();
+        assert_eq!(ended, [((channels[0].0 % 16) as u8, 0)], "{held}: {offs:?}");
+        // Within the block the last note starts in.
+        assert!(offs[0].0.abs_diff((count as usize - 1) * 250) <= 100, "{held}: {offs:?}");
+    }
 }
 
 #[test]

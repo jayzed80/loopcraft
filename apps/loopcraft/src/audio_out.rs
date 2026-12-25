@@ -130,16 +130,17 @@ fn stream<T: SizedSample + FromSample<f32>>(
         .map_err(|e| e.to_string())
 }
 
-/// Hands each message for the MIDI output to it, due `at` frames (at `rate`) after `heard`.
+/// Hands each message for the MIDI output to it, due `at` frames (at `rate`) after `heard`, and
+/// answers whether it had room for it.
 #[cfg(not(target_os = "freebsd"))]
-fn to_midi(heard: Instant, rate: f64) -> impl FnMut(&loopcraft_audio::midiout::Outgoing) {
+fn to_midi(heard: Instant, rate: f64) -> impl FnMut(&loopcraft_audio::midiout::Outgoing) -> bool {
     move |o| crate::midi_out::timed(heard + Duration::from_secs_f64(f64::from(o.at) / rate.max(1.0)), o.message())
 }
 
 /// The FreeBSD build has no MIDI ports.
 #[cfg(target_os = "freebsd")]
-fn to_midi(_: Instant, _: f64) -> impl FnMut(&loopcraft_audio::midiout::Outgoing) {
-    |_| {}
+fn to_midi(_: Instant, _: f64) -> impl FnMut(&loopcraft_audio::midiout::Outgoing) -> bool {
+    |_| true
 }
 
 /// The device's own format and channel count, at `rate` when it is asked for and offered.

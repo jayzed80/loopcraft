@@ -1171,6 +1171,9 @@ impl Renderer {
         self.release_all();
         // Played from here, a portamento note glides in from nothing that was played elsewhere.
         self.struck.clear();
+        if !self.playing {
+            self.midi_out.located(self.pos);
+        }
     }
 
     /// Moves the song position as a jump asked for while the song plays: at the next line of
@@ -1298,9 +1301,33 @@ impl Renderer {
     /// as late as the mix is ([`Renderer::latency`]), so it goes with the sound it plays along
     /// with. Never allocates.
     pub fn drain_midi(&mut self, mut send: impl FnMut(&midiout::Outgoing)) {
+        self.hand_midi(|o| {
+            send(o);
+            true
+        });
+    }
+
+    /// As [`Renderer::drain_midi`], to an output that may have no room: `send` answers whether it
+    /// took the message. The end of a note it did not take is not handed over, and a start goes
+    /// again at the next sixteenth.
+    pub fn hand_midi(&mut self, send: impl FnMut(&midiout::Outgoing) -> bool) {
         self.midi_out.drains = self.midi_out.drains.wrapping_add(1);
         let late = u32::try_from(self.latency()).unwrap_or(u32::MAX);
-        self.midi_out.drain(late, |o| send(o));
+        self.midi_out.drain(late, send);
+    }
+
+    /// A patch waits to be sent to the MIDI output port, by someone else than who drains this.
+    /// Unless the song plays already, what it plays is handed over once the patch has gone
+    /// ([`Renderer::midi_patched`]), or after a quarter of a second without it.
+    pub fn hold_midi(&mut self) {
+        if !self.playing {
+            self.midi_out.hold = (self.sample_rate / 4.0) as usize;
+        }
+    }
+
+    /// The patches the MIDI output waited for ([`Renderer::hold_midi`]) have gone.
+    pub fn midi_patched(&mut self) {
+        self.midi_out.hold = 0;
     }
 
     /// Hands over what the MIDI output is to send when no host drains it after each render (no
@@ -1668,6 +1695,8 @@ impl Renderer {
             // longer hear its note from here, and never hear one it had still to start.
             let mut stolen = self.voices.remove(0);
             let_go(&mut self.struck, &stolen);
+            // Nor does its note go on at the MIDI output past what was heard of it.
+            self.midi_out.end_note(stolen.cue, stolen.played_up_to() as f64);
             stolen.reclaim(&mut self.spare);
             self.gates.retain_mut(|g| {
                 if g.hosted || stolen.cue == 0 || g.seq != stolen.cue {
@@ -1906,13 +1935,13 @@ impl Renderer {
 
     fn start(&mut self, channels: &[Channel], e: &Event, at: usize, gate: f64, played: Option<LiveKey>, seed: u32) {
         let Some(ch) = channels.get(e.channel) else { return };
+        self.gate_seq = self.gate_seq.wrapping_add(1);
         // The song's notes go to the MIDI output too; one a player holds is theirs, not the song's.
         if played.is_none() {
-            self.midi_out.note_in(self.note_lane, e.channel, ch.id, e.key, e.vel, at, gate);
+            self.midi_out.note_in(self.gate_seq, self.note_lane, e.channel, ch.id, e.key, e.vel, at, gate);
         } else {
             self.midi_out.not_sent();
         }
-        self.gate_seq = self.gate_seq.wrapping_add(1);
         let hosted = ch.plugin.kind == PluginKind::HostedInstrument;
         let new = Gate {
             id: ch.id,

@@ -144,14 +144,20 @@ pub trait MidiOutputHost {
     /// The names of the ports that are connected.
     fn ports(&self) -> Vec<String>;
     /// Closes what is open, then opens the named port; an empty name leaves the output closed.
-    /// Before it closes a port, the host must end each note it sent there and has not ended: an
-    /// audio callback may still hold the note offs, and they no longer reach that port. A
+    /// Before it closes a port, the host must end each note it sent there and has not ended, and
+    /// stop the devices that follow if it started them: an audio callback may still hold the note
+    /// offs and the stop, and they no longer reach that port. A
     /// name that is not connected is skipped; a port that is there but will not open is the error.
     fn open(&mut self, port: &str) -> Result<(), String>;
     /// Sends one complete message (status byte first) to the open port now; nothing when none is
     /// open. What the renderer has for the port that no audio callback sent at its frame comes
     /// this way, once a frame (`LoopcraftApp::midi_output`).
     fn send(&mut self, message: &[u8]);
+    /// Whether messages an audio callback handed the host still wait for their time. What the
+    /// renderer has left is not sent ([`MidiOutputHost::send`]) while they do: it comes after them.
+    fn waiting(&self) -> bool {
+        false
+    }
     /// Sends complete messages to the named port beside the open one, which stays open and keeps
     /// the sync. Skip disconnected names. Return the first connection or send error and stop the batch.
     fn send_to(&mut self, port: &str, messages: &[Vec<u8>]) -> Result<(), String>;

@@ -11,7 +11,9 @@
 //!
 //! Each message is for the port open when it was handed over: one still waiting when another
 //! port is chosen is not sent to the new one, and the old one is sent a note off for each note it
-//! still sounds before it is closed. A full queue drops note ons and the clock, never a note's end.
+//! still sounds, and a stop if it was started, before it is closed. A full queue turns down note
+//! ons and the clock, never a note's end; the renderer is told ([`timed`]). What no audio callback
+//! takes comes from the interface ([`MidirOut::send`]) once the lane is empty ([`Lane::busy`]).
 
 use std::sync::atomic::{AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
@@ -34,14 +36,22 @@ impl Timed {
     }
 }
 
-/// To the thread that sends what the audio callback hands over; set by the first output made.
-static LANE: OnceLock<SyncSender<Timed>> = OnceLock::new();
-/// Messages handed to the lane and not yet sent (or dropped) by its thread, waiting ones included.
-static QUEUED: AtomicUsize = AtomicUsize::new(0);
+/// The way from the audio callback to the thread that sends what it hands over.
+struct Lane {
+    /// To the thread; set by the first output made.
+    to: OnceLock<SyncSender<Timed>>,
+    /// Messages handed over and not yet sent (or dropped) by the thread, waiting ones included.
+    queued: AtomicUsize,
+    /// What the lane owes.
+    ledger: Ledger,
+}
+
+static LANE: Lane = Lane::new();
 /// How many ports have been opened: the one open now is the last.
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
-/// The note offs the lane still owes: one for each note on let in whose note off has not come,
+/// The note offs still owed: one for each note on let in (or sent past the lane,
+/// [`Lane::direct`]) whose note off has not come,
 /// by MIDI channel and key. A note on (or the clock) is only let in with room left for all of
 /// them and a stop, and a stop only with room left for all of them, so a note off always finds
 /// room, and so does the stop after anything that starts a device; a note off whose note on was
@@ -56,7 +66,8 @@ impl Ledger {
         Ledger { owed: [const { AtomicU16::new(0) }; 16 * 128], owing: AtomicUsize::new(0) }
     }
 
-    /// Whether `message` is let in where `queued` are queued of `cap`. (One thread lets in.)
+    /// Whether `message` is let in where `queued` are queued of `cap`. (One thread at a time:
+    /// what comes from the renderer is handed over under its lock.)
     fn admit(&self, queued: usize, cap: usize, message: &[u8]) -> bool {
         let owing = self.owing.load(Ordering::Acquire);
         let owed = |status: u8, key: u8| self.owed.get(usize::from(status & 0x0F) * 128 + usize::from(key & 0x7F));
@@ -84,29 +95,57 @@ impl Ledger {
     }
 }
 
-/// What the lane owes ([`Ledger`]).
-static LEDGER: Ledger = Ledger::new();
+impl Lane {
+    const fn new() -> Lane {
+        Lane { to: OnceLock::new(), queued: AtomicUsize::new(0), ledger: Ledger::new() }
+    }
 
-/// From the audio callback: `message` (three bytes at most) goes out at `due`. Never waits: with
-/// no output made, or the lane full, it is dropped (never a note's end, or stop).
-pub fn timed(due: Instant, message: &[u8]) {
-    let mut bytes = [0; 3];
-    let len = message.len().min(3);
-    bytes[..len].copy_from_slice(&message[..len]);
-    let Some(lane) = LANE.get() else { return };
-    if !LEDGER.admit(QUEUED.fetch_add(1, Ordering::AcqRel), MAX_WAITING, message)
-        || lane.try_send(Timed { due, bytes, len, port: OPENED.load(Ordering::Acquire) }).is_err()
-    {
-        taken();
+    /// Hands `message` over, to go out at `due`: whether there was room for it. With no output
+    /// made it goes nowhere, and there is nothing to make up for.
+    fn hand(&self, due: Instant, message: &[u8]) -> bool {
+        let mut bytes = [0; 3];
+        let len = message.len().min(3);
+        bytes[..len].copy_from_slice(&message[..len]);
+        let Some(to) = self.to.get() else { return true };
+        let taken = self.ledger.admit(self.queued.fetch_add(1, Ordering::AcqRel), MAX_WAITING, message)
+            && to.try_send(Timed { due, bytes, len, port: OPENED.load(Ordering::Acquire) }).is_ok();
+        if !taken {
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        }
+        taken
+    }
+
+    /// Whether something handed over has still to be sent.
+    fn busy(&self) -> bool {
+        self.queued.load(Ordering::Acquire) > 0
+    }
+
+    /// Sends `message` at once, past the lane: nothing of the renderer's while the lane is
+    /// [`Lane::busy`]. The lane lets in the end of a note started here, and owes none for one ended here.
+    fn direct(&self, port: &Port, message: &[u8]) {
+        if matches!(message, [status, _, _] if matches!(status & 0xF0, 0x80 | 0x90)) {
+            self.ledger.admit(0, usize::MAX, message);
+        }
+        send(port, message);
+    }
+
+    /// Sends what of `waiting` is due by `now`, and answers when the next one is.
+    fn deliver(&self, port: &Port, waiting: &mut Waiting, now: Instant) -> Option<Instant> {
+        waiting.send(now, |t| {
+            send_to(port, Some(t.port), t.message());
+            // (Counted before it was handed over, so this never goes below 0.)
+            self.queued.fetch_sub(1, Ordering::AcqRel);
+        })
     }
 }
 
-/// One message fewer in the lane. (Each is counted before it is handed over, so this never goes below 0.)
-fn taken() {
-    QUEUED.fetch_sub(1, Ordering::AcqRel);
+/// From the audio callback: `message` (three bytes at most) goes out at `due`. Never waits:
+/// answers whether the lane had room for it (it always has for a note's end, or stop).
+pub fn timed(due: Instant, message: &[u8]) -> bool {
+    LANE.hand(due, message)
 }
 
-/// Most messages handed to the lane and not yet sent ([`QUEUED`]); more are not let in ([`Ledger`]).
+/// Most messages handed to the lane and not yet sent ([`Lane::queued`]); more are not let in ([`Ledger`]).
 const MAX_WAITING: usize = 4 * MAX_OUTGOING;
 
 /// What the lane holds until it is due: no more than [`MAX_WAITING`], as the lane lets in. Messages
@@ -144,10 +183,7 @@ impl Waiting {
 fn lane(port: &Port, timed: &Receiver<Timed>) {
     let mut waiting = Waiting::default();
     loop {
-        let next = waiting.send(Instant::now(), |t| {
-            send_to(port, Some(t.port), t.message());
-            taken();
-        });
+        let next = LANE.deliver(port, &mut waiting, Instant::now());
         // Sending takes time: the wait is from after it.
         let next = match next {
             Some(due) => timed.recv_timeout(due.saturating_duration_since(Instant::now())),
@@ -178,11 +214,13 @@ impl Sink for MidiOutputConnection {
     }
 }
 
-/// The open port: which one it is ([`OPENED`]), and the notes it sounds (how many note ons of
-/// each key are not let go yet, by channel: a device may play each on a voice of its own).
+/// The open port: which one it is ([`OPENED`]), whether what follows its clock was started (or
+/// continued) and not stopped since, and the notes it sounds (how many note ons of each key are
+/// not let go yet, by channel: a device may play each on a voice of its own).
 struct Open {
     sink: Box<dyn Sink>,
     number: u64,
+    rolling: bool,
     sounding: [[u16; 128]; 16],
 }
 
@@ -204,11 +242,11 @@ impl Default for MidirOut {
         let (shared, epoch) = (port.clone(), Instant::now());
         let started = std::thread::Builder::new().name("midi-sync".into()).spawn(move || sync(&shared, &rx, epoch));
         // The renderer's messages: one lane, for the first output made (the app makes one).
-        if LANE.get().is_none() {
+        if LANE.to.get().is_none() {
             let (tx, rx) = mpsc::sync_channel(MAX_WAITING);
             let shared = port.clone();
             if std::thread::Builder::new().name("midi-out".into()).spawn(move || lane(&shared, &rx)).is_ok() {
-                let _ = LANE.set(tx);
+                let _ = LANE.to.set(tx);
             }
         }
         MidirOut { port, sync: started.is_ok().then_some(tx), syncing: false }
@@ -240,10 +278,16 @@ fn send_to(port: &Port, number: Option<u64>, message: &[u8]) {
         }
         *count = if starts { count.saturating_add(1) } else { count.saturating_sub(1) };
     }
+    match *message {
+        [0xFA | 0xFB] => open.rolling = true,
+        [0xFC] => open.rolling = false,
+        _ => {}
+    }
     open.sink.send(message);
 }
 
-/// Closes the open port, after a note off for each note it still sounds, and opens `sink` (none
+/// Closes the open port, after a note off for each note it still sounds and a stop if it was
+/// started (its own may still wait in the lane, which no longer sends it), and opens `sink` (none
 /// for no port) in its place: what was handed over for the old one is not sent to it.
 fn switch(port: &Port, sink: Option<Box<dyn Sink>>) {
     let mut open = port.lock().unwrap_or_else(PoisonError::into_inner);
@@ -255,9 +299,12 @@ fn switch(port: &Port, sink: Option<Box<dyn Sink>>) {
                 }
             }
         }
+        if old.rolling {
+            old.sink.send(&[0xFC]);
+        }
     }
     let number = OPENED.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-    *open = sink.map(|sink| Open { sink, number, sounding: [[0; 128]; 16] });
+    *open = sink.map(|sink| Open { sink, number, rolling: false, sounding: [[0; 128]; 16] });
 }
 
 /// The sync thread: asleep until a cue says there is something to time, then awake every
@@ -307,7 +354,11 @@ impl MidiOutputHost for MidirOut {
     }
 
     fn send(&mut self, message: &[u8]) {
-        send(&self.port, message);
+        LANE.direct(&self.port, message);
+    }
+
+    fn waiting(&self) -> bool {
+        LANE.busy()
     }
 
     fn send_to(&mut self, name: &str, messages: &[Vec<u8>]) -> Result<(), String> {
@@ -408,11 +459,60 @@ mod tests {
     }
 
     #[test]
+    fn what_comes_past_the_lane_goes_after_what_waits_in_it() {
+        let start = Instant::now();
+        let at = |ms: u64| start + Duration::from_millis(ms);
+        let (lane, waiting) = (Lane::new(), &mut Waiting::default());
+        let (tx, rx) = mpsc::sync_channel(MAX_WAITING);
+        lane.to.set(tx).unwrap();
+        let (device, port) = (Arc::new(Mutex::new(Vec::new())), Port::default());
+        // (Not [`switch`]: the number of the port open last is every test's.)
+        *port.lock().unwrap() = Some(Open { sink: Box::new(Fake(device.clone())), number: 7, rolling: false, sounding: [[0; 128]; 16] });
+        let take = |waiting: &mut Waiting| rx.try_iter().for_each(|t| waiting.take(Timed { port: 7, ..t }));
+        // The last callback before the audio stops hands over a start and a note on, due in 200 ms.
+        assert!(!lane.busy(), "empty: what comes past it goes at once");
+        assert!(lane.hand(at(200), &[0xFA]) && lane.hand(at(200), &[0x90, 60, 100]));
+        assert!(lane.busy(), "handed over and not yet taken by the thread");
+        take(waiting);
+        // Due or overdue, it is busy until they are sent: the interface keeps the note off and stop.
+        assert_eq!(lane.deliver(&port, waiting, at(150)), Some(at(200)));
+        assert!(lane.busy() && device.lock().unwrap().is_empty());
+        assert_eq!(lane.deliver(&port, waiting, at(500)), None);
+        assert!(!lane.busy());
+        lane.direct(&port, &[0x80, 60, 0]);
+        lane.direct(&port, &[0xFC]);
+        assert_eq!(*device.lock().unwrap(), [vec![0xFA], vec![0x90, 60, 100], vec![0x80, 60, 0], vec![0xFC]]);
+        // The lane owes no note off for the one ended past it; it takes that of one started past it.
+        assert_eq!(lane.ledger.owing.load(Ordering::Acquire), 0);
+        lane.direct(&port, &[0x90, 62, 100]);
+        assert!(lane.hand(at(600), &[0x80, 62, 0]));
+        take(waiting);
+        lane.deliver(&port, waiting, at(600));
+        assert_eq!(device.lock().unwrap()[4..], [vec![0x90, 62, 100], vec![0x80, 62, 0]]);
+    }
+
+    #[test]
+    fn a_port_that_was_started_is_stopped_as_it_closes() {
+        let device = Arc::new(Mutex::new(Vec::new()));
+        for (messages, stops) in [(&[0xFA][..], 1), (&[0xFB, 0xF8], 1), (&[0xFA, 0xFC], 1), (&[0xF8], 0)] {
+            let port = Port::default();
+            *port.lock().unwrap() = Some(Open { sink: Box::new(Fake(device.clone())), number: 7, rolling: false, sounding: [[0; 128]; 16] });
+            for message in messages {
+                send_to(&port, None, &[*message]);
+            }
+            // (A stop still in the lane would be for this port, and is dropped once it is closed.)
+            switch(&port, None);
+            let sent = std::mem::take(&mut *device.lock().unwrap());
+            assert_eq!(sent.iter().filter(|m| **m == [0xFC]).count(), stops, "{messages:x?}: {sent:x?}");
+        }
+    }
+
+    #[test]
     fn a_message_goes_only_to_the_port_it_was_for_and_the_old_one_is_let_go() {
         let (a, b) = (Arc::new(Mutex::new(Vec::new())), Arc::new(Mutex::new(Vec::new())));
         let port = Port::default();
         switch(&port, Some(Box::new(Fake(a.clone()))));
-        let first = OPENED.load(Ordering::Acquire);
+        let first = port.lock().unwrap().as_ref().map(|open| open.number).unwrap();
         send_to(&port, Some(first), &[0x91, 60, 100]);
         switch(&port, Some(Box::new(Fake(b.clone()))));
         // Still waiting for the old port when the new one opened: its end and a later note go nowhere new.
@@ -421,7 +521,7 @@ mod tests {
         assert_eq!(*a.lock().unwrap(), [vec![0x91, 60, 100], vec![0x81, 60, 0]]);
         assert!(b.lock().unwrap().is_empty());
         // A key struck twice and let go once: the old port is let go of the other one as it closes.
-        let second = OPENED.load(Ordering::Acquire);
+        let second = port.lock().unwrap().as_ref().map(|open| open.number).unwrap();
         send_to(&port, Some(second), &[0x92, 64, 100]);
         send_to(&port, Some(second), &[0x92, 64, 100]);
         send_to(&port, Some(second), &[0x82, 64, 0]);
