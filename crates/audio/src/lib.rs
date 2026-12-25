@@ -52,10 +52,11 @@ pub use realtime::{Basis, Callback, Snapshot, Staged};
 /// How many levels a spectrum analyser reports ([`Renderer::spectrum`], [`Snapshot::spectra`]).
 pub const SPECTRUM_BINS: usize = analyser::SIZE / 2;
 use realtime::{Live, Scratch};
+pub use sculpt::pitch_moves;
 pub use slicer::{SLICE_KEYS, slices};
 pub use stretch::Stretched;
-pub use voice::clip_scatter;
 use voice::{Spare, Voice};
+pub use voice::{clip_scatter, crossfade, loop_of};
 
 /// What the files named by [`loopcraft_project::Plugin::sample`] hold, by that path: decoded
 /// audio (the bank is used as that map), parsed SoundFonts, and the transients and the markers

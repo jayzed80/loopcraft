@@ -413,28 +413,44 @@ pub(crate) struct Sound {
     pub top: f64,
     /// How many ticks of offset the clip plays in a tick of song.
     pub rate: f64,
-    /// It reaches its sampler's loop and goes round it: no part of it could start where it is
-    /// then (a part plays back from the top of its own length), so it is not cut ([`uncut`]).
-    pub loops: bool,
+    /// What keeps it from being cut ([`uncut`]), if anything does.
+    pub bound: Option<Bound>,
+}
+
+/// Why no part of a reversed clip could play what the clip plays there: a part starts anew, and
+/// plays back from the top of its own length.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Bound {
+    /// It reaches its sampler's loop and goes round it.
+    Loop,
+    /// Its sampler's pitch moves as it plays (an envelope or an LFO), and with it how far through
+    /// the sample it is.
+    Pitch,
 }
 
 impl Sound {
     /// A clip that plays all through, from the end of its length back to its offset.
     pub(crate) fn whole(clip: &Clip) -> Self {
-        Sound { heard: clip.len, top: f64::from(clip.offset) + f64::from(clip.len), rate: 1.0, loops: false }
+        Sound { heard: clip.len, top: f64::from(clip.offset) + f64::from(clip.len), rate: 1.0, bound: None }
     }
 }
 
-/// Refuses to cut a reversed clip that goes round its sampler's loop ([`Sound::loops`]) at any
-/// of the song ticks `cuts` inside it: its parts could not play what it plays.
+/// Refuses to cut a reversed clip at any of the song ticks `cuts` inside it where its parts could
+/// not play what it plays ([`Sound::bound`]).
 fn uncut(s: &Session, clips: impl IntoIterator<Item = usize>, cuts: &[Tick]) -> Result<()> {
     for i in clips {
         let Some(clip) = s.project.clips.get(i) else { continue };
-        if cuts.iter().any(|at| clip.start < *at && *at < clip.end()) && s.sound(clip).loops {
-            return Err(Error::BadParam(format!(
-                "clip {i} plays backwards round its sampler's loop: cut there, its parts could not play what it plays (turn the loop off, or play it forwards, first)"
-            )));
+        if !cuts.iter().any(|at| clip.start < *at && *at < clip.end()) {
+            continue;
         }
+        let (how, off) = match s.sound(clip).bound {
+            Some(Bound::Loop) => ("round its sampler's loop", "the loop"),
+            Some(Bound::Pitch) => ("while its sampler moves its pitch", "the sampler's pitch envelope and pitch LFO"),
+            None => continue,
+        };
+        return Err(Error::BadParam(format!(
+            "clip {i} plays backwards {how}: cut there, its parts could not play what it plays (turn {off} off, or play it forwards, first)"
+        )));
     }
     Ok(())
 }

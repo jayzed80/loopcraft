@@ -478,8 +478,10 @@ table is under [Keyboard and screen readers](interface.md#keyboard-and-screen-re
   ordinary clip, or of a reversed one that sounds all the way through, still makes two.
 - A reversed audio clip whose sampler loop it reaches goes round that loop for the rest of its
   length. No part of it could start where it is in the loop, so a slice, split or cut of time
-  through it is refused and the clip is left as it is. Turn the loop off or play the clip
-  forwards to cut it; time edits that only move it still work.
+  through it is refused and the clip is left as it is. The same goes for one whose sampler moves
+  its pitch as it plays (a pitch envelope, or an LFO on the pitch): each part would start that
+  movement over and play another stretch of the sample. Turn the loop, or the envelope and the
+  pitch LFO, off or play the clip forwards to cut it; time edits that only move it still work.
 - From the keyboard a clip is placed, selected, moved, trimmed at either end and removed; fades,
   gain, stretch and the points of an automation clip are the pointer's (or the clip menu's and the
   automation editor's).
