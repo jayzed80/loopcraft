@@ -1470,3 +1470,19 @@ fn a_curve_meant_for_a_plugin_not_loaded_yet_never_reaches_the_one_it_replaces_u
     r.render(&mut out);
     assert_eq!(turned(133), vec![vec![hosted::Change { id: 4, at: 0, value: 0.5 }]]);
 }
+
+#[test]
+fn the_copy_of_the_plugin_a_uid_named_before_does_not_store_its_state_in_the_new_ones_entry() {
+    let mut p = project();
+    p.channels[0].plugin = Plugin::of_hosted(entry("held", 134), true);
+    let mut r = Renderer::new(Arc::new(p.clone()), Arc::new(SampleBank::new()), 8000.0);
+    // Another plugin under the same uid, with its own state: the old copy plays on until it loads.
+    let mut new = Entry { path: "other.clap".into(), ..entry("held", 134) };
+    assert!(new.set_state(&[9]));
+    p.channels[0].plugin = Plugin::of_hosted(new.clone(), true);
+    r.set_project(Arc::new(p.clone()));
+    assert!(r.hosts().get(134).is_some() && !r.hosts().plays(&new));
+    let mut stored = p.clone();
+    assert_eq!(r.hosts().store(&mut stored), 0);
+    assert_eq!(stored.channels[0].plugin.hosted.as_ref().unwrap().state_bytes(), vec![9], "the new one keeps its own state");
+}
