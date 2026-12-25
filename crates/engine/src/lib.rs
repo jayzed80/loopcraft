@@ -505,6 +505,10 @@ impl Default for Session {
 impl Session {
     pub fn new(mut project: Project) -> Self {
         autoedit::restore_placement_modes(&mut project);
+        // Uids near the highest there is (a damaged file's) would leave none to give: count anew.
+        if project.last_uid() > u64::MAX / 2 {
+            project.hosted_mut().for_each(|hosted| hosted.uid = 0);
+        }
         let mut project = Arc::new(project);
         prune(&mut project, 0);
         let saved_mixer = project.mixer.iter().map(|t| t.instance).collect();

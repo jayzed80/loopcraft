@@ -263,3 +263,18 @@ fn a_copy_has_the_settings_the_plugin_has_now_and_leaves_that_one_running() {
     assert_eq!(heard(&other), both(b"turned"), "the files have them");
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn a_project_with_the_highest_uid_leaves_uids_for_the_next_ones() {
+    let dir = folder("highest");
+    let path = dir.join("next.loopproj").to_str().unwrap().to_string();
+    std::fs::write(&path, serde_json::to_vec(&project("highest", b"next")).unwrap()).unwrap();
+    let mut first = project("highest", b"first");
+    first.hosted_mut().for_each(|hosted| hosted.uid = u64::MAX);
+    let mut s = Session::new(first);
+    assert_eq!(heard(&s), both(b"first"));
+    run(&mut s, "file.open", json!({"path": path}));
+    assert!(s.project.uids_given(), "each has one of its own");
+    assert_eq!(heard(&s), both(b"next"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
