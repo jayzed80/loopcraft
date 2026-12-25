@@ -1,6 +1,6 @@
-//! Save as template keeps what an installed plugin's own editor changed since it loaded, as Save
-//! does. Its own process: the plugin loader is set once for the process, and the data folder the
-//! templates are kept in is one in the temp dir.
+//! Save as template and Zipped loop package keep what an installed plugin's own editor changed
+//! since it loaded, as Save does. Its own process: the plugin loader is set once for the process,
+//! and the data folder the templates are kept in is one in the temp dir.
 
 use loopcraft_audio::hosted::{self, Loader, Note, Transport};
 use loopcraft_engine::{Session, autosave};
@@ -30,7 +30,7 @@ fn kept(project: &Project) -> Option<Vec<u8>> {
 }
 
 #[test]
-fn the_template_keeps_an_installed_plugins_state_as_save_does() {
+fn the_template_and_the_package_keep_an_installed_plugins_state_as_save_does() {
     let root = std::env::temp_dir().join(format!("loopcraft-template-plugin-state-{}", std::process::id()));
     autosave::set_data_dir(root.clone());
     hosted::set_loader(Box::new(Loads));
@@ -58,10 +58,14 @@ fn the_template_keeps_an_installed_plugins_state_as_save_does() {
     assert!(!history.0.is_empty() && !history.1.is_empty() && s.dirty);
 
     s.execute("file.saveAsTemplate", &json!({"name": "With a plugin"})).unwrap();
-    assert_eq!(s.history(), history, "saving a template is no edit: no undo step, the redo kept");
+    let package = root.join("package.zip");
+    s.execute("file.exportZip", &json!({"path": package.to_str().unwrap()})).unwrap();
+    assert_eq!(s.history(), history, "neither is an edit: no undo step, the redo kept");
     assert!(s.dirty && std::sync::Arc::ptr_eq(&s.project, &project), "the open project as it was, still unsaved");
     let mut fresh = Session::default();
     fresh.execute("file.newFromTemplate", &json!({"template": "With a plugin", "own": true})).unwrap();
+    let mut unzipped = Session::default();
+    unzipped.execute("file.openZip", &json!({"path": package.to_str().unwrap()})).unwrap();
     let saved = root.join("saved.loopcraft");
     s.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
     let on_disk: Project = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
@@ -69,4 +73,5 @@ fn the_template_keeps_an_installed_plugins_state_as_save_does() {
 
     assert_eq!(kept(&on_disk), Some(b"tweaked".to_vec()), "Save keeps what is heard");
     assert_eq!(kept(&fresh.project), kept(&on_disk), "the template keeps what is heard, as Save does");
+    assert_eq!(kept(&unzipped.project), kept(&on_disk), "the package keeps what is heard, as Save does");
 }
