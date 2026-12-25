@@ -177,3 +177,89 @@ fn a_state_file_loaded_where_it_was_saved_brings_its_plugin_settings_back() {
     assert_eq!(heard(&s), [b"kept".to_vec(), b"turned".to_vec(), b"turned".to_vec()]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn undoing_a_delete_brings_back_the_plugin_settings_as_they_were_turned() {
+    folder("delete");
+    let mut s = Session::new(project("delete", b"kept"));
+    for (n, (id, p)) in [
+        ("channel.remove", json!({"channel": 0})),
+        ("mixer.removeEffect", json!({"insert": 0, "slot": 0})),
+        ("script.run", json!({"text": "mixer.removeEffect {\"insert\": 0, \"slot\": 0}\nchannel.remove {\"channel\": 0}"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let turned = [b"turned", n.to_string().as_bytes()].concat();
+        turn(&s, b"before");
+        run(&mut s, "transport.tempo", json!({"bpm": 90 + n}));
+        turn(&s, &turned);
+        run(&mut s, id, p);
+        assert!(running(&s).len() < 2, "{id} lets go of what it deleted");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(heard(&s), both(&turned), "{id} undone");
+
+        // Redone and undone: what was turned since is what comes back.
+        turn(&s, b"since");
+        run(&mut s, "edit.redo", json!({}));
+        running(&s);
+        // Two steps at once, the second before the plugins are loaded again.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(heard(&s), both(b"since"), "{id} undone, and the step before it");
+    }
+}
+
+#[test]
+fn a_script_that_fails_after_a_delete_leaves_the_plugin_settings_as_they_were_turned() {
+    folder("fail");
+    let mut s = Session::new(project("fail", b"kept"));
+    turn(&s, b"turned");
+    let text = "channel.remove {\"channel\": 0}\nmixer.removeEffect {\"insert\": 0, \"slot\": 0}\nmixer.removeEffect {\"insert\": 0, \"slot\": 0}";
+    assert!(s.execute("script.run", &json!({"text": text})).is_err());
+    // What they are loaded with, should the script have let go of them already.
+    assert_eq!(s.project.hosted().map(Hosted::state_bytes).collect::<Vec<_>>(), both(b"turned"));
+    assert_eq!(heard(&s), both(b"turned"));
+}
+
+#[test]
+fn redoing_an_added_plugin_brings_back_the_settings_it_was_given() {
+    folder("redo");
+    let mut s = Session::new(project("redo", b"kept"));
+    run(&mut s, "channel.clone", json!({"channel": 0}));
+    turn(&s, b"turned");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(running(&s).len(), 2);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(heard(&s), vec![b"turned".to_vec(); 3]);
+}
+
+#[test]
+fn a_copy_has_the_settings_the_plugin_has_now_and_leaves_that_one_running() {
+    let dir = folder("copy");
+    let mut s = Session::new(project("copy", b"kept"));
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (channel, mixer) = (path("synth.loopchan"), path("verb.loopmix"));
+    turn(&s, b"turned");
+    run(&mut s, "channel.saveState", json!({"channel": 0, "path": channel}));
+    run(&mut s, "mixer.saveState", json!({"insert": 0, "path": mixer}));
+    run(&mut s, "channel.clone", json!({"channel": 0}));
+    run(&mut s, "mixer.duplicate", json!({"insert": 0, "to": 2}));
+    assert_eq!(heard(&s), vec![b"turned".to_vec(); 4]);
+
+    // Pasted onto a track before the one it is copied from, which was turned again since.
+    let before = running(&s);
+    turn(&s, b"since");
+    run(&mut s, "mixer.copyEffect", json!({"insert": 2, "slot": 0}));
+    turn(&s, b"later");
+    run(&mut s, "mixer.pasteEffect", json!({"insert": 1}));
+    let mut now = running(&s);
+    assert_eq!(now.remove(3).lock().unwrap().save().unwrap(), b"since", "as it was copied");
+    assert!(now.iter().zip(&before).all(|(now, before)| Arc::ptr_eq(now, before)), "the others play on");
+
+    let mut other = Session::default();
+    run(&mut other, "channel.loadState", json!({"channel": 0, "path": channel}));
+    run(&mut other, "mixer.loadState", json!({"insert": 0, "path": mixer}));
+    assert_eq!(heard(&other), both(b"turned"), "the files have them");
+    std::fs::remove_dir_all(&dir).unwrap();
+}

@@ -488,6 +488,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(script) => script,
         Err(fault) => return Err(failed(s, fault)),
     };
+    // An undo of the whole script, or its failure, may load again the plugins it removes on the way.
+    crate::hosting::store_states(s);
     let (before, selected, undo, redo) = (s.project.clone(), (s.pattern, s.channel, s.insert), s.undo.clone(), s.redo.clone());
     let pattern_ids = s.pattern_ids.clone();
     let (program, pending) = (s.controllers.program, s.controllers.outbox.len());

@@ -392,18 +392,19 @@ impl Hosts {
     /// Writes each loaded copy's state into the entry of `project` it plays, for the project to
     /// keep (before it is saved, or rendered offline by fresh copies). Answers how many changed.
     pub fn store(&self, project: &mut Project) -> usize {
-        let mut changed = 0;
-        for entry in project.hosted_mut() {
-            let Some((_, shared)) = self.live.get(&entry.uid) else { continue };
-            let Some(state) = lock(shared).save() else { continue };
-            let before = std::mem::take(&mut entry.state);
-            if entry.set_state(&state) {
-                changed += usize::from(entry.state != before);
-            } else {
-                entry.state = before;
-            }
+        project.hosted_mut().map(|entry| usize::from(self.keep(entry))).sum()
+    }
+
+    /// Writes the state of the loaded copy that plays `entry` into it; whether that changed it.
+    pub fn keep(&self, entry: &mut Entry) -> bool {
+        let Some((_, shared)) = self.live.get(&entry.uid) else { return false };
+        let Some(state) = lock(shared).save() else { return false };
+        let before = std::mem::take(&mut entry.state);
+        if entry.set_state(&state) {
+            return entry.state != before;
         }
-        changed
+        entry.state = before;
+        false
     }
 }
 

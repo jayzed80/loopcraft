@@ -847,8 +847,8 @@ impl Session {
     }
 
     pub(crate) fn step_history(&mut self, back: bool) -> bool {
-        let (from, to) = if back { (&mut self.undo, &mut self.redo) } else { (&mut self.redo, &mut self.undo) };
-        let Some((p, label, moves_tracks, ids)) = from.pop() else { return false };
+        let from = if back { &mut self.undo } else { &mut self.redo };
+        let Some((mut p, label, moves_tracks, ids)) = from.pop() else { return false };
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
@@ -860,7 +860,12 @@ impl Session {
             self.track_edits = self.track_edits.wrapping_add(1);
         }
         self.controllers.retain_waiting(|target| routing::same_target(&self.project, &p, target));
-        to.push((std::mem::replace(&mut self.project, p), label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids)));
+        let mut was = self.project.clone();
+        hosting::keep_removed(self, &mut was, &p);
+        hosting::carry_states(&self.project, &mut p);
+        self.project = p;
+        let to = if back { &mut self.redo } else { &mut self.undo };
+        to.push((was, label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids)));
         self.last_drag = None;
         self.scripts.stepped = self.scripts.stepped.wrapping_add(1);
         // The step may hold any number of mixer track moves (a script's), and tracks alike look the
@@ -965,7 +970,7 @@ impl Session {
 
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
-        let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
+        let (mut before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
         let track_edits = self.track_edits;
@@ -980,6 +985,9 @@ impl Session {
         autoedit::leaving(self, id, params);
         let result = (cmd.run)(self, params);
         if result.is_err() {
+            // A script that failed may have let go of installed plugins, which load again: it put
+            // the project back with the settings they had.
+            hosting::carry_states(&self.project, &mut before);
             // The selection and the armed track go back with the project: they may name what the
             // command made or moved before it failed.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (before, selected, armed);
@@ -1017,6 +1025,7 @@ impl Session {
             if cmd.history || pass.is_some() {
                 let drag = pass.or(drag);
                 if drag.is_none() || drag != self.last_drag {
+                    hosting::keep_removed(self, &mut before, &self.project);
                     if drag.is_some() && drag.as_deref() == self.live.take_key() {
                         self.live.take_began(&before);
                     }

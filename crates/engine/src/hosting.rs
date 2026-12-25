@@ -5,7 +5,7 @@
 
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
-use loopcraft_project::{Channel, EffectSlot, Format, Hosted, MAX_EFFECTS, Plugin};
+use loopcraft_project::{Channel, EffectSlot, Format, Hosted, MAX_EFFECTS, Plugin, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -257,6 +257,40 @@ pub(crate) fn store_states(s: &mut Session) {
     let mut project = (*s.project).clone();
     if hosts.store(&mut project) > 0 {
         s.project = Arc::new(project);
+    }
+}
+
+/// Makes `plugin`, a clone of one of the project's, a copy with the settings that one has now: an
+/// installed plugin is loaded anew for it.
+pub(crate) fn copied(s: &Session, plugin: &mut Plugin) {
+    if let Some(hosted) = &mut plugin.hosted {
+        s.with_renderer(|r| r.hosts()).keep(hosted);
+        hosted.uid = 0;
+    }
+}
+
+/// Keeps in `was`, which goes to the history as the project turns into `now`, the settings of the
+/// installed plugins `now` has no longer: their running copies go, and an undo loads them again.
+pub(crate) fn keep_removed(s: &Session, was: &mut Arc<Project>, now: &Project) {
+    let removed = |hosted: &Hosted| !now.hosted().any(|h| h.uid == hosted.uid);
+    if was.hosted().any(removed) {
+        let hosts = s.with_renderer(|r| r.hosts());
+        for hosted in Arc::make_mut(was).hosted_mut().filter(|h| removed(h)) {
+            hosts.keep(hosted);
+        }
+    }
+}
+
+/// Brings the installed plugins `to`, a project of the history, shares with `now` to the state
+/// `now` keeps: theirs may be from before it was last stored, and still have to be loaded.
+pub(crate) fn carry_states(now: &Project, to: &mut Arc<Project>) {
+    let newer = |hosted: &Hosted| now.hosted().find(|h| h.uid == hosted.uid && h.state != hosted.state);
+    if to.hosted().any(|h| newer(h).is_some()) {
+        for hosted in Arc::make_mut(to).hosted_mut() {
+            if let Some(newer) = newer(hosted) {
+                hosted.state.clone_from(&newer.state);
+            }
+        }
     }
 }
 
