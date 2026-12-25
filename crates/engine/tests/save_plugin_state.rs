@@ -6,14 +6,18 @@ use loopcraft_audio::hosted::{self, Loader, Note, Transport};
 use loopcraft_engine::Session;
 use loopcraft_project::{Hosted, Plugin, Project};
 use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// A plugin whose state, once changed in its editor, is `tweaked`.
+/// A plugin whose state, once changed in its editor, is `tweaked`, until it stops giving one.
 struct Tweaked;
+
+/// Whether the plugin has stopped giving its state.
+static SILENT: AtomicBool = AtomicBool::new(false);
 
 impl hosted::Plugin for Tweaked {
     fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
     fn save(&mut self) -> Option<Vec<u8>> {
-        Some(b"tweaked".to_vec())
+        (!SILENT.load(Ordering::SeqCst)).then(|| b"tweaked".to_vec())
     }
 }
 
@@ -60,5 +64,19 @@ fn saving_an_installed_plugins_changed_state_is_no_edit() {
         let on_disk: Project = serde_json::from_slice(&std::fs::read(s.path.as_deref().unwrap()).unwrap()).unwrap();
         assert_eq!(on_disk.hosted().next().map(Hosted::state_bytes), Some(b"tweaked".to_vec()), "{id} keeps what is heard");
     }
+
+    // What was saved stays with the open project: a save the plugin gives no state for, a copy
+    // and an undo step made after the save all start from it.
+    SILENT.store(true, Ordering::SeqCst);
+    let states = |s: &Session| s.project.hosted().map(Hosted::state_bytes).collect::<Vec<_>>();
+    s.execute("file.save", &json!({})).unwrap();
+    let on_disk: Project = serde_json::from_slice(&std::fs::read(s.path.as_deref().unwrap()).unwrap()).unwrap();
+    assert_eq!(on_disk.hosted().next().map(Hosted::state_bytes), Some(b"tweaked".to_vec()), "a save without a state keeps the last one");
+    s.execute("channel.clone", &json!({"channel": 0})).unwrap();
+    assert_eq!(states(&s), [b"tweaked".to_vec(), b"tweaked".to_vec()], "a clone made after the save copies what was saved");
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("channel.remove", &json!({"channel": 0})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(states(&s), [b"tweaked".to_vec()], "an undo step made after the save brings back what was saved");
     let _ = std::fs::remove_dir_all(&dir);
 }

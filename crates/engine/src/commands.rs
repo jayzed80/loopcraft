@@ -579,12 +579,14 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(finish_save(s, path, out))
 }
 
-/// The project as saved, with what the installed plugins' own editors changed since they loaded, in
-/// a copy: the open project is not edited (no undo step, no unsaved work).
+/// The commands that write the project file. The session stores the installed plugins' current
+/// state into the open project before it runs one, outside the step the command is compared with,
+/// so the file holds what is heard without that counting as an edit.
+pub(crate) const SAVES: [&str; 3] = ["file.save", "file.saveAs", "file.saveNewVersion"];
+
+/// The project as saved: the session has stored the plugins' state into it (see [`SAVES`]).
 fn project_bytes(s: &Session) -> Result<Vec<u8>> {
-    let mut project = (*s.project).clone();
-    s.with_renderer(|r| r.hosts()).store(&mut project);
-    serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))
+    serde_json::to_vec_pretty(&*s.project).map_err(|e| Error::Io(e.to_string()))
 }
 
 fn finish_save(s: &mut Session, path: String, mut out: Value) -> Value {

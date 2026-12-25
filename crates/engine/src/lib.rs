@@ -958,6 +958,12 @@ impl Session {
 
     fn run(&mut self, id: &str, params: &Value) -> Result<Value> {
         let cmd = COMMANDS.iter().find(|c| c.id == id).ok_or_else(|| Error::UnknownCommand(id.to_string()))?;
+        // A save keeps the plugins' own state in the open project too, before the snapshot the
+        // command is compared with: what is saved is no edit, but later undo steps, copies and
+        // saves start from it.
+        if commands::SAVES.contains(&id) {
+            hosting::store_states(self);
+        }
         let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
