@@ -811,6 +811,34 @@ fn presets_of_ones_own_are_saved_asked_about_loaded_renamed_and_deleted_in_the_p
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Guards File ▸ Save as template… asking before it replaces a template of the user's, as Save
+/// preset… does: a name that makes the same file (whatever its case) asks first, Cancel keeps the
+/// old one and Replace writes the new.
+#[test]
+fn a_template_name_in_use_is_asked_about_before_it_is_replaced() {
+    use loopcraft_engine::bounce;
+    let mut rig = rig(bare());
+    let tempo = |name: &str| bounce::template_taken(name).and_then(|own| bounce::own_template(&own)).map(|project| project.tempo);
+    let save = |rig: &mut Rig, name: &str| {
+        choose(rig, &["menu.file", "menu.file.saveAsTemplate"]);
+        assert!(rig.has("prompt.text"), "the name is asked for");
+        rig.text(name);
+        rig.key("Enter");
+    };
+    rig.run("transport.tempo", json!({"bpm": 87}));
+    save(&mut rig, "Jam");
+    assert_eq!((bounce::templates(), rig.has("confirm.replace")), (vec!["Jam".to_string()], false), "{}", rig.app().status);
+
+    rig.run("transport.tempo", json!({"bpm": 120}));
+    save(&mut rig, "jam");
+    assert!(rig.has("confirm.replace") && rig.has("confirm.cancel"));
+    rig.key("Escape");
+    assert_eq!((bounce::templates().len(), tempo("Jam")), (1, Some(87.0)), "Cancel kept the first");
+    save(&mut rig, "jam");
+    rig.click("confirm.replace");
+    assert_eq!((bounce::templates().len(), tempo("Jam")), (1, Some(120.0)), "{}", rig.app().status);
+}
+
 /// The names a screen reader reads for the controls keyed `key`.
 fn names(rig: &Rig, key: &str) -> Vec<String> {
     let tree = rig.tree();

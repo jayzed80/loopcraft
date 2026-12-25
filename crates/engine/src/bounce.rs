@@ -87,7 +87,14 @@ pub const COMMANDS: &[Command] = &[
         render_tracks,
     ),
     cmd("options.projectInfo", "Project info", "", "", "author?, genre?, comments?", project_info),
-    cmd("file.saveAsTemplate", "Save as template…", "File/Save as template…", "", "name", save_template),
+    cmd(
+        "file.saveAsTemplate",
+        "Save as template…",
+        "File/Save as template…",
+        "",
+        "name, replace? (true replaces a template of yours with that name; without it that name is refused)",
+        save_template,
+    ),
     cmd("file.exportData", "Project data files…", "File/Export/Project data files…", "", "path (folder the project's samples are copied into)", export_data),
     cmd("tools.purgeAudioClips", "Purge unused audio clips", "Tools/Purge unused audio clips", "", "", purge_audio),
     cmd("help.diagnostics", "Diagnostics", "Help/Diagnostics", "", "", diagnostics),
@@ -627,8 +634,25 @@ pub fn template(name: &str) -> Option<Project> {
     serde_json::from_slice(&crate::read_file(templates_dir()?.join(format!("{}.{PROJECT_EXTENSION}", safe_name(name)))).ok()?).ok()
 }
 
+/// The user's template that saving under `name` would replace, as its file is spelled: the file
+/// name is made by [`safe_name`], and one spelled otherwise is the same file where case is ignored.
+pub fn template_taken(name: &str) -> Option<String> {
+    let (name, own) = (safe_name(name), templates());
+    // Its own spelling first: a folder that tells case apart can hold both.
+    own.iter().find(|own| **own == name).or_else(|| own.iter().find(|own| own.to_lowercase() == name.to_lowercase())).cloned()
+}
+
 fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     let name = safe_name(text(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| Error::BadParam("'name' is required".into()))?);
+    let taken = template_taken(&name);
+    if let Some(own) = &taken
+        && !flag(p, "replace")?.unwrap_or(false)
+    {
+        return Err(Error::BadParam(format!("you already have a template called '{own}': pass \"replace\": true to replace it")));
+    }
+    // The one replaced keeps its file, and its spelling.
+    let replaced = taken.is_some();
+    let name = taken.unwrap_or(name);
     let dir = templates_dir().ok_or_else(|| Error::Io("no user data folder to keep templates in".into()))?;
     let file = dir.join(format!("{name}.{PROJECT_EXTENSION}"));
     let io = |e: std::io::Error| Error::Io(format!("{}: {e}", file.display()));
@@ -637,8 +661,9 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     // open project is not edited (no undo step, no unsaved work).
     let mut project = (*s.project).clone();
     s.with_renderer(|r| r.hosts()).store(&mut project);
-    std::fs::write(&file, serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?).map_err(io)?;
-    Ok(json!({"template": name}))
+    // Atomic: a failed save never truncates the template that was there.
+    craft_atomic::atomic_write(&file, &serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?).map_err(io)?;
+    Ok(json!({"template": name, "replaced": replaced}))
 }
 
 #[cfg(test)]
@@ -1095,6 +1120,26 @@ mod tests {
         s.execute("view.arrange", &json!({})).unwrap();
         assert!(s.view.mixer && s.view.playlist && s.view.floating == crate::views::Floating::default());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_template_name_in_use_is_refused_unless_replace_is_given() {
+        let mut s = Session::default();
+        s.execute("transport.tempo", &json!({"bpm": 87})).unwrap();
+        assert_eq!(s.execute("file.saveAsTemplate", &json!({"name": "Jam"})).unwrap()["replaced"], false);
+        let file = templates_dir().unwrap().join(format!("Jam.{PROJECT_EXTENSION}"));
+        let before = std::fs::read(&file).unwrap();
+        s.execute("transport.tempo", &json!({"bpm": 120})).unwrap();
+        // The same file name, however it is typed, is refused, and the old file stays as it was.
+        for name in ["Jam", "jam", " JAM "] {
+            for p in [json!({"name": name}), json!({"name": name, "replace": false})] {
+                assert!(matches!(s.execute("file.saveAsTemplate", &p), Err(Error::BadParam(_))), "{p}");
+            }
+        }
+        assert_eq!((std::fs::read(&file).unwrap(), templates()), (before, vec!["Jam".to_string()]));
+        // Asked to, it replaces: still one template, now with the project as it is.
+        assert_eq!(s.execute("file.saveAsTemplate", &json!({"name": "jam", "replace": true})).unwrap()["replaced"], true);
+        assert_eq!((templates(), own_template("Jam").unwrap().tempo), (vec!["Jam".to_string()], 120.0));
     }
 
     #[test]
