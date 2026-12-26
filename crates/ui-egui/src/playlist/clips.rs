@@ -1073,8 +1073,12 @@ struct Looping {
 
 impl Looping {
     /// `ticks` is the length of the sample as the clip alone stretches it; `None` when the clip
-    /// does not come to the loop (it falls silent, or ends, before).
+    /// does not come to the loop (it falls silent, or ends, before), or its sampler moves its pitch
+    /// as it plays (where it is in the loop then depends on how far its pitch has moved).
     fn of(project: &Project, clip: &Clip, p: &loopcraft_project::Plugin, buf: &AudioBuffer, ticks: f32) -> Option<Self> {
+        if loopcraft_audio::pitch_moves(p) {
+            return None;
+        }
         let round = loopcraft_engine::clips::sampler_loop(project, clip, buf)?;
         let (rate, time) = loopcraft_engine::clips::sampler_pace(project, clip);
         let ticks = f64::from(ticks) * time;
@@ -1184,6 +1188,19 @@ mod reversed_tests {
                 let drawn = level(tick).unwrap_or_default() * scale;
                 assert!((played(tick) - drawn).abs() < 0.01 * scale, "{set:?} at {tick}: plays {}, drawn {drawn}", played(tick));
             }
+        }
+    }
+
+    #[test]
+    fn a_reversed_clip_whose_sampler_moves_its_pitch_is_not_drawn_round_its_loop() {
+        use sampler::{LFO_PITCH, LFO_RATE, LOOP, LOOP_END, LOOP_START, PITCH_DECAY, PITCH_ENV};
+        // Where it is in its loop depends on how its pitch has moved, which the drawing does not follow.
+        for moving in [[(PITCH_ENV, 12.0), (PITCH_DECAY, 1.0)], [(LFO_PITCH, 2.0), (LFO_RATE, 1.0)]] {
+            let s = looped(&[&[(LOOP, 1.0), (LOOP_START, 0.25), (LOOP_END, 0.75)][..], &moving[..]].concat(), json!({}));
+            let clip = &s.project.clips[0];
+            let plugin = &s.project.channels.iter().find(|c| clip.source == ClipSource::Audio { channel: c.id }).unwrap().plugin;
+            let buf = s.sample("ramp").unwrap();
+            assert!(Looping::of(&s.project, clip, plugin, buf, sample_ticks(&s.project, clip, buf)).is_none(), "{moving:?}");
         }
     }
 
