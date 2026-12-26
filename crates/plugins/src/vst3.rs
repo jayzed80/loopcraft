@@ -1130,12 +1130,13 @@ impl Instance {
         let state = |save: &dyn Fn(*mut IBStream) -> tresult| -> Option<Vec<u8>> {
             let stream = Stream::of(Vec::new());
             let s = stream.as_com_ref::<IBStream>()?;
-            let saved = self.call(|| save(s.as_ptr())).ok()?;
+            let saved = self.call(|| save(s.as_ptr()));
+            // Also where it crashed after that.
             if stream.full.get() {
                 self.too_large.store(true, Ordering::Release);
                 return None;
             }
-            (saved == kResultOk).then(|| stream.bytes.take())
+            (saved.ok()? == kResultOk).then(|| stream.bytes.take())
         };
         let component = &self.component;
         // SAFETY: the component's own state call, into our stream.
