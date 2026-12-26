@@ -358,9 +358,11 @@ pub(crate) fn keep_backup(path: &str, saved: Option<u64>, write: impl FnOnce(&Pa
     let id = identity(path);
     let made_now = print(&dir.join(&name)).ok_or_else(|| format!("{name} went missing"))?;
     made.push(Made { project: id.clone(), name: name.clone(), print: made_now });
-    let mut ours: Vec<Backup> = made.iter().filter(|m| m.project == id).filter_map(|m| parse(&m.name)).collect();
+    // The one just made always stays, though a save stamps it with the older time of the version it
+    // replaces: the oldest of the others go.
+    let mut ours: Vec<Backup> = made.iter().filter(|m| m.project == id && m.name != name).filter_map(|m| parse(&m.name)).collect();
     ours.sort_by(newest_first);
-    let old: BTreeSet<String> = ours.into_iter().skip(keep).map(|b| b.name).collect();
+    let old: BTreeSet<String> = ours.into_iter().skip(keep - 1).map(|b| b.name).collect();
     // One that will not go stays listed for another round.
     made.retain(|m| !old.contains(&m.name) || std::fs::remove_file(dir.join(&m.name)).is_err());
     let json = serde_json::to_vec(&made).map_err(|e| e.to_string())?;
@@ -859,6 +861,44 @@ pub(crate) mod tests {
         }
     }
 
+    /// A save keeps the version it replaces, even when autosave has kept as many newer copies since
+    /// the last save as are kept: it is one of them, older ones go, and the number stays the limit.
+    fn save_keeps_the_version_it_replaces(s: &mut Session) {
+        let (folder, file) = (backup_folder().unwrap(), data_folder().unwrap().join("replaced-test.loopproj"));
+        let path = file.to_str().unwrap();
+        let mine = || backups().into_iter().filter(|b| b.project == "replaced-test").map(|b| b.name).collect::<Vec<_>>();
+        // What a failed run left would count against the limit.
+        for name in mine() {
+            std::fs::remove_file(folder.join(name)).unwrap();
+        }
+        for keep in [3, 1] {
+            run(s, "options.set", json!({"backups_keep": keep}));
+            run(s, "transport.tempo", json!({"bpm": 90}));
+            run(s, "file.save", json!({"path": path}));
+            for round in 0..2u32 {
+                // Saved an hour ago; autosave has kept a copy of each edit since.
+                let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+                std::fs::File::options().write(true).open(&file).unwrap().set_modified(hour_ago).unwrap();
+                for bpm in [100, 110, 120] {
+                    run(s, "transport.tempo", json!({"bpm": bpm + round}));
+                    assert!(s.autosave().unwrap());
+                }
+                run(s, "transport.tempo", json!({"bpm": 130 + round}));
+                let name = run(s, "file.save", json!({}))["backup"].as_str().unwrap().to_string();
+                let left = mine();
+                assert!(left.contains(&name), "keeping {keep}, save {round}: the backup {name} it just made was removed; left {left:?}");
+                assert_eq!(left.len(), keep, "keeping {keep}, save {round}: {left:?}");
+                run(s, "file.restoreBackup", json!({"name": name}));
+                assert_eq!(s.project.tempo, if round == 0 { 90.0 } else { 130.0 }, "the version the save replaced");
+                run(s, "file.open", json!({"path": path}));
+            }
+            for name in mine() {
+                std::fs::remove_file(folder.join(name)).unwrap();
+            }
+            std::fs::remove_file(&file).unwrap();
+        }
+    }
+
     /// Run from the one test of the preferences (`prefs`): they are process-global state, and
     /// everything here reads or changes them.
     pub(crate) fn preferences(s: &mut Session) {
@@ -868,5 +908,6 @@ pub(crate) mod tests {
         background(s);
         groups();
         backed_up(s);
+        save_keeps_the_version_it_replaces(s);
     }
 }
