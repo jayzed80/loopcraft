@@ -126,11 +126,12 @@ impl LeftOut {
                 };
             }
         }
-        // The rack as it was: the channels that loaded, by the ids they have now, among those left out.
-        let mut loaded = project.channels.iter().map(|channel| channel.id);
-        let rows = 0..project.channels.len() + self.channels.len();
-        let was: Vec<Option<u32>> = rows.map(|row| if self.channels.binary_search(&row).is_ok() { None } else { loaded.next() }).collect();
-        project.follow_rows(&was);
+        // Channels go by their rows: the ids in the file can be missing or the same.
+        if !self.channels.is_empty() {
+            let rows = 0..project.channels.len() + self.channels.len();
+            let now: Vec<Option<usize>> = rows.map(|row| self.channels.binary_search(&row).err().map(|before| row - before)).collect();
+            project.follow_rows(&now);
+        }
     }
 }
 
@@ -212,19 +213,22 @@ mod tests {
     }
 
     /// An Envelope Controller stays on its channel when one before it is left out, also where the
-    /// file gives that channel no id; one on the channel left out is on none, whatever the ids are.
+    /// file gives it and another channel no id; one on the channel left out is on none, whatever
+    /// the ids are.
     #[test]
     fn an_envelope_controller_follows_its_channel_past_one_left_out() {
         use crate::plugins::envelope_controller as ev;
-        for (row, now) in [(2, 1.0), (1, 0.0)] {
+        for (row, now) in [(3, 2.0), (2, 1.0), (1, 0.0)] {
             let mut p = Project::default();
             let mut plugin = Plugin::new(PluginKind::EnvelopeController);
             plugin.set(ev::CHANNEL, row as f32);
             p.mixer[1].effects = vec![EffectSlot { plugin, ..EffectSlot::default() }];
             let unknown = newer(&p, |doc| {
                 doc["channels"][0]["plugin"]["kind"] = json!("future-synth");
-                if row == 2 {
-                    doc["channels"][1].as_object_mut().unwrap().remove("id");
+                if row > 1 {
+                    for channel in [1, 2] {
+                        doc["channels"][channel].as_object_mut().unwrap().remove("id");
+                    }
                 } else {
                     doc["channels"][0].as_object_mut().unwrap().remove("id");
                     doc["channels"][1]["id"] = json!(u32::MAX);
