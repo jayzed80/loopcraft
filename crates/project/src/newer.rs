@@ -30,11 +30,11 @@ impl Project {
 
 /// What [`LeftOut::take`] left out, by where it was.
 struct LeftOut {
-    /// The ids of the channels as they were, in order, the ones left out among them.
-    channels: Vec<u32>,
-    /// The effect slots left out, as (mixer track, slot).
+    /// The channels left out, in order.
+    channels: Vec<usize>,
+    /// The effect slots left out, as (mixer track, slot), in order.
     slots: Vec<(usize, usize)>,
-    /// The automation clips left out.
+    /// The automation clips left out, in order.
     automation: Vec<usize>,
 }
 
@@ -74,9 +74,7 @@ fn as_is(_: &mut Value) {}
 
 impl LeftOut {
     fn take(doc: &mut Value) -> Self {
-        let id = |channel: &Value| channel.get("id").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()).unwrap_or(u32::MAX);
-        let channels = doc.get("channels").and_then(Value::as_array).map(|list| list.iter().map(id).collect()).unwrap_or_default();
-        keep::<Channel>(doc, "channels", as_is);
+        let channels = keep::<Channel>(doc, "channels", as_is);
         let mut slots = Vec::new();
         if let Some(Value::Array(mixer)) = doc.get_mut("mixer") {
             for (insert, track) in mixer.iter_mut().enumerate() {
@@ -109,7 +107,11 @@ impl LeftOut {
             else {
                 return;
             };
-            *slot = if slots.contains(&(*insert, *slot)) { usize::MAX } else { *slot - slots.iter().filter(|(i, s)| i == insert && s < slot).count() };
+            let first = slots.partition_point(|gone| gone.0 < *insert);
+            *slot = match slots.binary_search(&(*insert, *slot)) {
+                Ok(_) => usize::MAX,
+                Err(at) => *slot - (at - first),
+            };
         };
         project.automation.iter_mut().map(|clip| &mut clip.target).for_each(reslot);
         project.controllers.iter_mut().map(|link| &mut link.target).for_each(reslot);
@@ -118,10 +120,17 @@ impl LeftOut {
         let gone = &self.automation;
         for clip in project.clip_lists().flatten() {
             if let ClipSource::Automation { index } = &mut clip.source {
-                *index = if gone.contains(index) { usize::MAX } else { *index - gone.iter().filter(|at| *at < index).count() };
+                *index = match gone.binary_search(index) {
+                    Ok(_) => usize::MAX,
+                    Err(before) => *index - before,
+                };
             }
         }
-        project.follow_channels(&self.channels);
+        // The rack as it was: the channels that loaded, by the ids they have now, among those left out.
+        let mut loaded = project.channels.iter().map(|channel| channel.id);
+        let rows = 0..project.channels.len() + self.channels.len();
+        let was: Vec<Option<u32>> = rows.map(|row| if self.channels.binary_search(&row).is_ok() { None } else { loaded.next() }).collect();
+        project.follow_rows(&was);
     }
 }
 
@@ -181,6 +190,49 @@ mod tests {
         assert_eq!(curves, [("delay", Target::EffectMix { insert: 1, slot: 0 })]);
         // Its playlist clip follows it; the clips of the curves left out and of the unknown source go.
         assert_eq!(opened.clips.iter().map(|c| (c.start, c.source.clone())).collect::<Vec<_>>(), [(2 * 96, ClipSource::Automation { index: 0 })]);
+    }
+
+    /// Places are counted within their own mixer track, past every one left out before them.
+    #[test]
+    fn what_named_a_slot_after_several_left_out_names_the_same_one() {
+        let mut p = Project::default();
+        let effect = || EffectSlot { plugin: Plugin::new(PluginKind::Reverb), ..EffectSlot::default() };
+        for insert in [1, 2] {
+            p.mixer[insert].effects = (0..4).map(|_| effect()).collect();
+        }
+        p.automation = [(1, 1), (1, 3), (2, 0), (2, 3)].map(|(insert, slot)| curve(&format!("{insert}.{slot}"), Target::EffectMix { insert, slot })).to_vec();
+        let unknown = newer(&p, |doc| {
+            for (insert, slot) in [(1, 0), (1, 2), (2, 1), (2, 2)] {
+                doc["mixer"][insert]["effects"][slot]["plugin"]["kind"] = json!("future-effect");
+            }
+        });
+        let opened = Project::from_json(&unknown).unwrap();
+        let now: Vec<_> = opened.automation.iter().map(|c| c.target.clone()).collect();
+        assert_eq!(now, [(1, 0), (1, 1), (2, 0), (2, 1)].map(|(insert, slot)| Target::EffectMix { insert, slot }));
+    }
+
+    /// An Envelope Controller stays on its channel when one before it is left out, also where the
+    /// file gives that channel no id; one on the channel left out is on none, whatever the ids are.
+    #[test]
+    fn an_envelope_controller_follows_its_channel_past_one_left_out() {
+        use crate::plugins::envelope_controller as ev;
+        for (row, now) in [(2, 1.0), (1, 0.0)] {
+            let mut p = Project::default();
+            let mut plugin = Plugin::new(PluginKind::EnvelopeController);
+            plugin.set(ev::CHANNEL, row as f32);
+            p.mixer[1].effects = vec![EffectSlot { plugin, ..EffectSlot::default() }];
+            let unknown = newer(&p, |doc| {
+                doc["channels"][0]["plugin"]["kind"] = json!("future-synth");
+                if row == 2 {
+                    doc["channels"][1].as_object_mut().unwrap().remove("id");
+                } else {
+                    doc["channels"][0].as_object_mut().unwrap().remove("id");
+                    doc["channels"][1]["id"] = json!(u32::MAX);
+                }
+            });
+            let opened = Project::from_json(&unknown).unwrap();
+            assert_eq!(opened.mixer[1].effects[0].plugin.get(ev::CHANNEL), now, "row {row}");
+        }
     }
 
     /// A link to an unknown target is cleared, and what holds it stays.

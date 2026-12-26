@@ -779,8 +779,13 @@ impl Project {
     /// channel to where it is now, and is 0 (none) once the channel is gone. A number that named
     /// no channel stays.
     pub fn follow_channels(&mut self, was: &[u32]) {
+        self.follow_rows(&was.iter().copied().map(Some).collect::<Vec<_>>());
+    }
+
+    /// [`Project::follow_channels`], where a row of `was` that is `None` held a channel that is gone.
+    fn follow_rows(&mut self, was: &[Option<u32>]) {
         use plugins::envelope_controller as ev;
-        let now: Vec<u32> = self.channels.iter().map(|ch| ch.id).collect();
+        let now: Vec<Option<u32>> = self.channels.iter().map(|ch| Some(ch.id)).collect();
         if was == now {
             return;
         }

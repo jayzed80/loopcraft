@@ -1134,6 +1134,21 @@ mod tests {
         assert!(fresh.execute("file.newFromTemplate", &json!({"template": "no such template", "own": true})).is_err());
         assert_eq!(fresh.project, Session::default().project, "and a refusal leaves the project as it was");
 
+        // One from a newer version says what was left out of it, by its name or as one's own; another says nothing.
+        let file = templates_dir().unwrap().join(format!("{name}.{PROJECT_EXTENSION}"));
+        for newer in [false, true] {
+            if newer {
+                let mut doc = serde_json::to_value(Project::default()).unwrap();
+                doc["version"] = json!(loopcraft_project::VERSION + 1);
+                doc["channels"][0]["plugin"]["kind"] = json!("future-synth");
+                std::fs::write(&file, serde_json::to_vec(&doc).unwrap()).unwrap();
+            }
+            for own in [false, true] {
+                let out = Session::default().execute("file.newFromTemplate", &json!({"template": name, "own": own})).unwrap();
+                assert_eq!((out.is_null(), out["warnings"].to_string().contains("newer LoopCraft")), (!newer, newer), "own: {own}, {out}");
+            }
+        }
+
         // `own` takes a file's own name, as file.templates lists it, not the name cleaned as saving
         // cleans it: two files that clean to the same name each open as themselves.
         let dir = templates_dir().unwrap();

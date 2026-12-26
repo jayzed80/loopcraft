@@ -1330,6 +1330,8 @@ pub(crate) fn toggle(s: &mut Session, p: &Value, pick: fn(&mut View) -> &mut boo
 // ---- more file commands ----
 
 fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
+    // What loading one of the user's had to say, as opening a project says it.
+    let said = |warnings: Vec<String>| if warnings.is_empty() { Value::Null } else { json!({"warnings": warnings}) };
     let name = text(p, "template").unwrap_or("empty");
     // A template of the user's, as File ▸ New from template lists them: whatever its name, never a built-in one.
     if flag(p, "own")? == Some(true) {
@@ -1337,8 +1339,7 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
         let project = crate::bounce::own_template(name).ok_or_else(|| {
             Error::NotFound(format!("template of yours '{name}' (yours are: {})", if yours.is_empty() { "none".into() } else { yours.join(", ") }))
         })?;
-        s.replace_project(project, None);
-        return Ok(Value::Null);
+        return Ok(said(s.replace_project(project, None)));
     }
     let project = match name {
         "basic" => prefs::new_project(),
@@ -1353,8 +1354,7 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
             (None, None) => return Err(Error::NotFound(format!("template '{other}' (there are: {})", templates::names().join(", ")))),
         },
     };
-    s.replace_project(project, None);
-    Ok(Value::Null)
+    Ok(said(s.replace_project(project, None)))
 }
 
 /// `song.loopproj` → `song_2.loopproj` → `song_3.loopproj`.
