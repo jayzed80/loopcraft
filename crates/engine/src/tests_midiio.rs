@@ -1256,6 +1256,56 @@ fn a_file_goes_into_the_pattern_of_one_channel_whole_or_one_part_of_it() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// Exports the pattern of a new `kind` channel holding `keys` and imports the file back into a
+/// new pattern of that channel: the keys it comes back on.
+fn round_trip(test: &str, kind: &str, keys: &[u8]) -> Vec<u8> {
+    let dir = folder(test);
+    let path = dir.join("beat.mid").to_str().unwrap().to_string();
+    let mut s = Session::default();
+    run(&mut s, "channel.add", json!({"kind": kind}));
+    let ch = s.channel;
+    for (i, key) in keys.iter().enumerate() {
+        run(&mut s, "note.add", json!({"channel": ch, "start": i * 96, "key": key}));
+    }
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "pattern"}));
+    let into = run(&mut s, "pattern.add", json!({}))["pattern"].as_u64().unwrap() as usize;
+    run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "channel": ch, "pattern": into}));
+    std::fs::remove_dir_all(&dir).unwrap();
+    notes_of(&s, into, ch).into_iter().map(|(_, _, key, _)| key).collect()
+}
+
+#[test]
+fn drum_pads_notes_survive_a_midi_round_trip_into_their_own_channel() {
+    // Pad n plays only on ROOT_KEY + n: the file's percussion keys must come back on the pads.
+    assert_eq!(round_trip("pads-trip", "drum-pads", &[60, 61, 75]), [60, 61, 75]);
+}
+
+#[test]
+fn drum_synth_notes_survive_a_midi_round_trip_into_their_own_channel() {
+    // The Drum Synth tunes its hit by the key; the file carries its sound's percussion key.
+    assert_eq!(round_trip("synth-trip", "drum-synth", &[60]), [60]);
+}
+
+#[test]
+fn a_general_midi_drum_part_lands_on_the_pads_and_what_has_no_pad_is_counted() {
+    let dir = folder("gm-pads");
+    let path = saved(&dir, "song.mid", &song());
+    let mut s = Session::default();
+    run(&mut s, "channel.add", json!({"kind": "drum-pads"}));
+    let ch = s.channel;
+    // Kick, closed hat and snare on the pads from the first up; the shaker (82) is past the last pad.
+    let out = run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "channel": ch, "part": 2}));
+    let keys: Vec<u8> = notes_of(&s, 0, ch).into_iter().map(|(_, _, key, _)| key).collect();
+    assert_eq!(keys, [60, 66, 62]);
+    assert!(keys.iter().all(|key| loopcraft_project::drum_pads::pad_of(*key).is_some()), "every note plays a pad: {keys:?}");
+    assert_eq!(out["dropped"]["drum notes of a sound the Drum Pads have no pad for"], 1, "{out}");
+    // A melodic part into the same channel keeps its own keys.
+    let other = run(&mut s, "pattern.add", json!({}))["pattern"].as_u64().unwrap() as usize;
+    run(&mut s, "file.importMidi", json!({"path": path, "mode": "intoPattern", "channel": ch, "part": 0, "pattern": other}));
+    assert_eq!(notes_of(&s, other, ch).into_iter().map(|(_, _, key, _)| key).collect::<Vec<_>>(), [36, 38, 36]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn only_the_parts_chosen_come_into_a_project() {
     let dir = folder("parts");

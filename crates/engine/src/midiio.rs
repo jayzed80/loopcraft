@@ -37,7 +37,7 @@ use loopcraft_dsp::SoundFont;
 use loopcraft_midi::{self as midi, What, cc};
 use loopcraft_project::{
     AudioProps, AutoPoint, AutomationClip, BEAT_UNITS, Channel, Clip, ClipSource, CurveMode, MAX_POINTS, MAX_TICK, Marker, MarkerKind, Note, PITCH_RANGE, PPQ,
-    Pattern, Plugin, PluginKind, Project, ROOT_KEY, STEP, Scale, TEMPO_RANGE, Target, drum, drum_machine, soundfont, strings, wavetable,
+    Pattern, Plugin, PluginKind, Project, ROOT_KEY, STEP, Scale, TEMPO_RANGE, Target, drum, drum_machine, drum_pads, soundfont, strings, wavetable,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1136,15 +1136,21 @@ impl Part {
         name.chars().take(MAX_NAME).collect()
     }
 
-    /// The notes as a channel plays them: a Drum Machine (`kit`) takes each percussion key on the
-    /// key of its nearest piece.
-    fn keyed(self, kit: bool, r: &mut Report) -> Vec<Note> {
-        if !kit {
-            return self.notes;
-        }
+    /// The notes as a drum channel of `kind` plays its percussion keys, the inverse of
+    /// [`file_key`]: a Drum Machine takes each on the key of its nearest piece, Drum Pads on the
+    /// pad from the first of them up, a Drum Synth untuned. Any other kind keeps the keys.
+    fn keyed(self, kind: Option<PluginKind>, r: &mut Report) -> Vec<Note> {
+        let (map, lost): (fn(u8) -> Option<u8>, &'static str) = match kind {
+            Some(PluginKind::DrumMachine) => (|key| Some(ROOT_KEY + kit_piece(key)?), "drum notes of a sound the Drum Machine has no piece for"),
+            Some(PluginKind::DrumPads) => {
+                (|key| drum_pads::pad_of(key.checked_add(ROOT_KEY - 36)?).map(drum_pads::key_of), "drum notes of a sound the Drum Pads have no pad for")
+            }
+            Some(PluginKind::DrumSynth) => (|_| Some(ROOT_KEY), ""),
+            _ => return self.notes,
+        };
         let before = self.notes.len();
-        let notes: Vec<Note> = self.notes.into_iter().filter_map(|n| Some(Note { key: ROOT_KEY + kit_piece(n.key)?, ..n })).collect();
-        r.lost("drum notes of a sound the Drum Machine has no piece for", before - notes.len());
+        let notes: Vec<Note> = self.notes.into_iter().filter_map(|n| Some(Note { key: map(n.key)?, ..n })).collect();
+        r.lost(lost, before - notes.len());
         notes
     }
 }
@@ -1521,7 +1527,7 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
     let mut curves: Vec<(String, Target, Vec<(u32, f32)>)> = Vec::new();
     for part in parts {
         let channel = channel_for(&part, font.map(|font| (o.soundfont.as_str(), font)), r);
-        let (kind, kit) = (channel.plugin.kind, channel.plugin.kind == PluginKind::DrumMachine);
+        let kind = channel.plugin.kind;
         // (A new project has room for every part; the open one was asked for it first.)
         let Some(index) = project.add_channel(channel) else { break };
         let id = project.channels.get(index).map_or(0, |c| c.id);
@@ -1561,7 +1567,7 @@ fn place(project: &mut Project, (parts, feeds): (Vec<Part>, &Feeds), file: &Sour
         }
         made.channels.push(index);
         made.sustained += part.sustained;
-        notes.push((id, part.keyed(kit, r)));
+        notes.push((id, part.keyed((kind == PluginKind::DrumMachine).then_some(kind), r)));
     }
     made.notes = notes.iter().map(|(_, notes)| notes.len()).sum();
     let end = notes.iter().flat_map(|(_, notes)| notes).map(|n| n.start.saturating_add(n.len)).max().unwrap_or(0).min(MAX_TICK);
@@ -1698,7 +1704,6 @@ fn into_pattern(s: &mut Session, parts: Vec<Part>, feeds: &Feeds, o: &ImportOpti
     let pattern = o.pattern.unwrap_or(s.pattern);
     let channel = s.project.channels.get(at).ok_or_else(|| missing("channel", at))?;
     let (id, kind) = (channel.id, channel.plugin.kind);
-    let kit = kind == PluginKind::DrumMachine;
     // Every bend of a channel some part plays is left out, the parts not asked for too (`parts`
     // counted those of channels no part plays).
     let bent: BTreeSet<Stream> = parts.iter().flat_map(|p| p.sources.iter().filter(|(_, notes)| **notes > 0).map(|(source, _)| *source)).collect();
@@ -1721,8 +1726,8 @@ fn into_pattern(s: &mut Session, parts: Vec<Part>, feeds: &Feeds, o: &ImportOpti
     r.lost("pitch bend a pattern has no place for", bent.iter().filter_map(|source| Some(feeds.get(source)?.moves)).sum());
     let mut notes = Vec::new();
     for part in parts {
-        let kit = kit && part.drums();
-        notes.extend(part.keyed(kit, &mut r).into_iter().map(|n| Note { start: n.start.saturating_add(o.tick).min(MAX_TICK), ..n }));
+        let drums = (is_drums(kind) && part.drums()).then_some(kind);
+        notes.extend(part.keyed(drums, &mut r).into_iter().map(|n| Note { start: n.start.saturating_add(o.tick).min(MAX_TICK), ..n }));
     }
     let into = s.edit().patterns.get_mut(pattern).ok_or_else(|| missing("pattern", pattern))?.notes.entry(id).or_default();
     let first = into.len();
