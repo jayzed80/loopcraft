@@ -951,7 +951,7 @@ impl Session {
 
     /// The project as the gesture in progress found it, the start of its undo step, when command `id` with `params`
     /// carries that gesture on.
-    pub fn gesture_base(&self, id: &str, params: &Value) -> Option<&Arc<Project>> {
+    pub(crate) fn gesture_base(&self, id: &str, params: &Value) -> Option<&Arc<Project>> {
         let key = gesture_key(id, params)?;
         self.undo.last().filter(|_| self.last_drag.as_ref() == Some(&key)).map(|(began, ..)| began)
     }

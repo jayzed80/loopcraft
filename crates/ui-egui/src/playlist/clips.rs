@@ -704,7 +704,7 @@ fn handle(app: &mut LoopcraftApp, clip: usize, edit: &EditEvent<ClipHandleEdit>)
         // What the clip has now, after the steps before this one.
         let Some(audio) = app.session.project.clips.get(clip).map(|c| c.audio) else { return };
         let mut params = json!({"clip": clip});
-        if let Some(drag) = drag {
+        if let Some(drag) = &drag {
             params["drag"] = json!(drag);
         }
         match step {
@@ -726,8 +726,11 @@ fn handle(app: &mut LoopcraftApp, clip: usize, edit: &EditEvent<ClipHandleEdit>)
                 // The handle of a fade out that reaches silence past the clip's end stands where the
                 // fade begins: moved, it leaves that end where it is. (With none of the fade in
                 // the clip, before or after, the fade is a new one, and ends at the clip's end.)
-                // It is the fade the drag found: taken to the clip's end and back, it is that one again.
-                let began = app.session.gesture_base("playlist.clipProps", &params).and_then(|p| p.clips.get(clip)).map_or(audio, |c| c.audio);
+                // It is the fade the drag found: taken to the clip's end and back, it is that one again,
+                // whatever other command ran meanwhile.
+                let held = app.playlist.fade_drag.take().filter(|(key, _)| drag.as_ref() == Some(key));
+                let began = held.map_or(audio, |(_, began)| began);
+                app.playlist.fade_drag = drag.map(|key| (key, began));
                 let inside = |audio: &AudioProps| audio.fade_out.saturating_sub(audio.fade_out_past);
                 let (param, now, past) = match edge {
                     ClipEdge::In => ("fade_in", audio.fade_in, 0),
@@ -1333,6 +1336,10 @@ mod reversed_tests {
         rig.send("ui.move", json!({"x": handle.x + 60.0 * per_tick, "y": handle.y}));
         let audio = rig.app().session.project.clips[part].audio;
         assert_eq!((audio.fade_out, audio.fade_out_past), (0, 0));
+        // Another edit meanwhile (from a script, say) ends the undo step, not the drag.
+        let steps = rig.app().session.history().0.len();
+        rig.run("channel.step", json!({"channel": 0, "step": 0}));
+        assert_eq!(rig.app().session.history().0.len(), steps + 1);
         // (Past the lane's edge the playlist scrolls along: back is as far from the clip's end as before.)
         let back = handle.x + rig.rect(&format!("playlist.clip.{part}")).right() - right;
         rig.send("ui.move", json!({"x": back, "y": handle.y}));
