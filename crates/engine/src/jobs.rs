@@ -328,8 +328,9 @@ impl RenderJob {
                 (channel.muted, channel.solo) = (!sounding.contains(&i) && !layered.contains(&i), false);
             }
             let ids: Vec<u32> = layered.iter().filter_map(|i| project.channels.get(*i)).map(|c| c.id).collect();
-            for pattern in &mut project.patterns {
-                pattern.notes.retain(|id, _| !ids.contains(id));
+            // Muted, not removed: a pattern's length counts its muted notes, so the stem is as long as the mix.
+            for (_, notes) in project.patterns.iter_mut().flat_map(|p| &mut p.notes).filter(|(id, _)| ids.contains(id)) {
+                notes.iter_mut().for_each(|n| n.muted = true);
             }
             for clip in project.clips.iter_mut().filter(|c| matches!(c.source, ClipSource::Audio { channel } if ids.contains(&channel))) {
                 clip.muted = true;

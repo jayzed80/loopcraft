@@ -2109,7 +2109,15 @@ mod tests {
             note(s, parent, 0, 60);
             run(s, "channel.set", json!({"channel": quiet, "muted": true}));
         };
-        let cases: [(&str, &dyn Fn(&mut Session)); 3] = [("own-notes", &own_notes), ("nested", &nested), ("muted", &muted)];
+        // A child whose own notes make the pattern longer: the parent's stem keeps that length, so the
+        // release of the parent's long note through the child is not cut at the end of the first bar.
+        let longer = |s: &mut Session| {
+            let (parent, child) = (holder(s, "Layer"), synth(s, "Pad"));
+            layer(s, parent, &[child]);
+            run(s, "note.add", json!({"channel": parent, "start": 0, "key": 60, "len": 372}));
+            note(s, child, 768, 67);
+        };
+        let cases: [(&str, &dyn Fn(&mut Session)); 4] = [("own-notes", &own_notes), ("nested", &nested), ("muted", &muted), ("longer", &longer)];
         for (name, build) in cases {
             let mut s = Session::default();
             build(&mut s);
@@ -2125,6 +2133,8 @@ mod tests {
             let mut sum = mix.channels.iter().map(|c| vec![0.0f32; c.len()]).collect::<Vec<_>>();
             for file in stems["files"].as_array().unwrap() {
                 let stem = read(file.as_str().unwrap());
+                let lengths = (stem.channels.first().map(Vec::len), mix.channels.first().map(Vec::len));
+                assert_eq!(lengths.0, lengths.1, "{name}: {file} is not as long as the mix");
                 for (total, side) in sum.iter_mut().zip(&stem.channels) {
                     total.iter_mut().zip(side).for_each(|(t, x)| *t += x);
                 }
