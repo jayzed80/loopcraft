@@ -206,8 +206,25 @@ impl TakeFile {
         }
     }
 
+    /// A write failed (a full disk): what reached the disk is the take, in whole frames, and the
+    /// file's header says so. What was still waiting to be written is lost.
     fn fail(&mut self, e: &std::io::Error) {
-        self.out = None;
+        if let Some(out) = self.out.take() {
+            let (mut file, _waiting) = out.into_parts();
+            let length = file.metadata().map_or(0, |m| m.len());
+            let channels = u64::from(self.channels.max(1));
+            let kept = (length.saturating_sub(WAV_HEAD) / 4).min(self.samples);
+            self.samples = kept - kept % channels;
+            if length >= WAV_HEAD {
+                let bytes = u32::try_from(self.samples * 4).unwrap_or(u32::MAX - WAV_HEAD as u32);
+                // (Best done: a file that cannot be finished still reads back to `samples`.)
+                let _ = file
+                    .set_len(WAV_HEAD + self.samples * 4)
+                    .and_then(|()| file.rewind())
+                    .and_then(|()| file.write_all(&float_wav_head(self.channels, self.rate, bytes)))
+                    .and_then(|()| file.flush());
+            }
+        }
         self.trouble.get_or_insert_with(|| format!("{}: {e}. What was recorded before that is kept", self.path.display()));
     }
 
@@ -1051,5 +1068,77 @@ mod tests {
         assert_eq!(s.execute("options.punch", &json!({})).unwrap()["on"], true);
         assert!(s.inspect()["options"]["monitor_input"] == true && s.inspect()["options"]["punch"] == true);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Records a take in a child process that may write no more than `blocks` of 512 bytes to a
+    /// file, which stands in for a disk that fills up; what the child said.
+    #[cfg(unix)]
+    fn take_cut_short(channels: u16, blocks: u32) -> String {
+        let exe = std::env::current_exe().unwrap();
+        let script = r#"trap '' XFSZ; ulimit -f "$1"; exec "$0" --exact recording::tests::take_on_a_full_disk --ignored --nocapture"#;
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(script)
+            .arg(&exe)
+            .arg(blocks.to_string())
+            .env("LOOPCRAFT_TAKE_CHANNELS", channels.to_string())
+            .env("LOOPCRAFT_TAKE_ROOM", (u64::from(blocks) * 512).to_string())
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success() && text.contains("1 passed"), "{text}");
+        text
+    }
+
+    /// The disk fills part-way through a take: what reached it before is kept and reads back, in
+    /// whole frames, and the file left on disk is a WAV whose header says how long it is.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_cut_short_by_a_full_disk_keeps_what_was_recorded() {
+        // (A mebibyte less the header is an odd number of samples: the stereo take ends mid-frame.)
+        take_cut_short(1, 2048);
+        take_cut_short(2, 2048);
+    }
+
+    /// The disk was full before the take's first frame reached it: an empty take, not an error.
+    #[cfg(unix)]
+    #[test]
+    fn a_take_on_a_disk_already_full_reads_back_empty() {
+        take_cut_short(2, 0);
+    }
+
+    #[test]
+    #[ignore = "run by take_cut_short under a file size limit"]
+    fn take_on_a_full_disk() {
+        let var = |name: &str| std::env::var(name).unwrap().parse::<u64>().unwrap();
+        let (channels, room) = (var("LOOPCRAFT_TAKE_CHANNELS") as usize, var("LOOPCRAFT_TAKE_ROOM"));
+        let dir = std::env::temp_dir().join(format!("loopcraft-recording-fulldisk-{}", std::process::id()));
+        let path = dir.join("take.wav");
+        let mut take = TakeFile::new(path.clone(), 600.0);
+        take.begin(channels as u16, 48_000);
+        // Twenty seconds of a quiet tone, in blocks as an input delivers them.
+        let signal: Vec<f32> = (0..48_000 * 20 * channels).map(|i| (i as f32 * 0.05).sin() * 0.25).collect();
+        for block in signal.chunks(4800) {
+            take.write(block);
+        }
+        let trouble = take.trouble().map(str::to_string);
+        let read = take.read();
+        let bytes = std::fs::read(&path).unwrap();
+        let frames = take.frames() as usize;
+        drop(take);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(trouble.is_some_and(|t| t.contains("What was recorded before that is kept")), "the full disk is reported");
+        let audio = read.unwrap_or_else(|e| panic!("the take is lost ({frames} frames): {e}"));
+        let whole = (room.saturating_sub(WAV_HEAD) / 4) as usize / channels;
+        assert_eq!(frames, whole, "every whole frame that reached the disk is kept, and no more");
+        assert!(audio.channels.iter().all(|c| c.len() == frames));
+        for (i, s) in signal.iter().take(frames * channels).enumerate() {
+            assert_eq!(audio.channels[i % channels][i / channels], *s);
+        }
+        if frames > 0 {
+            let word = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+            assert_eq!(bytes.len(), WAV_HEAD as usize + frames * channels * 4, "no part of a frame is left in the file");
+            assert_eq!((word(4), word(40)), (bytes.len() - 8, frames * channels * 4), "the header says how long the take is");
+        }
     }
 }
