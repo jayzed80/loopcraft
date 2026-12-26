@@ -431,6 +431,13 @@ impl MidiOut {
         self.waiting = None;
     }
 
+    /// Another port takes over, which was told nothing: the devices on the old one stop, and those
+    /// on the new one are told where the song is and start from there, as if it just began to play.
+    pub fn restart(&mut self) {
+        self.halt(0.0);
+        self.parked = None;
+    }
+
     /// The playhead was put on song tick `pos` with the song stopped: the devices that follow are
     /// told the sixteenth at or after it, where a continue would find them. Moved again before
     /// that is handed over, only the last place goes.
@@ -457,8 +464,9 @@ impl MidiOut {
     /// The song moves through `n` frames from frame `frame` of the block, from song tick `pos`,
     /// `tps` ticks a frame. Starting to move, the devices that follow are told where it is and
     /// continue at the next sixteenth (start, from the top of the song); then the clock goes every
-    /// 24th of a quarter note played, through loops and all. The song is only told it is at a tick
-    /// before `until`, where the stretch ends (a loop's end, which is where it comes round).
+    /// 24th of a quarter note played, through loops and all. Both only before song tick `until`,
+    /// where the stretch ends though its last frame may run a hair past it: a clock on it goes
+    /// where a loop comes round, and not at all if the song stops or jumps there.
     pub fn moved(&mut self, frame: usize, n: usize, pos: f64, tps: f64, until: f64) {
         if !self.sync {
             self.halt(frame as f64);
@@ -504,7 +512,8 @@ impl MidiOut {
         let mut due = from + (every - self.since).max(0.0);
         // Room stays for the note offs of the notes that sound, as for a note on.
         let sent = self.held.iter().filter(|h| h.sent).count();
-        while due < ticks - 1e-9 {
+        let last = ticks.min(until - pos);
+        while due < last - 1e-9 {
             self.push(frame as f64 + due / tps, &[CLOCK], SPARE + sent);
             due += every;
         }

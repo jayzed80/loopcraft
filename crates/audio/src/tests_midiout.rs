@@ -286,7 +286,12 @@ fn a_key_struck_again_a_few_blocks_on_is_let_go_first() {
 /// A song of a pattern (with a note held its whole length) and `marker`, playing from the top with
 /// the sync on, in one block of `frames`: what goes out, as (frame, message).
 fn marked(marker: Marker, frames: usize) -> Vec<(u32, Vec<u8>)> {
-    let mut p = Project { tempo: 120.0, markers: vec![marker], ..Project::default() };
+    marked_at(120.0, marker, frames)
+}
+
+/// [`marked`], at `tempo`.
+fn marked_at(tempo: f32, marker: Marker, frames: usize) -> Vec<(u32, Vec<u8>)> {
+    let mut p = Project { tempo, markers: vec![marker], ..Project::default() };
     let source = ClipSource::Pattern { index: 0 };
     p.clips = vec![Clip { track: 0, start: 0, len: 4 * 384, offset: 0, source, muted: false, group: 0, audio: Default::default() }];
     let mut r = Renderer::new(Arc::new(p), Arc::new(SampleBank::new()), SR as f32);
@@ -309,6 +314,60 @@ fn a_marker_stops_or_moves_the_sync_at_its_own_frame() {
     let out = marked(Marker { tick: 48, kind: MarkerKind::Jump, to: 192, ..Marker::default() }, 50_000);
     let after: Vec<_> = out.iter().filter(|(_, m)| m[0] != 0xF8).map(|(_, m)| m.clone()).collect();
     assert_eq!(after, [vec![0xFA], vec![0xFC], vec![0xF2, 8, 0], vec![0xFB]], "{out:?}");
+}
+
+#[test]
+fn no_clock_goes_out_where_the_song_stops_or_jumps() {
+    // At 130 BPM a quarter note is 22153.8 frames: the last frame before the marker runs past it.
+    for (kind, frames) in [(MarkerKind::Stop, 30_000), (MarkerKind::Jump, 60_000)] {
+        let out = marked_at(130.0, Marker { tick: 96, kind, to: 192, ..Marker::default() }, frames);
+        let status: Vec<_> = out.iter().map(|(_, m)| m[0]).collect();
+        let stop = status.iter().position(|s| *s == 0xFC).unwrap_or(0);
+        assert_eq!(status[..stop], [&[0xFA][..], &[0xF8; 24]].concat(), "{kind:?}: {out:?}");
+        if kind == MarkerKind::Jump {
+            assert_eq!(status[stop + 1..stop + 4], [0xF2, 0xFB, 0xF8], "{out:?}");
+        }
+    }
+}
+
+#[test]
+fn the_clock_at_a_loops_end_goes_where_the_loop_comes_round() {
+    // A bar of 384 ticks at 130 BPM is 88615.4 frames, played as 88616.
+    let mut r = Renderer::new(Arc::new(Project { tempo: 130.0, ..Project::default() }), Arc::new(SampleBank::new()), SR as f32);
+    r.set_midi_out(false, true);
+    r.play();
+    r.render(&mut vec![0.0; 2 * 3 * 88_616]);
+    let mut clocks = Vec::new();
+    r.drain_midi(|o| clocks.extend((o.message() == [0xF8]).then_some(o.at)));
+    assert_eq!(clocks.len(), 3 * 96);
+    assert_eq!([clocks[0], clocks[96], clocks[192]], [0, 88_616, 2 * 88_616]);
+}
+
+#[test]
+fn a_port_opened_again_is_told_where_the_song_is_before_the_next_clock() {
+    let mut r = Renderer::new(Arc::new(Project { tempo: 120.0, ..Project::default() }), Arc::new(SampleBank::new()), SR as f32);
+    r.set_midi_out(false, true);
+    let turn = |r: &mut Renderer, frames: usize| {
+        r.render(&mut vec![0.0; 2 * frames]);
+        let mut out = Vec::new();
+        r.drain_midi(|o| out.push(o.message().to_vec()));
+        out
+    };
+    r.play();
+    // Tick 28, past the second sixteenth: it goes on from the third.
+    turn(&mut r, 7000);
+    r.restart_midi_sync();
+    let out = turn(&mut r, 7000);
+    assert_eq!(out[..4], [vec![0xFC], vec![0xF2, 2, 0], vec![0xFB], vec![0xF8]], "{out:?}");
+    // Stopped, the place it was told before is told again.
+    r.stop();
+    r.seek(96.0);
+    assert_eq!(turn(&mut r, 100).last(), Some(&vec![0xF2, 4, 0]));
+    r.seek(96.0);
+    assert!(turn(&mut r, 100).is_empty());
+    r.restart_midi_sync();
+    r.seek(96.0);
+    assert_eq!(turn(&mut r, 100), [vec![0xF2, 4, 0]]);
 }
 
 #[test]

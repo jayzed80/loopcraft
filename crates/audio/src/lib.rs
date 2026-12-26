@@ -1305,6 +1305,13 @@ impl Renderer {
         self.midi_out.silence(0.0);
     }
 
+    /// Another port took the MIDI output's place (or the same one was opened again), and what
+    /// follows the clock there was told nothing yet: with the song playing it is told where the
+    /// song is and continues at the next sixteenth, and no clock goes before that.
+    pub fn restart_midi_sync(&mut self) {
+        self.midi_out.restart();
+    }
+
     /// Hands over what the MIDI output is to send, in order, each `at` frames into the last
     /// [`Renderer::render`] (0 for what came between calls): a host that drains it after each call
     /// sends each one that many frames after the block's own time. Like the metronome, each is

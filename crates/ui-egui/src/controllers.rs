@@ -121,10 +121,14 @@ impl LoopcraftApp {
         self.session.with_renderer(|r| r.drain_midi_unheard(now, |o| settings.midi_send(o.message())));
     }
 
-    /// Before another port opens: the notes that sound on the open one end there. (With an audio
-    /// callback sending them, the output itself lets go of what it sounds as its port closes.)
+    /// Before another port opens: the notes that sound on the open one end there, and what
+    /// follows its clock stops. (With an audio callback sending them, the output itself lets go
+    /// of what it sounds, and stops, as its port closes.)
     pub(crate) fn release_midi_notes(&mut self) {
-        self.session.with_renderer(|r| r.end_midi_notes());
+        self.session.with_renderer(|r| {
+            r.end_midi_notes();
+            r.restart_midi_sync();
+        });
         self.send_unheard(self.now);
     }
 }
@@ -1016,6 +1020,31 @@ midi.programChange {"program":21}"#;
         let script = "transport.stop {}\noptions.set {\"midi_output_port\":\"B\"}\nmidi.programChange {\"program\":19}";
         rig.run("script.run", json!({"text":script}));
         assert_eq!(&sent.borrow()[1..], [("A".into(), vec![0x80, 60, 0]), ("B".into(), vec![0xC0, 19])]);
+    }
+
+    #[test]
+    fn a_port_opened_while_the_song_plays_is_started_before_its_first_clock() {
+        let ports = Ports::new();
+        let sent = ports.sent.clone();
+        let mut rig = crate::rig::Rig::hosted(Session::default(), 1.0 / 60.0, move |mut app| {
+            app.attach_midi_output(Box::new(ports));
+            app
+        });
+        rig.run("options.set", json!({"midi_output_port": "A"}));
+        rig.run("options.midiSync", json!({"on": true}));
+        let play = |rig: &mut crate::rig::Rig| {
+            rig.h.state_mut().session.with_renderer(|r| r.render(&mut [0.0; 48_000]));
+            rig.frames(1);
+        };
+        rig.h.state_mut().session.execute("transport.play", &json!({})).unwrap();
+        play(&mut rig);
+        rig.run("options.set", json!({"midi_output_port": "B"}));
+        play(&mut rig);
+        let sent = sent.borrow();
+        let on = |port: &str| sent.iter().filter(|(p, _)| p == port).map(|(_, m)| m[0]).collect::<Vec<_>>();
+        let (a, b) = (on("A"), on("B"));
+        assert!(a.first() == Some(&0xFA) && a.contains(&0xF8) && a.last() == Some(&0xFC), "started and stopped: {a:02X?}");
+        assert_eq!(b.get(..3), Some(&[0xF2, 0xFB, 0xF8][..]), "the position, continue, then the clock: {b:02X?}");
     }
 
     #[test]

@@ -246,6 +246,8 @@ pub(crate) fn apply_midi_output(app: &mut LoopcraftApp, port: &str) {
             None
         }
     };
+    // An audio callback may have started the sync again while the port was opened, on the old one.
+    app.session.with_renderer(|r| r.restart_midi_sync());
     app.settings.midi_out_applied = Some(port.to_owned());
 }
 
