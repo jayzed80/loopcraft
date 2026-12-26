@@ -23,7 +23,8 @@ pub(crate) const EXPORT_PARAMS: &str = "path (a folder when split), format? (wav
      bits? (16|24|32; FLAC 16|24), bitrate? (MP3 kbit/s: 128|160|192|256|320 and the format's others; Ogg Vorbis 64–500, about), dither? (at 16 bits), tail_mode? (cut|leave|wrap), tail? (seconds), normalize? (peak in dBFS, -60–0), channels? (WAV: stereo|mono|left|right), split? (single|tracks|channels|lanes), \
      include_master? (include the full mix with mixer tracks, default true), master_fx? (false bypasses the master effects), \
      insert_fx? (false bypasses the effects of every insert but the master), \
-     expand? (MIDI: true writes what is heard), one_track? (MIDI: true writes one track for all channels), background? (audio only: true answers at once with {job}: see job.list)";
+     expand? (MIDI: true writes what is heard), one_track? (MIDI: true writes one track for all channels), \
+     markers? (WAV of the song: true writes the playlist markers as cue points), background? (audio only: true answers at once with {job}: see job.list)";
 
 pub const COMMANDS: &[Command] = &[
     cmd("file.exportFlac", "FLAC file…", "File/Export/FLAC file…", "", EXPORT_PARAMS, |s, p| export(s, p, Format::Flac, Split::Single)),
@@ -158,6 +159,9 @@ pub struct RenderOptions {
     pub expand: bool,
     /// A MIDI file holds one track for all channels (a format 0 file); audio formats ignore it.
     pub one_track: bool,
+    /// A WAV file of the song or loop region holds the playlist markers in its range as cue
+    /// points; other formats and patterns ignore it.
+    pub markers: bool,
 }
 
 impl Default for RenderOptions {
@@ -179,6 +183,7 @@ impl Default for RenderOptions {
             include_master: true,
             expand: false,
             one_track: false,
+            markers: false,
         }
     }
 }
@@ -211,6 +216,7 @@ impl RenderOptions {
         self.insert_fx = flag(p, "insert_fx")?.unwrap_or(self.insert_fx);
         self.expand = flag(p, "expand")?.unwrap_or(self.expand);
         self.one_track = flag(p, "one_track")?.unwrap_or(self.one_track);
+        self.markers = flag(p, "markers")?.unwrap_or(self.markers);
         if let Some(v) = p.get("normalize").filter(|v| !v.is_null()) {
             let peak = v.as_f64().filter(|db| (-60.0..=0.0).contains(db));
             self.normalize = Some(peak.ok_or_else(|| Error::BadParam(format!("'normalize' must be -60 to 0 dBFS, not {v}")))? as f32);
@@ -299,8 +305,9 @@ impl RenderOptions {
         audio
     }
 
-    /// `audio` as a file in the format and depth of these options.
-    pub(crate) fn encode(&self, mut audio: AudioBuffer) -> Result<Vec<u8>> {
+    /// `audio` as a file in the format and depth of these options; a WAV file holds `cues` (frames)
+    /// as cue points.
+    pub(crate) fn encode(&self, mut audio: AudioBuffer, cues: &[usize]) -> Result<Vec<u8>> {
         if self.dither && self.bits == 16 && !matches!(self.format, Format::Mp3 | Format::Ogg) {
             dither(&mut audio, 16);
         }
@@ -308,7 +315,8 @@ impl RenderOptions {
             Format::Flac => encode_flac(&audio, u64::from(self.bits)),
             Format::Mp3 => encode_mp3(&audio, self.bitrate).map_err(Error::Io)?,
             Format::Ogg => encode_ogg(&audio, self.bitrate).map_err(Error::Io)?,
-            _ => encode_wav(&audio, WavFormat::from_bits(u64::from(self.bits)).unwrap_or_default()),
+            _ => mark_wav(encode_wav(&audio, WavFormat::from_bits(u64::from(self.bits)).unwrap_or_default()), cues)
+                .map_err(|e| Error::Io(format!("the WAV file could not be made: {e}")))?,
         })
     }
 }
@@ -548,7 +556,7 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
     drop(json);
     let stem = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("package");
     let mut unpack: Option<Unpack> = None;
-    let mut unpacked = 0;
+    let mut unpacked = Vec::new();
     let names: Vec<String> = archive.names().iter().filter(|name| name.starts_with(SAMPLES)).cloned().collect();
     let packaged: Vec<String> = samplers(&mut project).map(|sample| sample.clone()).collect();
     let written = names.iter().try_for_each(|name| -> Result<()> {
@@ -561,9 +569,9 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
             Some(into) => into,
             None => unpack.insert(Unpack::new(Path::new(path), stem).map_err(|e| io(&format_args!("cannot make a folder to unpack into: {e}")))?),
         };
-        let target = into.write(name, &data).map_err(|e| io(&format_args!("cannot unpack {name}: {e}")))?;
-        point(samplers(&mut project), &packaged, name, &target.to_string_lossy());
-        unpacked += 1;
+        let target = into.write(name, &data).map_err(|e| io(&format_args!("cannot unpack {name}: {e}")))?.to_string_lossy().into_owned();
+        point(samplers(&mut project), &packaged, name, &target);
+        unpacked.push(target);
         Ok(())
     });
     let written = written.and_then(|()| unpack.as_ref().map_or(Ok(()), |into| into.check().map_err(|e| io(&e))));
@@ -579,9 +587,12 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
     let folder = unpack.as_ref().map(|into| into.folder().to_string_lossy().into_owned());
     drop(archive);
     drop(bytes);
+    // A path read before in this session may hold other bytes now: the folder it was in can have
+    // been removed, and this open made a new one by the same name.
+    s.forget_files(&unpacked);
     // Save asks for a place: the package itself is not a project file to overwrite.
     let warnings = s.replace_project(project, None);
-    Ok(json!({"folder": folder, "samples": unpacked, "warnings": warnings}))
+    Ok(json!({"folder": folder, "samples": unpacked.len(), "warnings": warnings}))
 }
 
 #[cfg(test)]
@@ -592,7 +603,7 @@ mod tests {
     use loopcraft_project::{Plugin, PluginKind};
 
     use super::*;
-    use loopcraft_project::{Channel, Clip, Pattern};
+    use loopcraft_project::{Channel, Clip, Marker, MarkerKind, PPQ, Pattern};
 
     fn run(s: &mut Session, id: &str, p: Value) -> Value {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
@@ -871,6 +882,42 @@ mod tests {
         point(samples.iter_mut(), &packaged, "samples/a.wav", "samples/song_unpacked/samples/a.wav");
         point(samples.iter_mut(), &packaged, "samples/song_unpacked/samples/a.wav", "samples/song_unpacked/samples/song_unpacked/samples/a.wav");
         assert_eq!(samples, ["samples/song_unpacked/samples/a.wav", "samples/song_unpacked/samples/song_unpacked/samples/a.wav"]);
+    }
+
+    #[test]
+    fn a_path_unpacked_again_after_its_folder_was_removed_plays_the_new_bytes() {
+        let dir = temp("unpack-again");
+        let path = dir.join("song.zip");
+        let mut s = Session::default();
+        let mut open = |hz: f32| {
+            let wav = encode_wav(&tone(hz), WavFormat::Pcm16);
+            package_of(&path, &[("samples/a.wav", wav.as_slice())]);
+            let opened = run(&mut s, "file.openZip", json!({"path": path}));
+            assert_eq!(opened["folder"], dir.join("song_unpacked").to_str().unwrap(), "{opened}");
+            let i = s.project.channels.iter().position(|ch| ch.plugin.sample.ends_with("a.wav")).unwrap();
+            let sample = s.project.channels[i].plugin.sample.clone();
+            let heard = s.sample(&sample).unwrap().channels.clone();
+            assert_eq!(heard, loopcraft_audiofile::decode(wav, Some("wav")).unwrap().channels);
+            // What the audio editor holds of the sample (edits, a gain envelope, marks, a selection)
+            // was made on the old bytes, so the open drops it.
+            let editor = &s.view.audio_editor;
+            let fresh = editor.edits.is_empty() && editor.envelope.is_empty() && editor.markers.is_empty() && editor.selection.is_none();
+            assert!(s.editing.work.is_none() && fresh, "nothing made on the old bytes is left");
+            run(&mut s, "audio.edit", json!({"channel": i}));
+            run(&mut s, "audio.op", json!({"op": "reverse"}));
+            run(&mut s, "audio.envelope", json!({"points": [[0, -60]]}));
+            run(&mut s, "audio.marker", json!({"at": 300}));
+            run(&mut s, "audio.select", json!({"from": 100, "to": 200}));
+            assert!(!s.view.audio_editor.markers.is_empty() && s.view.audio_editor.selection.is_some());
+            std::fs::remove_dir_all(dir.join("song_unpacked")).unwrap();
+            let revision = s.sample_revision(&sample);
+            (sample, revision)
+        };
+        let (first, before) = open(220.0);
+        let (again, after) = open(330.0);
+        assert_eq!(first, again, "the second open reuses the freed path");
+        assert!(after > before, "a picture of the sample is redrawn");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1434,6 +1481,75 @@ mod tests {
         reverb(&mut s, 903, true);
         let warnings = loop_export(&mut s, &dir.join("two.wav"), json!({}));
         assert!(warnings.len() == 2 && warnings[0] != warnings[1] && warnings.iter().all(|w| w.contains("Big Verb")), "{warnings:?}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn playlist_markers_become_cue_points_of_a_wav_file_when_asked() {
+        let (mut s, dir) = demo();
+        let mut project = (*s.project).clone();
+        project.tempo = 120.0;
+        let marker = |tick: u32| Marker { tick, name: format!("at {tick}"), ..Marker::default() };
+        let bar = project.bar_ticks();
+        // Two beats into the song, the loop region's (bar 2) start, a beat into it and end, and one past it.
+        project.markers = vec![marker(PPQ), marker(2 * PPQ), marker(bar), marker(bar + PPQ), marker(2 * bar), marker(3 * bar)];
+        s.replace_project(project, None);
+        run(&mut s, "transport.loop", json!({"start": bar, "end": bar * 2}));
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let base = json!({"sample_rate": 48000, "tail_mode": "cut", "bits": 24});
+        let mut export = |name: &str, options: Value| {
+            export(&mut s, "file.export", &dir.join(name), &[base.clone(), options]);
+            std::fs::read(at(name)).unwrap()
+        };
+        let marked = export("marked.wav", json!({"mode": "song", "markers": true}));
+        assert_eq!(loopcraft_audiofile::wav_markers(&marked), [24000, 48000, 96000, 120_000, 192_000, 288_000]);
+        // Off, the default: the same audio and no cue points.
+        let (plain, off) = (export("plain.wav", json!({"mode": "song"})), export("off.wav", json!({"mode": "song", "markers": false})));
+        assert!(plain == off && loopcraft_audiofile::wav_markers(&plain).is_empty());
+        assert!(read(&at("marked.wav")) == read(&at("plain.wav")), "the cue points change nothing that is heard");
+        // The loop region's file counts from the region's start and holds only the markers in it:
+        // the one on its end is where the file has already ended.
+        assert_eq!(loopcraft_audiofile::wav_markers(&export("loop.wav", json!({"mode": "loop", "markers": true}))), [0, 24000]);
+        assert_eq!(read(&at("loop.wav")).frames(), 96000);
+        // A pattern has no playlist markers, and other formats take none.
+        assert!(loopcraft_audiofile::wav_markers(&export("pattern.wav", json!({"mode": "pattern", "markers": true}))).is_empty());
+        let flac = export("song.flac", json!({"mode": "song", "markers": true, "format": "flac"}));
+        assert!(loopcraft_audiofile::wav_markers(&flac).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn cue_points_sit_where_skips_jumps_and_stops_take_the_song() {
+        let (mut s, dir) = demo();
+        let mut project = (*s.project).clone();
+        project.tempo = 120.0;
+        let bar = project.bar_ticks();
+        let marker = |tick: u32, kind: MarkerKind, to: u32| Marker { tick, kind, to, ..Marker::default() };
+        let plain = |tick: u32| marker(tick, MarkerKind::Plain, 0);
+        project.markers = vec![
+            plain(PPQ),
+            // Reached 2 s in, and goes on at the next marker, two bars on, on the same frame.
+            marker(bar, MarkerKind::Skip, 0),
+            plain(3 * bar),
+            // Reached 4 s in, and goes on at bar 6 (no marker there), over the marker at bar 5.
+            marker(4 * bar, MarkerKind::Jump, 6 * bar),
+            plain(5 * bar),
+            plain(7 * bar),
+            // The song ends 8 s in, before bar 9.
+            marker(8 * bar, MarkerKind::Stop, 0),
+            plain(9 * bar),
+        ];
+        s.replace_project(project, None);
+        let path = dir.join("song.wav");
+        export(&mut s, "file.export", &path, &[json!({"mode": "song", "markers": true, "sample_rate": 48000, "tail_mode": "cut"})]);
+        let cues = loopcraft_audiofile::wav_markers(&std::fs::read(&path).unwrap());
+        let frames = read(path.to_str().unwrap()).frames();
+        // (To the end of the block the stop marker falls in.)
+        assert!((384_000..385_024).contains(&frames), "the song stops at the stop marker: {frames}");
+        // The stop marker's own cue is there only when the file goes on past it.
+        let before_stop: Vec<usize> = cues.iter().copied().filter(|f| *f < 384_000).collect();
+        assert_eq!(before_stop, [24000, 96000, 192_000, 288_000]);
+        assert!(cues.iter().all(|f| *f < frames) && cues.len() <= 5, "{cues:?} in {frames} frames");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

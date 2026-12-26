@@ -22,7 +22,7 @@ use craft::ui::style::DataColor;
 use egui::{Pos2, Rect, Ui, pos2, vec2};
 use loopcraft_dsp::AudioBuffer;
 use loopcraft_engine::views::Tool;
-use loopcraft_project::{CLIP_GAIN_DB, Clip, ClipSource, FadeCurve, PPQ, Project};
+use loopcraft_project::{CLIP_GAIN_DB, Clip, ClipSource, FadeCurve, PPQ, Project, sampler};
 use serde_json::{Value, json};
 
 use super::{ClipDrag, ClipMenuAt};
@@ -141,8 +141,11 @@ impl ClipLaneData<'_> {
                     // The whole sample under an audio clip: the lane's trim and slip stop at it.
                     source: shown.sample.as_ref().map(|sample| sample_range(project, clip, &sample.buffer)),
                     handles: audio.then(|| {
-                        let mut handles =
-                            ClipHandles::new(gain_position(clip.audio.gain), grid::tick(clip.audio.fade_in as f32), grid::tick(clip.audio.fade_out as f32));
+                        let mut handles = ClipHandles::new(
+                            gain_position(clip.audio.gain),
+                            grid::tick(clip.audio.fade_in as f32),
+                            grid::tick(clip.audio.fade_out.saturating_sub(clip.audio.fade_out_past) as f32),
+                        );
                         handles.gain_origin = Some(clip.audio.gain);
                         handles
                     }),
@@ -231,24 +234,47 @@ impl ClipLaneData<'_> {
         let picture = face.picture;
         if let Some(sample) = self.shown.iter().find(|shown| shown.index == index).and_then(|shown| shown.sample.as_ref()) {
             let ticks = sample_ticks(self.project, clip, &sample.buffer);
-            let inner = Rect::from_min_size(pos2(picture.left() - lead(clip, ticks) * ppt, picture.top()), vec2((ticks * ppt).max(1.0), picture.height()));
-            if let Some(peaks) = sample.peaks(cx.painter.ctx(), self.project, inner.width()) {
-                plots::waveform_from(cx, inner, &peaks, clip.audio.reversed);
+            // A reversed clip draws the sample as its sampler plays it: stretched, at its pitch, in
+            // the order it plays it, and only what it plays (it can fall silent before its end).
+            let channel = match clip.source {
+                ClipSource::Audio { channel } => self.project.channels.iter().find(|c| c.id == channel),
+                _ => None,
+            };
+            let (ticks, drawn, mirrored, (lead, shown)) = match channel.filter(|_| clip.audio.reversed) {
+                Some(ch) => {
+                    let (rate, time) = loopcraft_engine::clips::sampler_pace(self.project, clip);
+                    let (ticks, rate) = (ticks * time as f32, rate as f32);
+                    let reversing = ch.plugin.get(sampler::REVERSE) >= 0.5;
+                    let window = played_window(&ch.plugin, clip, ticks, rate);
+                    (ticks, ticks / rate.max(1e-6), !reversing, window.unwrap_or((0.0, 0.0)))
+                }
+                None => (ticks, ticks, clip.audio.reversed, (lead(clip, ticks), clip.len as f32)),
+            };
+            let inner = Rect::from_min_size(pos2(picture.left() - lead * ppt, picture.top()), vec2((drawn * ppt).max(1.0), picture.height()));
+            // (One that starts past the end of the sample plays none of it, either way round.)
+            if (clip.offset as f32) < ticks
+                && shown > 0.0
+                && let Some(peaks) = sample.peaks(cx.painter.ctx(), self.project, inner.width())
+            {
+                let played = Rect::from_x_y_ranges(picture.left()..=picture.left() + shown * ppt, picture.y_range());
+                cx.clipped(played, |cx| plots::waveform_from(cx, inner, &peaks, mirrored));
             }
         }
         let (audio, top, floor) = (clip.audio, picture.top(), picture.bottom());
         // The fade-in square's start edge and the fade-out square's end edge are where the fades end.
         let reach_in = face.handles.map_or(audio.fade_in as f32 * ppt, |squares| squares[1].left() - picture.left());
-        let reach_out = face.handles.map_or(-(audio.fade_out as f32) * ppt, |squares| squares[2].right() - picture.right());
+        // (A fade out can reach silence past the clip's end: it is drawn from there.)
+        let past = audio.fade_out_past as f32 * ppt;
+        let reach_out = face.handles.map_or(-(audio.fade_out as f32) * ppt, |squares| squares[2].right() - picture.right() - past);
         let ink = DataColor::from(cx.ink());
         cx.with_draw(|draw| {
-            for (fade, corner, reach, shape) in
-                [(audio.fade_in, picture.left(), reach_in, audio.curve_in), (audio.fade_out, picture.right(), reach_out, audio.curve_out)]
+            for (out, fade, corner, reach, shape) in
+                [(false, audio.fade_in, picture.left(), reach_in, audio.curve_in), (true, audio.fade_out, picture.right() + past, reach_out, audio.curve_out)]
             {
                 if fade == 0 || reach == 0.0 {
                     continue;
                 }
-                let ramp = fade_line(corner, reach, top, floor, shape);
+                let ramp = fade_line(corner, reach, top, floor, shape, fade_span(clip, out));
                 // What the fade takes away: the room between the clip's top and the ramp.
                 let mut taken = ramp.clone();
                 taken.push(pos2(corner, top));
@@ -273,10 +299,13 @@ impl ClipLaneData<'_> {
             let overlap = Rect::from_min_max(pos2(x(b.start), picture.top()), pos2(x(a.end()), picture.bottom()));
             cx.clipped(overlap, |cx| {
                 let ink = DataColor::from(cx.ink());
-                let fades = [(x(a.end()), -(a.audio.fade_out as f32), a.audio.curve_out), (x(b.start), b.audio.fade_in as f32, b.audio.curve_in)];
+                let fades = [
+                    (x(a.end()), -(a.audio.fade_out as f32), a.audio.curve_out, fade_span(a, true)),
+                    (x(b.start), b.audio.fade_in as f32, b.audio.curve_in, fade_span(b, false)),
+                ];
                 cx.with_draw(|draw| {
-                    for (corner, ticks, shape) in fades {
-                        draw.stroke(&PaintShape::Path(fade_line(corner, ticks * ppt, picture.top(), picture.bottom(), shape)), StrokeWidth::Thin, ink);
+                    for (corner, ticks, shape, span) in fades {
+                        draw.stroke(&PaintShape::Path(fade_line(corner, ticks * ppt, picture.top(), picture.bottom(), shape, span)), StrokeWidth::Thin, ink);
                     }
                 });
             });
@@ -922,6 +951,9 @@ pub(super) fn menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip:
         if item(ui, "chop", "Chop at transients…", !audio.reversed) {
             dialog = Some(("chopClip", json!({"clip": clip})));
         }
+        if item(ui, "chopMarkers", "Chop at markers", !app.session.marker_cuts(c).is_empty()) {
+            action = Some(("playlist.chopMarkers", json!({"clip": clip})));
+        }
         if item(ui, "stripSilence", "Strip silence…", !audio.reversed) {
             dialog = Some(("stripSilence", json!({"clip": clip})));
         }
@@ -991,6 +1023,81 @@ fn sample_ticks(project: &Project, clip: &Clip, buf: &AudioBuffer) -> f32 {
     if ticks.is_finite() { ticks.max(0.0) } else { 0.0 }
 }
 
+/// [`reversed_window`] of `clip` as the sampler `p` plays it, from where its random start puts it.
+fn played_window(p: &loopcraft_project::Plugin, clip: &Clip, ticks: f32, rate: f32) -> Option<(f32, f32)> {
+    let (region, _) = sampler::regions(p);
+    let ahead = loopcraft_engine::clips::start_drawn(p) as f32 * (region.1 - region.0) * ticks;
+    reversed_window(clip.offset as f32 + ahead, clip.len as f32, ticks, region, rate, p.get(sampler::REVERSE) >= 0.5)
+}
+
+/// Where a reversed clip `len` ticks long at `offset` draws its sample, `ticks` long as its
+/// sampler plays it (stretched copy and all), of which the sampler plays the `region` (fractions)
+/// at `rate` ticks of sample a tick: how far before the clip's start the sample, drawn at that
+/// rate, begins, and for how many ticks from the clip's start it plays the region before falling
+/// silent. `None` when it plays none of it. The sample is drawn mirrored, but a `reversing`
+/// sampler counts the offset from its region's end, so the clip plays it forwards, as drawn.
+fn reversed_window(offset: f32, len: f32, ticks: f32, region: (f32, f32), rate: f32, reversing: bool) -> Option<(f32, f32)> {
+    let (lo, hi) = (region.0.clamp(0.0, 1.0) * ticks, region.1.clamp(0.0, 1.0) * ticks);
+    let rate = if rate.is_finite() && rate > 0.0 { rate } else { 1.0 };
+    // It plays from where its length reaches in the region (or the region ends) back to its offset.
+    let top = (offset + len * rate).min(hi - lo);
+    let lead = if reversing { hi - top } else { ticks - lo - top };
+    (top > offset).then_some((lead / rate, (top - offset) / rate))
+}
+
+#[cfg(test)]
+mod reversed_tests {
+    use loopcraft_project::{Clip, ClipSource, Plugin, PluginKind, sampler};
+
+    use super::{played_window, reversed_window};
+
+    #[test]
+    fn a_reversed_clip_is_drawn_from_where_the_random_start_puts_it() {
+        let mut p = Plugin::new(PluginKind::Sampler);
+        let clip =
+            |offset, len| Clip { track: 0, start: 0, len, offset, source: ClipSource::Audio { channel: 0 }, muted: false, group: 0, audio: Default::default() };
+        assert_eq!(played_window(&p, &clip(0, 1152), 768.0, 1.0), Some((0.0, 768.0)));
+        assert!(p.set(sampler::RANDOM_START, 0.5));
+        // It starts 48 of the sample's 768 ticks in, so it reaches the sample's end as much sooner.
+        let shown = played_window(&p, &clip(0, 1152), 768.0, 1.0).unwrap_or_default().1;
+        assert!((shown - 720.0).abs() < 0.5, "{shown}");
+        // The silent part a cut leaves after that draws nothing.
+        assert_eq!(played_window(&p, &clip(720, 432), 768.0, 1.0), None);
+    }
+
+    #[test]
+    fn a_reversed_clip_shows_only_what_its_sampler_region_plays() {
+        // A 192-tick sample whose sampler plays its first half: a 192-tick reversed clip plays
+        // the half from its end back, then is silent.
+        let half = (0.0, 0.5);
+        let (lead, shown) = reversed_window(0.0, 192.0, 192.0, half, 1.0, false).unwrap_or_default();
+        assert!(shown < 192.0 && lead > 0.0, "the silence stays blank and the second half out of sight: {lead} {shown}");
+        // Cut at 144, the tail lies past the region: it draws nothing.
+        assert_eq!(reversed_window(144.0, 48.0, 192.0, half, 1.0, false), None);
+        // With the whole sample, the window is the clip's own.
+        let whole = (0.0, 1.0);
+        assert_eq!(reversed_window(0.0, 192.0, 192.0, whole, 1.0, false), Some((0.0, 192.0)));
+    }
+
+    #[test]
+    fn a_reversed_clip_shows_its_sample_as_its_sampler_plays_it() {
+        let whole = (0.0, 1.0);
+        // A sampler that stretches the 192-tick sample to 384 ticks: sliced at 192, the first
+        // slice (offset 192) shows the mirrored copy's first half, the loud end, and the second
+        // slice (offset 0) its quiet half.
+        assert_eq!(reversed_window(192.0, 192.0, 384.0, whole, 1.0, false), Some((0.0, 192.0)));
+        assert_eq!(reversed_window(0.0, 192.0, 384.0, whole, 1.0, false), Some((192.0, 192.0)));
+        // An octave up, a 192-tick clip plays the whole sample in its first 96 ticks.
+        assert_eq!(reversed_window(0.0, 192.0, 192.0, whole, 2.0, false), Some((0.0, 96.0)));
+        // Sliced at 96, the tail plays nothing.
+        assert_eq!(reversed_window(192.0, 96.0, 192.0, whole, 2.0, false), None);
+        // A reversing sampler plays it forwards from its start: drawn unmirrored, the slice
+        // that keeps the clip's end (offset 0) shows the second half, the loud one.
+        assert_eq!(reversed_window(96.0, 96.0, 192.0, whole, 1.0, true), Some((0.0, 96.0)));
+        assert_eq!(reversed_window(0.0, 96.0, 192.0, whole, 1.0, true), Some((96.0, 96.0)));
+    }
+}
+
 /// How far the sample `ticks` long begins before `clip` does: its trim; reversed, it plays what it
 /// shows forwards from the far end back, so the mirrored sample lies with the end of that part at
 /// the clip's start.
@@ -1006,11 +1113,79 @@ fn sample_range(project: &Project, clip: &Clip, buf: &AudioBuffer) -> TimeRange 
 }
 
 /// The line a fade's level follows: from nothing at the clip's `corner` (at `floor`) to full
-/// level `reach` points into the clip (at `top`), shaped as the fade is.
-fn fade_line(corner: f32, reach: f32, top: f32, floor: f32, shape: FadeCurve) -> Vec<Pos2> {
+/// level `reach` points into the clip (at `top`), shaped as the fade is. `span` is where in the
+/// whole fade the clip's own starts and how much of it that is ([`fade_span`]).
+fn fade_line(corner: f32, reach: f32, top: f32, floor: f32, shape: FadeCurve, (from, part): (f64, f64)) -> Vec<Pos2> {
     let steps = if shape == FadeCurve::Linear { 1 } else { FADE_STEPS };
     let at = |step: usize| step as f32 / steps as f32;
-    (0..=steps).map(|step| pos2(corner + reach * at(step), floor + (top - floor) * shape.level(f64::from(at(step))) as f32)).collect()
+    let level = |step: usize| shape.level(from + part * f64::from(at(step))) as f32;
+    (0..=steps).map(|step| pos2(corner + reach * at(step), floor + (top - floor) * level(step))).collect()
+}
+
+/// Where in the whole fade the fade in (or, with `out`, out) of `clip` starts at its edge, and
+/// how much of the whole fade it is: a fade a marker cut left a part runs on from where it was.
+fn fade_span(clip: &Clip, out: bool) -> (f64, f64) {
+    let slice = clip.audio.marker_slice.unwrap_or_default();
+    let (fade, cut) = if out { (clip.audio.fade_out, slice.fade_out) } else { (clip.audio.fade_in, slice.fade_in) };
+    if !cut.inherited(fade) {
+        return (0.0, 1.0);
+    }
+    let whole = f64::from(cut.len);
+    (f64::from(cut.trimmed) / whole, f64::from(fade) / whole)
+}
+
+#[test]
+fn a_fade_a_marker_cut_left_is_drawn_on_from_where_it_was_at_the_cut() {
+    use loopcraft_project::{MarkerSlice, SliceFade};
+
+    let shape = FadeCurve::EqualPower;
+    // A 96-tick fade, drawn whole: halfway through it is at its middle step.
+    let whole = fade_line(0.0, 96.0, 0.0, 80.0, shape, (0.0, 1.0));
+    let mut clip = Clip { track: 0, start: 0, len: 48, offset: 0, source: ClipSource::Audio { channel: 0 }, muted: false, group: 0, audio: Default::default() };
+    (clip.audio.fade_in, clip.audio.fade_out) = (48, 48);
+    assert_eq!(fade_span(&clip, false), (0.0, 1.0), "a fade of its own starts at its edge");
+    // Each half the cut left plays its 48 ticks from where the whole fade was at the cut.
+    let cut = SliceFade { kept: 48, len: 96, trimmed: 48, delayed: true };
+    clip.audio.marker_slice = Some(MarkerSlice { before: 48, after: 48, fade_in: cut, fade_out: cut, ..Default::default() });
+    for out in [false, true] {
+        let part = fade_line(0.0, 48.0, 0.0, 80.0, shape, fade_span(&clip, out));
+        assert!((part[0].y - whole[FADE_STEPS / 2].y).abs() < 1e-4, "{out}: {} {}", part[0].y, whole[FADE_STEPS / 2].y);
+        assert!((part[FADE_STEPS].y - whole[FADE_STEPS].y).abs() < 1e-4);
+    }
+    // One set on the part since is its own again.
+    clip.audio.fade_in = 24;
+    assert_eq!(fade_span(&clip, false), (0.0, 1.0));
+}
+
+/// Chop at markers cuts a clip of a marked sample at its markers, and is not offered for one of an unmarked sample.
+#[test]
+fn the_clip_menu_chops_at_the_markers_of_a_marked_sample_only() {
+    use loopcraft_engine::Session;
+
+    let mut session = Session::default();
+    let audio = || AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 16_000]] };
+    session.add_marked_sample("marked.wav", audio(), vec![2000, 6000, 12_000]);
+    session.add_sample("plain.wav", audio());
+    for (track, sample) in [(0, "marked.wav"), (1, "plain.wav")] {
+        let channel = session.execute("channel.add", &json!({"kind": "sampler", "sample": sample})).unwrap()["channel"].clone();
+        session.execute("playlist.addClip", &json!({"audio": channel, "track": track, "start": 0, "len": 384})).unwrap();
+    }
+    let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+    let tempo = f64::from(rig.app().session.project.tempo);
+    let at = |frame: f64| (frame / 8000.0 * tempo / 60.0 * f64::from(PPQ)).round() as u32;
+    let open = |rig: &mut crate::rig::Rig, clip: usize| {
+        let shown = rig.rect(&format!("playlist.clip.{clip}"));
+        rig.click_at(pos2(shown.left() + shown.width().min(10.0) / 2.0, shown.bottom() - 5.0), json!({"button": "secondary", "alt": true}));
+        rig.click("playlist.menu.chopMarkers");
+    };
+    open(&mut rig, 1);
+    // Disabled: not even tried, so no refusal shows in the status bar.
+    assert!(rig.app().session.project.clips.len() == 2 && !rig.app().status.contains("marker"), "{}", rig.app().status);
+    rig.key("Escape");
+    open(&mut rig, 0);
+    let starts: Vec<_> = rig.app().session.project.clips.iter().filter(|c| c.track == 0).map(|c| c.start).collect();
+    let expected: Vec<_> = [0.0, 2000.0, 6000.0, 12_000.0].into_iter().map(at).filter(|tick| *tick < 384).collect();
+    assert_eq!(starts, expected);
 }
 
 #[test]

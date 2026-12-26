@@ -5,6 +5,7 @@
 //! | Method | Params | Result |
 //! |---|---|---|
 //! | `engine.execute` | `command`, `params?` | the command's result |
+//! | `engine.executeWithin` | `command`, `params?`, `read_roots` | as `engine.execute`, the files a named preset reads held to those folders |
 //! | `engine.commands` | | every command: id, label, menu, shortcut, params |
 //! | `engine.inspect` | | project, selection, transport, view, file state, meters |
 //! | `ui.widgets` | `prefix?` | automation key (`id`) and rect (`x`, `y`, `w`, `h`) of every control in the window's access tree; `value`, where a control has one, is what a screen reader is told of it (`+3.2 dB` on a fader or a peak read-out, `Position: 5:01:00` on the transport's display, `Voices: 3` in the performance monitor, a knob's setting in its units); `hint: false` on a control that shows nothing in the hint bar |

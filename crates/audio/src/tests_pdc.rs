@@ -2,6 +2,7 @@
 
 use super::tests_more::{plugin_with, rms, sine, through};
 use super::*;
+use loopcraft_dsp::gain_to_db;
 use loopcraft_project::{Channel, EffectSlot, Note, Plugin, PluginKind, STEP, Send, envelope_controller as ev, maximizer as mx, peak_controller as pk};
 
 const RATE: u32 = 44100;
@@ -166,7 +167,7 @@ fn the_metronome_waits_with_the_mix_and_the_delays_are_staged_not_made_in_a_bloc
     assert_eq!((r.load.allocations, r.latency()), (warm, 0));
 }
 
-/// The highest level of `x` between its samples, as the loudness meter reads true peak.
+/// The highest level of `x` between its samples, as the Maximizer reads it.
 fn true_peak(x: &[f32]) -> f32 {
     let mut between = meter::TruePeak::default();
     x.iter().fold(0.0f32, |top, s| top.max(between.push(*s)).max(s.abs()))
@@ -179,6 +180,134 @@ fn distortion(x: &[f32], hz: f32) -> f32 {
     let (sin, cos) = (2.0 * sin / x.len() as f64, 2.0 * cos / x.len() as f64);
     let rest: Vec<f32> = x.iter().enumerate().map(|(i, s)| (f64::from(*s) - sin * wave(i).0 - cos * wave(i).1) as f32).collect();
     rms(&rest) / (sin.hypot(cos) as f32 * std::f32::consts::FRAC_1_SQRT_2)
+}
+
+/// A full-scale tone at two fifths of the rate, set so that no sample falls near a crest: the
+/// samples top out half a dB under its amplitude, 1, which is its true peak.
+fn crests_between(frames: usize) -> Vec<f32> {
+    let phase = std::f32::consts::FRAC_PI_2 + std::f32::consts::PI / 10.0;
+    (0..frames).map(|i| (std::f32::consts::TAU * 0.4 * (i % 5) as f32 + phase).sin()).collect()
+}
+
+#[test]
+fn the_loudness_meter_reads_the_crests_a_bright_tone_hides_between_its_samples() {
+    let tone = crests_between(4410);
+    // Read once the interpolator holds nothing but the tone: it rings for its first samples.
+    let mut between = meter::MeterPeak::default();
+    for s in &tone[..64] {
+        between.push(*s);
+    }
+    let read = tone[64..].iter().fold(0.0f32, |top, s| top.max(between.push(*s)));
+    let sampled = peak(&tone);
+    assert!(sampled < 0.96, "the samples miss the crests: {sampled}");
+    assert!(read > sampled * 1.03 && read < 1.05, "{read} for samples up to {sampled}");
+}
+
+/// A full-scale cosine of `hz` at `sr`, `phase` into its cycle at the first sample.
+fn cosine(sr: f32, hz: f32, phase: f64, frames: usize) -> Vec<f32> {
+    (0..frames).map(|i| (std::f64::consts::TAU * f64::from(hz) * i as f64 / f64::from(sr) + phase).cos() as f32).collect()
+}
+
+/// The tones whose samples fall the same few ways every period, the worst case for reading what
+/// is between them: at `a / b` of the rate, `b` up to twelve, from a sixth of the rate to 20 kHz.
+fn tones_near_half_the_rate(sr: f32) -> impl Iterator<Item = (usize, usize)> {
+    let gcd = |mut a: usize, mut b: usize| {
+        while b > 0 {
+            (a, b) = (b, a % b);
+        }
+        a
+    };
+    (2..=12usize).flat_map(|b| (1..b).map(move |a| (a, b))).filter(move |&(a, b)| gcd(a, b) == 1 && a * 6 >= b && sr * a as f32 / b as f32 <= 20000.0)
+}
+
+/// The true peak the Loudness Meter reads of `input` on both sides at `sr`, in dB, with a tenth
+/// of a second of silence after it, so that its last reading has heard all of it.
+fn metered(sr: f32, input: &[f32]) -> f32 {
+    let (mut meter, key) = (meter::Loudness::new(sr), [Vec::new(), Vec::new()]);
+    let ctx = more::Ctx { key: &key, sr, tempo: 120.0, song: more::Song::default(), mix: 1.0 };
+    for block in [input, &vec![0.0; sr as usize / 10 + 64]].concat().chunks(500) {
+        meter.process(block, block, &ctx);
+    }
+    meter.readings()[3]
+}
+
+#[test]
+fn the_loudness_meter_never_reads_a_true_peak_under_the_samples() {
+    // 19.2 kHz at 48 kHz brought up over a second, its samples on its crests at full scale. No
+    // phase of Annex 2 falls on a sample, and the four between them read it a quarter of a dB low.
+    let ramped: Vec<f32> = cosine(48000.0, 19200.0, 0.0, 96000).iter().enumerate().map(|(i, s)| s * (i as f32 / 48000.0).min(1.0)).collect();
+    let (read, sampled) = (metered(48000.0, &ramped), gain_to_db(peak(&ramped)));
+    assert!(read >= sampled, "{read} dBTP for samples at {sampled} dB");
+    for sr in [44100.0, 48000.0] {
+        for (a, b) in tones_near_half_the_rate(sr) {
+            for turn in 0..12 {
+                let tone = cosine(sr, sr * a as f32 / b as f32, std::f64::consts::PI * f64::from(turn) / 12.0, 9600);
+                let (read, sampled) = (metered(sr, &tone), gain_to_db(peak(&tone)));
+                assert!(read >= sampled, "{a}/{b} of {sr} Hz, {turn}/24 of a turn in: {read} dBTP for samples at {sampled} dB");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_loudness_meter_publishes_a_peak_no_lower_than_any_sample_it_has_taken_in() {
+    // 4,800 frames of silence at 48 kHz, the last at full scale, read at the 100 ms update that
+    // frame completes: nothing after it lets the interpolator catch up.
+    let sr = 48000.0;
+    let (mut meter, key) = (meter::Loudness::new(sr), [Vec::new(), Vec::new()]);
+    let ctx = more::Ctx { key: &key, sr, tempo: 120.0, song: more::Song::default(), mix: 1.0 };
+    let mut click = vec![0.0; 4800];
+    if let Some(last) = click.last_mut() {
+        *last = 1.0;
+    }
+    meter.process(&click, &click, &ctx);
+    assert!(meter.readings()[3] >= 0.0, "{} dBTP for a sample at 0 dB", meter.readings()[3]);
+}
+
+#[test]
+fn the_loudness_meter_forgets_the_last_song_when_it_starts_again() {
+    // A full-scale tone while the song plays and on while it stands still (a tail, live input),
+    // then the song started again on silence: the peak is the new run's, which is nothing, not the
+    // tone still held between the samples.
+    let sr = 48000.0;
+    let (mut meter, key) = (meter::Loudness::new(sr), [Vec::new(), Vec::new()]);
+    let ctx = |tps: f64| more::Ctx { key: &key, sr, tempo: 120.0, song: more::Song { tps, stopped: tps == 0.0, ..more::Song::default() }, mix: 1.0 };
+    let tone = cosine(sr, 1000.0, 0.0, 4800);
+    meter.process(&tone, &tone, &ctx(1.0));
+    meter.process(&tone[..480], &tone[..480], &ctx(0.0));
+    let silence = vec![0.0; 4800];
+    meter.process(&silence, &silence, &ctx(1.0));
+    assert!(meter.readings()[3] < -60.0, "{} dBTP for a run of silence", meter.readings()[3]);
+}
+
+#[test]
+fn the_loudness_meter_reads_peaks_between_samples_as_close_as_the_manual_says() {
+    // The manual: steady tones up to 20 kHz read at most 0.3 dB low, a short burst at most 0.8 dB.
+    for sr in [44100.0f32, 48000.0] {
+        for (a, b) in tones_near_half_the_rate(sr) {
+            for turn in 0..24 {
+                let tone = cosine(sr, sr * a as f32 / b as f32, std::f64::consts::TAU * f64::from(turn) / 24.0, 4800);
+                let read = metered(sr, &tone);
+                assert!(read > -0.3, "{a}/{b} of {sr} Hz, {turn}/24 of a turn in: {read} dBTP");
+            }
+        }
+        // A burst whose crest, at 0 dB, falls anywhere between two samples, up to 20 kHz.
+        for hz in [0.35 * sr, 0.42 * sr, 20000.0] {
+            for k in 0..16 {
+                let at = 2048.0 + f64::from(k) / 16.0;
+                let burst: Vec<f32> = (0..4096)
+                    .map(|i| {
+                        let t = i as f64 - at;
+                        let x = std::f64::consts::PI * 0.03 * t;
+                        let sinc = if x.abs() < 1e-9 { 1.0 } else { x.sin() / x };
+                        (sinc * sinc * (std::f64::consts::TAU * f64::from(hz) / f64::from(sr) * t).cos()) as f32
+                    })
+                    .collect();
+                let read = metered(sr, &burst);
+                assert!(read > -0.8, "a burst at {hz} Hz, its crest {k}/16 past a sample at {sr} Hz: {read} dBTP");
+            }
+        }
+    }
 }
 
 #[test]

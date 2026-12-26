@@ -148,12 +148,29 @@ the export, the random shape included.
 ## Recording automation
 
 1. Switch on **Options ▸ Record automation**.
-2. Arm **Record** and play the song.
-3. Move a fader or knob. With **Remote control** on, you can also move a MIDI controller
-   [linked to that parameter](#midi-controller-links).
+2. Arm **Record** and play the song in **song mode**: automation is not recorded in pattern mode,
+   though notes are.
+3. Move a fader or knob, or your MIDI keyboard's pitch wheel. With **Remote control** on, you can
+   also move a MIDI controller [linked to that parameter](#midi-controller-links).
 
 The move is written as a curve for that parameter, thinned to a point a sixteenth, in a new clip if
-the parameter had none. The whole pass is one undo step.
+the parameter had none. The whole pass is one undo step, unless you make another edit during it: what is
+recorded after that edit is a step of its own, and Undo takes the steps back newest first.
+
+- **Pitch wheel**: written into the selected channel's **pitch** curve, as its own pitch plus the
+  bend (its **Bend range** of the wheel's travel), back to the middle when you let it go. Where
+  none of the curve's clips plays, a new clip of it is placed there. You hear the bend once, from
+  the wheel, for as long as you hold it: the curve's bend is set aside until you let go. It bends no
+  further than the output range of the curve playing there. A bend still held when you stop, reach a
+  Stop marker, move the playhead, change arrangement or switch Record off is written up to that point. While
+  recording as on playback, every built-in synth bends held notes; the sample players (Sampler,
+  Slicer, SoundFont, Granular, Drum Pads) and the drum synths take the pitch as each note starts and keep it. A plugin instrument's wheel is not recorded: it bends by its own range, which a
+  channel's pitch curve does not reach.
+- **Mod wheel and other controllers**: a controller [linked to a parameter](#midi-controller-links)
+  writes that parameter's curve, with Remote control on. Where none of the curve's clips plays, it
+  only moves the parameter, as a fader does. An unlinked mod wheel does nothing.
+- **Sustain pedal**: not a curve: the notes it holds are recorded that much longer
+  ([Recording](recording.md#playing)).
 
 ## MIDI controller links
 
@@ -188,7 +205,7 @@ Changing it is an undo step.
 Links are saved with the project. Ordinary controller moves stay outside the undo history.
 Undo and redo keep pending links in order. A request is canceled if its parameter disappears or
 its slot now belongs to another mixer track or effect.
-Moves recorded as automation belong to the pass's single undo step.
+Moves recorded as automation belong to the pass's undo step.
 
 ### Global links
 
@@ -210,8 +227,11 @@ that row to restore it in your preferences.
 
 ## Known limits
 
-- Instrument knobs, channel pitch and channel note settings under automation change from note to
-  note, not inside a held note.
+- Channel pitch under automation moves a held note of every built-in synth, once per audio block;
+  the sample players and the drum synths keep the pitch a note started at. Instrument knobs move
+  inside a held note only for the oscillator synths (Triple Osc, Bass Line, FM, SuperSaw and the
+  Wavetable's position, LFO and filter); other knobs and channel note settings change from note
+  to note.
 - Automation is read once per audio block.
 - An installed plugin is sent its automated parameters as each audio block starts, while the song
   plays, in the blocks it processes: switched off, or held by its editor, it is sent nothing. Where

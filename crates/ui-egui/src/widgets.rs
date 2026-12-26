@@ -696,6 +696,116 @@ fn span((a, b): (Pos2, Pos2), rect: Rect) -> Option<(f32, f32)> {
     (enter <= leave).then_some((enter, leave))
 }
 
+/// One movement of a middle-button drag, by the modifier held as the pointer made it.
+#[derive(Clone, Copy)]
+pub(crate) enum MiddleMove {
+    /// Movement with neither Ctrl nor Alt held: it pans.
+    Pan(egui::Vec2),
+    /// Vertical movement with Ctrl (on macOS, Control or Command) held: it zooms vertically.
+    Height(f32),
+    /// Vertical movement with Alt (and not Ctrl) held: it zooms time.
+    Time(f32),
+}
+
+/// One frame of a middle-button drag that began over an area.
+pub(crate) struct MiddleDrag {
+    /// The frame's movements in input order: a pan before a zoom is measured at the old zoom.
+    pub moves: Vec<MiddleMove>,
+    /// Where the button went down.
+    pub origin: Pos2,
+    /// True in the frame the button went down.
+    pub started: bool,
+    /// Names this drag among the others, for an undo step of its own.
+    pub key: u64,
+}
+
+/// What a drag keeps between frames.
+#[derive(Clone, Copy, Default)]
+struct MiddleHeld {
+    last: Pos2,
+    origin: Pos2,
+    begun: f64,
+    modifiers: egui::Modifiers,
+}
+
+/// The middle-button drag that began over `area` (named `id`, on `layer`), until the button is let
+/// go, wherever the pointer goes meanwhile. A press elsewhere, or under another window, starts
+/// nothing. Only movement between the press and the release counts, even when they arrive in the
+/// same frame, and each movement goes with the modifiers held at that moment.
+pub(crate) fn middle_drag(ui: &Ui, id: &str, area: Rect, layer: egui::LayerId) -> Option<MiddleDrag> {
+    use egui::{Event, PointerButton};
+    let slot = egui::Id::unique(("middle_drag", id));
+    let (events, now, time, down) = ui.input(|i| (i.events.clone(), i.modifiers, i.time, i.pointer.middle_down()));
+    let mut held = ui.ctx().data(|d| d.get_temp::<MiddleHeld>(slot));
+    // The frame's modifiers are the ones it ends with: when they changed during it, start from the
+    // ones the last frame ended with.
+    let changed = events.iter().any(|event| matches!(event, Event::ModifiersChanged(_)));
+    let mut modifiers = held.filter(|_| changed).map_or(now, |held| held.modifiers);
+    let mut moves = Vec::new();
+    let (mut started, mut ended) = (false, false);
+    let mut travel = |by: egui::Vec2, modifiers: egui::Modifiers| {
+        // `command` is the Command key on macOS, so the Control key is asked for by itself.
+        if modifiers.ctrl || modifiers.command {
+            if by.y != 0.0 {
+                moves.push(MiddleMove::Height(by.y));
+            }
+        } else if modifiers.alt {
+            if by.y != 0.0 {
+                moves.push(MiddleMove::Time(by.y));
+            }
+        } else if by != egui::Vec2::ZERO {
+            moves.push(MiddleMove::Pan(by));
+        }
+    };
+    for event in events {
+        match event {
+            Event::ModifiersChanged(to) => modifiers = to,
+            Event::PointerMoved(to) => {
+                if let Some(held) = held.as_mut() {
+                    travel(to - held.last, modifiers);
+                    held.last = to;
+                }
+            }
+            Event::PointerButton { pos, button: PointerButton::Middle, pressed: true, modifiers: at, .. } => {
+                modifiers = at;
+                started = area.contains(pos) && ui.ctx().layer_id_at(pos) == Some(layer);
+                held = started.then_some(MiddleHeld { last: pos, origin: pos, begun: time, modifiers });
+            }
+            Event::PointerButton { pos, button: PointerButton::Middle, pressed: false, modifiers: at, .. } => {
+                modifiers = at;
+                if let Some(held) = held.as_mut() {
+                    travel(pos - held.last, modifiers);
+                    ended = true;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    // A release this area missed (it was not shown then) ended the drag before this frame.
+    if !down && !ended {
+        held = None;
+    }
+    let Some(mut held) = held else {
+        ui.ctx().data_mut(|d| d.remove_temp::<MiddleHeld>(slot));
+        return None;
+    };
+    held.modifiers = modifiers;
+    ui.ctx().data_mut(|d| {
+        if ended {
+            d.remove_temp::<MiddleHeld>(slot);
+        } else {
+            d.insert_temp(slot, held);
+        }
+    });
+    Some(MiddleDrag { moves, origin: held.origin, started, key: held.begun.to_bits() })
+}
+
+/// The factor a middle-button drag of `dy` points zooms by: up (negative) zooms in, down out.
+pub(crate) fn drag_zoom(dy: f32) -> f32 {
+    (-dy * 0.01).exp()
+}
+
 #[cfg(test)]
 mod tests {
     use egui::pos2;

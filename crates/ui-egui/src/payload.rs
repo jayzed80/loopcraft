@@ -14,6 +14,8 @@ pub(crate) enum DragPayload {
     File(String, String),
     /// An instrument or an effect from the plugin database.
     Plugin(PluginKind),
+    /// A preset of a plugin kind, by name.
+    Preset(PluginKind, String),
     /// A pattern of the project, by index.
     Pattern(usize),
     /// An automation clip of the project, by index.
@@ -75,19 +77,30 @@ impl DragPayload {
     }
 
     /// Whether this is a file a channel playing a `kind` instrument can load in place of its own.
+    /// A preset of that instrument's kind counts too: it replaces the channel's sound.
     pub(crate) fn loads_into(&self, kind: PluginKind) -> bool {
-        matches!(self, DragPayload::File(_, file) if kind.plays_files() && file != "midi" && (file == "soundfont") == (kind == PluginKind::SoundFont))
+        match self {
+            DragPayload::File(_, file) => kind.plays_files() && file != "midi" && (file == "soundfont") == (kind == PluginKind::SoundFont),
+            DragPayload::Preset(preset, _) => *preset == kind,
+            _ => false,
+        }
     }
 
     /// On the channel rack: a file goes into the channel `over` (one that [`Self::loads_into`]
     /// it: a kit takes it on its first free pad), else it or an instrument becomes a new channel in
     /// row `at`. A MIDI file becomes a channel for each of its tracks, with their pattern and clip.
+    /// An instrument's preset loads into the channel `over`, else it becomes a new channel in row
+    /// `at` with the preset loaded.
     pub(crate) fn on_rack(&self, over: Option<usize>, at: usize) -> Option<(&'static str, Value)> {
         if let Some(import) = self.midi(json!({})) {
             return Some(import);
         }
         let mut added = match (self, over) {
             (DragPayload::File(path, _), Some(channel)) => return Some(("channel.sample", json!({"channel": channel, "path": path}))),
+            (DragPayload::Preset(kind, name), Some(channel)) if kind.is_generator() => {
+                return Some(("preset.apply", json!({"channel": channel, "name": name})));
+            }
+            (DragPayload::Preset(kind, name), None) if kind.is_generator() => json!({"kind": kind.id(), "preset": name}),
             (DragPayload::File(path, kind), None) => channel_for(path, kind),
             (DragPayload::Plugin(kind), _) if kind.is_generator() => json!({"kind": kind.id()}),
             _ => return None,
@@ -116,9 +129,10 @@ impl DragPayload {
         }
     }
 
-    /// On a mixer track: an effect joins its chain.
+    /// On a mixer track: an effect joins its chain, and so does an effect's preset, with the preset loaded.
     pub(crate) fn on_mixer(&self, insert: usize) -> Option<(&'static str, Value)> {
         match self {
+            DragPayload::Preset(kind, name) if !kind.is_generator() => Some(("mixer.addEffect", json!({"insert": insert, "kind": kind.id(), "preset": name}))),
             DragPayload::Plugin(kind) if !kind.is_generator() => Some(("mixer.addEffect", json!({"insert": insert, "kind": kind.id()}))),
             _ => None,
         }

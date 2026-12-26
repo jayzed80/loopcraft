@@ -487,7 +487,8 @@ impl LoopcraftApp {
             self.desk.moved_clips(&before, revision, &self.session);
         }
         self.playlist.held.keep(&self.session.project);
-        if let Some(made) = result["clips"].as_array() {
+        // (A slice names the parts it made, but leaves the selection where it was.)
+        if let Some(made) = result["clips"].as_array().filter(|_| command != "playlist.sliceClip") {
             self.playlist.selected = made.iter().filter_map(Value::as_u64).map(|i| i as usize).collect();
         } else if let Some(split) = result["splitAfter"].as_array() {
             // Each new automation half shifts the clips after its original.
@@ -642,9 +643,9 @@ fn with_tool<'a>(lane: ClipLane<'a>, tool: Tool) -> ClipLane<'a> {
     .modifier_tool(Mods::CMD, TimelineTool::Selection)
 }
 
-/// Whether clip `clip` is in sight: not on a folded group's track.
+/// Whether clip `clip` is in sight: not on a folded group's track, nor hidden behind a frozen one's audio.
 fn clip_in_sight(project: &Project, clip: usize) -> bool {
-    project.clips.get(clip).is_some_and(|c| tracks::in_sight(project, c.track))
+    project.clips.get(clip).is_some_and(|c| !c.frozen_original() && tracks::in_sight(project, c.track))
 }
 
 /// The playlist panel's header controls: the tool strip and the pattern picker's switches.
@@ -1035,7 +1036,45 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     {
         app.exec(command, params);
     }
+    if let Some((grid, stack)) = grid.zip(stack_response.as_ref()) {
+        middle_drag(app, ui, &project, &rows, grid, stack.layer_id, end);
+    }
     menus(app, ui, &project, stack_response.as_ref(), ruler_response.as_ref());
+}
+
+/// The middle button over the lanes pans the view; with Ctrl it makes the track it pressed on taller
+/// or shorter, with Alt it zooms time (up zooms in). Only a press on the lanes themselves starts it.
+fn middle_drag(app: &mut LoopcraftApp, ui: &Ui, project: &Project, rows: &[TimelineRow], grid: Rect, layer: egui::LayerId, end: Tick) {
+    let Some(drag) = widgets::middle_drag(ui, "playlist.grid", grid.intersect(ui.clip_rect()), layer) else { return };
+    let grabbed = egui::Id::unique("playlist.middle.track");
+    if drag.started {
+        // The track and its height where the press landed, and how far it was dragged with Ctrl held.
+        let row = rows.iter().find(|row| row.visible.y_range().contains(drag.origin.y));
+        let start = row.and_then(|row| project.tracks.get(row.track.0 as usize).map(|track| (row.track.0 as usize, track.height, 0.0_f32)));
+        ui.ctx().data_mut(|d| d.insert_temp(grabbed, start));
+    }
+    let mut resize = 0.0_f32;
+    for step in drag.moves {
+        match step {
+            widgets::MiddleMove::Height(dy) => resize += dy,
+            widgets::MiddleMove::Time(dy) => {
+                let view = &mut app.playlist.view;
+                view.zoom_about_within(f64::from(widgets::drag_zoom(dy)), view.start, grid.width(), end);
+            }
+            widgets::MiddleMove::Pan(by) => {
+                app.playlist.view.scroll_by(-by.x, end, grid.width());
+                app.playlist.track_scroll.y = (app.playlist.track_scroll.y - f64::from(by.y)).max(0.0);
+            }
+        }
+    }
+    if resize != 0.0
+        && let Some((track, from, dragged)) = ui.ctx().data(|d| d.get_temp::<Option<(usize, f32, f32)>>(grabbed)).flatten()
+    {
+        let dragged = dragged + resize;
+        ui.ctx().data_mut(|d| d.insert_temp(grabbed, Some((track, from, dragged))));
+        let params = json!({"track": track, "height": from * widgets::drag_zoom(dragged), "drag": format!("trackHeight.middle#{}", drag.key)});
+        app.exec("playlist.trackHeight", params);
+    }
 }
 
 /// Hands each track's event to the header and lane hosts and each group header row's to the
@@ -1737,6 +1776,26 @@ mod tests {
         assert!(clips[..2].iter().all(|c| !c.muted && c.audio.frozen == 0), "{}", rig.app().status);
     }
 
+    /// The originals behind a frozen track are out of Select all's reach and under no pointer.
+    #[test]
+    fn select_all_and_a_right_click_pass_a_frozen_tracks_originals_by() {
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        for track in [0, 1] {
+            rig.run("playlist.addClip", json!({"track": track, "start": 0}));
+        }
+        let hidden = rig.rect("playlist.clip.0").center();
+        let original = &mut std::sync::Arc::make_mut(&mut rig.h.state_mut().session.project).clips[0];
+        (original.muted, original.audio.frozen) = (true, 99);
+        rig.send("ui.move", json!({"x": hidden.x, "y": hidden.y}));
+        assert!(!rig.has("playlist.clip.0"));
+        rig.h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        rig.frames(2);
+        assert_eq!(rig.app().playlist.selected, [1]);
+        rig.h.state_mut().playlist.selected.clear();
+        rig.click_at(hidden, json!({"button": "secondary"}));
+        assert_eq!(rig.app().session.project.clips.len(), 2, "nothing is shown there to delete");
+    }
+
     #[test]
     fn playlist_headers_and_clip_lanes_follow_changes_without_a_new_revision() {
         let mut session = Session::default();
@@ -2378,6 +2437,140 @@ mod tests {
         rig.run("playlist.removeClip", json!({"clip": 0}));
         rig.run("playlist.addClip", json!({"start": 1536}));
         assert!(rig.app().session.project.clips.len() == 2 && rig.app().playlist.selected.is_empty());
+    }
+
+    /// The playlist alone on the desk, its tracks tall enough to run past the bottom of the grid.
+    fn tall_rig() -> Rig {
+        let mut session = Session::default();
+        session.view = loopcraft_engine::View { browser: false, channel_rack: false, mixer: false, playlist: true, ..loopcraft_engine::View::default() };
+        session.execute("playlist.trackHeight", &json!({"height": 280})).unwrap();
+        Rig::windows(session, 1.0 / 60.0, |app| app)
+    }
+
+    fn middle_button(pressed: bool, pos: Pos2, modifiers: Modifiers) -> egui::Event {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed, modifiers }
+    }
+
+    /// Drags with the middle button from `from` by `by` in a few moves, `modifiers` held.
+    fn middle_drag_by(rig: &mut Rig, from: Pos2, by: egui::Vec2, modifiers: Modifiers) {
+        rig.h.event(egui::Event::PointerMoved(from));
+        rig.h.event_modifiers(middle_button(true, from, modifiers), modifiers);
+        rig.frames(2);
+        for step in 1..=4 {
+            rig.h.event_modifiers(egui::Event::PointerMoved(from + by * (step as f32 / 4.0)), modifiers);
+            rig.frames(1);
+        }
+        rig.h.event_modifiers(middle_button(false, from + by, modifiers), modifiers);
+        rig.frames(2);
+    }
+
+    /// Where the view stands: its start, how far down the tracks it is, and its zoom.
+    fn standing(rig: &Rig) -> (Tick, f64, f64) {
+        let list = &rig.app().playlist;
+        (list.view.start, list.track_scroll.y, list.view.points_per_second)
+    }
+
+    fn track_heights(rig: &Rig) -> Vec<f32> {
+        rig.app().session.project.tracks.iter().map(|track| track.height).collect()
+    }
+
+    #[test]
+    fn middle_button_drag_pans_and_zooms() {
+        let mut rig = tall_rig();
+        let from = rig.rect("playlist.grid").left_top() + vec2(300.0, 100.0);
+        let (start, down, _) = standing(&rig);
+        middle_drag_by(&mut rig, from, vec2(-80.0, -40.0), Modifiers::NONE);
+        assert!(standing(&rig).0 > start, "panned along the song");
+        assert!(standing(&rig).1 > down, "panned down the tracks");
+        // Up zooms in, down zooms out: Alt in time, Ctrl in the height of the track under the pointer.
+        let zoom = standing(&rig).2;
+        middle_drag_by(&mut rig, from, vec2(0.0, -40.0), Modifiers::ALT);
+        assert!(standing(&rig).2 > zoom);
+        let before = track_heights(&rig);
+        let start = standing(&rig).0;
+        middle_drag_by(&mut rig, from, vec2(0.0, 40.0), Modifiers::CTRL);
+        assert!(track_heights(&rig)[0] < before[0], "the track got shorter");
+        assert_eq!(standing(&rig).0, start, "Ctrl alone resizes and does not pan");
+    }
+
+    #[test]
+    fn a_middle_drag_keeps_the_track_and_the_grid_it_began_on() {
+        let mut rig = tall_rig();
+        let grid = rig.rect("playlist.grid");
+        // Near the bottom of the first track: it shrinks, and the track under the press stays the first.
+        // The tracks are low enough to be drawn at their own height, so the press lands on the first.
+        rig.run("playlist.trackHeight", json!({"height": 120}));
+        let before = track_heights(&rig);
+        middle_drag_by(&mut rig, grid.left_top() + vec2(300.0, before[0] - 10.0), vec2(0.0, 60.0), Modifiers::COMMAND);
+        let after = track_heights(&rig);
+        assert!(after[0] < before[0], "the track it began on got shorter");
+        assert_eq!(after[1..], before[1..], "no other track changed");
+        // A press above the grid starts nothing, even when the pointer comes down onto it.
+        let (start, down, _) = standing(&rig);
+        middle_drag_by(&mut rig, grid.left_top() + vec2(300.0, -20.0), vec2(-80.0, 80.0), Modifiers::NONE);
+        assert_eq!((standing(&rig).0, standing(&rig).1), (start, down), "a press outside the grid pans nothing");
+    }
+
+    #[test]
+    fn a_middle_drag_counts_each_movement_with_what_was_held_then() {
+        let mut rig = tall_rig();
+        let from = rig.rect("playlist.grid").left_top() + vec2(300.0, 100.0);
+        // Moving and pressing in one frame pans nothing. (The harness gives each queued event a frame
+        // of its own, so events that share one go straight into its input.)
+        rig.h.event(egui::Event::PointerMoved(from + vec2(60.0, 40.0)));
+        rig.frames(1);
+        let (start, down, _) = standing(&rig);
+        rig.h.input_mut().events.extend([egui::Event::PointerMoved(from), middle_button(true, from, Modifiers::NONE)]);
+        rig.frames(1);
+        assert_eq!((standing(&rig).0, standing(&rig).1), (start, down), "the move before the press is not part of the drag");
+        // Press, move and release arriving in one frame still pan by the move.
+        rig.h.event(middle_button(false, from, Modifiers::NONE));
+        rig.frames(2);
+        let start = standing(&rig).0;
+        let to = from - vec2(80.0, 0.0);
+        rig.h.input_mut().events.extend([middle_button(true, from, Modifiers::NONE), egui::Event::PointerMoved(to), middle_button(false, to, Modifiers::NONE)]);
+        rig.frames(2);
+        assert!(standing(&rig).0 > start, "a press, move and release in one frame still pans");
+        // A move that arrives just before Ctrl goes down, in the same frame, pans and resizes nothing.
+        let (before, down) = (track_heights(&rig), standing(&rig).1);
+        rig.h.event(middle_button(true, from, Modifiers::NONE));
+        rig.frames(2);
+        let to = from - vec2(0.0, 40.0);
+        rig.h.input_mut().events.extend([egui::Event::PointerMoved(to), egui::Event::ModifiersChanged(Modifiers::COMMAND)]);
+        rig.frames(2);
+        assert_eq!(track_heights(&rig), before, "no resize for movement made before Ctrl");
+        assert!(standing(&rig).1 > down, "that movement panned");
+        // From then on only what moves with Ctrl held resizes.
+        let to = to + vec2(0.0, 10.0);
+        rig.h.event_modifiers(egui::Event::PointerMoved(to), Modifiers::COMMAND);
+        rig.frames(1);
+        assert!(track_heights(&rig)[0] < before[0], "moving down with Ctrl held shortens the track");
+        rig.h.event_modifiers(middle_button(false, to, Modifiers::COMMAND), Modifiers::COMMAND);
+        rig.frames(2);
+    }
+
+    #[test]
+    fn a_middle_drag_pans_before_the_zoom_that_follows_it_in_one_frame() {
+        let run = |one_frame: bool| {
+            let mut rig = tall_rig();
+            let from = rig.rect("playlist.grid").left_top() + vec2(300.0, 100.0);
+            middle_drag_by(&mut rig, from, vec2(0.0, -100.0), Modifiers::ALT);
+            rig.h.event_modifiers(egui::Event::PointerMoved(from), Modifiers::NONE);
+            rig.h.event_modifiers(middle_button(true, from, Modifiers::NONE), Modifiers::NONE);
+            rig.frames(2);
+            let (panned, zoomed) = (from - vec2(60.0, 0.0), from - vec2(60.0, 40.0));
+            rig.h.input_mut().events.push(egui::Event::PointerMoved(panned));
+            if !one_frame {
+                rig.frames(1);
+            }
+            rig.h.input_mut().events.extend([egui::Event::ModifiersChanged(Modifiers::ALT), egui::Event::PointerMoved(zoomed)]);
+            rig.frames(1);
+            rig.h.event_modifiers(middle_button(false, zoomed, Modifiers::NONE), Modifiers::NONE);
+            rig.frames(2);
+            let (start, _, zoom) = standing(&rig);
+            (start, zoom)
+        };
+        assert_eq!(run(true), run(false));
     }
 
     /// A handle pinned to the top or bottom of a clip still starts its drag at the clip's actual

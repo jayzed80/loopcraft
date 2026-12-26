@@ -98,6 +98,16 @@ impl Stages {
         self.stage == Stage::Done
     }
 
+    /// Moves `frames` on while held, stopping once the level has settled on the sustain.
+    pub fn skip(&mut self, frames: usize) {
+        for _ in 0..frames {
+            if !matches!(self.stage, Stage::Attack | Stage::Hold | Stage::Decay) || (self.stage == Stage::Decay && self.level == self.sustain) {
+                break;
+            }
+            self.next();
+        }
+    }
+
     pub fn next(&mut self) -> f32 {
         match self.stage {
             Stage::Attack => {
@@ -354,6 +364,13 @@ impl Sculpt {
             (lfo.cycle, lfo.phase) = (cycles as u32, cycles.fract() as f32);
         }
         lfo.placed = true;
+    }
+
+    /// Runs the amplitude envelope `frames` on ([`Stages::skip`]).
+    pub fn skip(&mut self, frames: usize) {
+        if let Some(amp) = &mut self.amp {
+            amp.skip(frames);
+        }
     }
 
     /// The note's end.

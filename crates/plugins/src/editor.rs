@@ -1,12 +1,11 @@
 //! The windows plugin editors show in. On Windows each editor is embedded in a window of ours,
 //! owned by the app's window so that it stays in front of it; on macOS it is embedded in the
-//! content view of a window of ours. On Linux and FreeBSD a VST3 editor is embedded in an X11
-//! window of ours (under XWayland too), kept in front of the app's window when that is an X11
-//! one; elsewhere an editor shows in a window of its own when the plugin can make one.
-//!
-//! shortcut: CLAP editors are embedded on Windows and macOS only: on Linux and FreeBSD embedding
-//! wants the host's timer and file extensions, which this host does not offer yet; a CLAP editor
-//! that can float still shows.
+//! content view of a window of ours. On Linux and FreeBSD a VST3 or CLAP editor is embedded in an
+//! X11 window of ours (under XWayland too), kept in front of the app's window when that is an X11
+//! one; elsewhere an editor shows in a window of its own when the plugin can make one. The files
+//! and timers an X11 editor runs on (a VST3 run loop's, a CLAP plugin's `clap.posix-fd-support`
+//! and `clap.timer-support`) are [`watch`]ed and [`schedule`]d here, and run on the main thread by
+//! [`crate::idle`].
 
 use std::ffi::{CStr, c_void};
 
@@ -19,9 +18,9 @@ pub const API: &CStr = if cfg!(windows) {
 };
 
 /// Whether CLAP editors are embedded in windows of ours here.
-pub const EMBEDS: bool = cfg!(any(windows, target_os = "macos"));
+pub const EMBEDS: bool = WINDOWS || cfg!(target_os = "macos");
 
-/// What a file a VST3 editor's run loop watches has for it ([`readable`]).
+/// What a file an editor's run loop watches has for it ([`readable`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Ready {
     /// Nothing yet.
@@ -230,11 +229,13 @@ pub fn set_owner(window: *mut c_void) {
 mod x11 {
     //! One connection to the X11 display for every editor window, opened with the first. A thread
     //! of its own reads what the display sends: a window the user closed is hidden at once and
-    //! taken down on the next idle, and the interface is woken for it. It also watches what VST3
+    //! taken down on the next idle, and the interface is woken for it. It also watches what
     //! editors asked their run loop to watch ([`watch`], [`schedule`]) and wakes the interface
     //! only when one of those files has something to read or a timer is due, so that
-    //! [`crate::idle`] runs the loop on the main thread, as VST3 asks. An editor that sits still
-    //! costs the interface no frames.
+    //! [`crate::idle`] runs the loop on the main thread, as VST3 and CLAP ask. An editor that sits still
+    //! costs the interface no frames. The thread starts with the display, or before it when a CLAP
+    //! plugin registers a file or a timer with no editor window of ours open ([`serve`]), and goes
+    //! on watching the run loops if the display stops answering.
     //!
     //! The thread is also the XEmbed embedder: a window an editor makes in ours (or moves into
     //! it) is told it is embedded (`XEMBED_EMBEDDED_NOTIFY`, which VSTGUI waits for before it
@@ -261,7 +262,7 @@ mod x11 {
     /// The app's own window, which editor windows are kept in front of (0: none, or not X11).
     pub static OWNER: AtomicU32 = AtomicU32::new(0);
 
-    /// The files VST3 editors' run loops watch (one entry per handler).
+    /// The files editors' run loops watch (one entry per handler or registration).
     static WATCHED: Mutex<Vec<c_int>> = Mutex::new(Vec::new());
 
     /// When the next run-loop timer is due, if one is set.
@@ -444,6 +445,11 @@ mod x11 {
 
     static WINDOWS: Mutex<Windows> = Mutex::new(Windows { open: Vec::new(), closed: Vec::new() });
     static DISPLAY: OnceLock<Option<Display>> = OnceLock::new();
+    /// Whether the thread that reads the display and watches the run loops ([`read`]) runs.
+    static READER: OnceLock<bool> = OnceLock::new();
+    /// The display stopped answering: the thread no longer reads it, and goes on watching the run
+    /// loops.
+    static LOST: AtomicBool = AtomicBool::new(false);
 
     fn windows() -> std::sync::MutexGuard<'static, Windows> {
         WINDOWS.lock().unwrap_or_else(PoisonError::into_inner)
@@ -452,9 +458,7 @@ mod x11 {
     fn display() -> Result<&'static Display, String> {
         let display = DISPLAY.get_or_init(|| match connect() {
             Ok(display) => {
-                if let Err(e) = std::thread::Builder::new().name("plugin editors".into()).spawn(read) {
-                    log::warn!("plugin editor windows are not watched: {e}");
-                }
+                serve();
                 Some(display)
             }
             Err(e) => {
@@ -552,7 +556,23 @@ mod x11 {
         windows().get(id).and_then(|o| o.focused)
     }
 
-    /// The thread that reads the display (see the module's docs).
+    /// Starts the thread that reads the display and wakes the interface for the run loops'
+    /// files and timers ([`read`]), if it is not running yet; whether it runs. A plugin's files
+    /// and timers are only taken while it does: the interface sleeps between frames, and nothing
+    /// else would wake it for them, with no editor window of ours open (a floating editor, or a
+    /// plugin that registers before showing one).
+    pub fn serve() -> bool {
+        *READER.get_or_init(|| match std::thread::Builder::new().name("plugin editors".into()).spawn(read) {
+            Ok(_) => true,
+            Err(e) => {
+                log::warn!("plugin editor windows and run loops are not watched: {e}");
+                false
+            }
+        })
+    }
+
+    /// The thread that reads the display, while there is one, and watches the run loops (see the
+    /// module's docs).
     fn read() {
         let mut woken = Instant::now();
         loop {
@@ -561,74 +581,14 @@ mod x11 {
             let pending = waiting(PENDING.load(Ordering::Acquire), woken.elapsed());
             let fds = if pending { Vec::new() } else { WATCHED.lock().unwrap_or_else(PoisonError::into_inner).clone() };
             let readable = wait(&fds, TICK);
-            let Some(display) = DISPLAY.get().and_then(Option::as_ref) else { continue };
-            let (mut closed, mut resized, mut sent) = (false, false, false);
-            loop {
-                match display.conn.poll_for_event() {
-                    Ok(Some(Event::ClientMessage(event))) if event.type_ == display.protocols && event.data.as_data32()[0] == display.delete => {
-                        let _ = display.conn.unmap_window(event.window);
-                        windows().closed.push(event.window);
-                        closed = true;
-                    }
-                    Ok(Some(Event::ClientMessage(event))) if event.type_ == display.xembed && event.format == 32 => {
-                        let [time, opcode, ..] = event.data.as_data32();
-                        asked(display, event.window, time, opcode);
-                        sent = true;
-                    }
-                    Ok(Some(Event::FocusIn(event))) if moves_keyboard(event.mode, event.detail) => {
-                        sent |= activate(display, event.event, true);
-                    }
-                    Ok(Some(Event::FocusOut(event))) if moves_keyboard(event.mode, event.detail) => {
-                        sent |= activate(display, event.event, false);
-                    }
-                    // Our window has the keyboard, not the one in it that has the focus.
-                    Ok(Some(Event::KeyPress(event) | Event::KeyRelease(event))) => {
-                        if let Some(child) = focused(event.event) {
-                            let _ = display.conn.send_event(false, child, EventMask::NO_EVENT, KeyPressEvent { event: child, ..event });
-                            sent = true;
-                        }
-                    }
-                    Ok(Some(Event::CreateNotify(event))) if windows().ours(event.parent) => {
-                        embed(display, event.parent, event.window);
-                        sent = true;
-                    }
-                    Ok(Some(Event::ReparentNotify(event))) if event.event == event.parent && windows().ours(event.parent) => {
-                        embed(display, event.parent, event.window);
-                        sent = true;
-                    }
-                    // Out of ours: what it does with its `_XEMBED_INFO` is no longer our business.
-                    Ok(Some(Event::ReparentNotify(event))) if event.event != event.window => {
-                        windows().left(event.event, event.window);
-                        if !windows().ours(event.parent) {
-                            let _ = display.conn.change_window_attributes(event.window, &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT));
-                            sent = true;
-                        }
-                    }
-                    Ok(Some(Event::DestroyNotify(event))) => windows().left(event.event, event.window),
-                    Ok(Some(Event::ConfigureNotify(event))) if event.event == event.window => {
-                        resized |= windows().configured(event.window, (u32::from(event.width), u32::from(event.height)));
-                    }
-                    Ok(Some(Event::PropertyNotify(event)))
-                        if event.atom == display.xembed_info && event.state == Property::NEW_VALUE && windows().embeds(event.window) =>
-                    {
-                        map_as_asked(display, event.window);
-                        sent = true;
-                    }
-                    Ok(Some(_)) => {}
-                    Ok(None) => break,
-                    Err(e) => {
-                        log::warn!("the X11 display stopped answering: {e}");
-                        return;
-                    }
-                }
-            }
-            let again = windows().ask_again(Instant::now());
-            for (id, (width, height)) in &again {
-                let _ = display.conn.configure_window(*id, &ConfigureWindowAux::new().width(*width).height(*height));
-            }
-            if closed || sent || !again.is_empty() {
-                let _ = display.conn.flush();
-            }
+            let (closed, resized) = match DISPLAY.get().and_then(Option::as_ref).filter(|_| !LOST.load(Ordering::Acquire)) {
+                Some(display) => read_display(display).unwrap_or_else(|e| {
+                    log::warn!("the X11 display stopped answering: {e}");
+                    LOST.store(true, Ordering::Release);
+                    (false, false)
+                }),
+                None => (false, false),
+            };
             let due = NEXT.lock().unwrap_or_else(PoisonError::into_inner).is_some_and(|next| next <= Instant::now());
             let run = !pending && (readable || due);
             if run {
@@ -639,6 +599,76 @@ mod x11 {
                 crate::wake();
             }
         }
+    }
+
+    /// Handles what the display sent since the last look: whether a window of ours was closed,
+    /// and whether one was resized.
+    fn read_display(display: &Display) -> Result<(bool, bool), x11rb::errors::ConnectionError> {
+        let (mut closed, mut resized, mut sent) = (false, false, false);
+        loop {
+            match display.conn.poll_for_event() {
+                Ok(Some(Event::ClientMessage(event))) if event.type_ == display.protocols && event.data.as_data32()[0] == display.delete => {
+                    let _ = display.conn.unmap_window(event.window);
+                    windows().closed.push(event.window);
+                    closed = true;
+                }
+                Ok(Some(Event::ClientMessage(event))) if event.type_ == display.xembed && event.format == 32 => {
+                    let [time, opcode, ..] = event.data.as_data32();
+                    asked(display, event.window, time, opcode);
+                    sent = true;
+                }
+                Ok(Some(Event::FocusIn(event))) if moves_keyboard(event.mode, event.detail) => {
+                    sent |= activate(display, event.event, true);
+                }
+                Ok(Some(Event::FocusOut(event))) if moves_keyboard(event.mode, event.detail) => {
+                    sent |= activate(display, event.event, false);
+                }
+                // Our window has the keyboard, not the one in it that has the focus.
+                Ok(Some(Event::KeyPress(event) | Event::KeyRelease(event))) => {
+                    if let Some(child) = focused(event.event) {
+                        let _ = display.conn.send_event(false, child, EventMask::NO_EVENT, KeyPressEvent { event: child, ..event });
+                        sent = true;
+                    }
+                }
+                Ok(Some(Event::CreateNotify(event))) if windows().ours(event.parent) => {
+                    embed(display, event.parent, event.window);
+                    sent = true;
+                }
+                Ok(Some(Event::ReparentNotify(event))) if event.event == event.parent && windows().ours(event.parent) => {
+                    embed(display, event.parent, event.window);
+                    sent = true;
+                }
+                // Out of ours: what it does with its `_XEMBED_INFO` is no longer our business.
+                Ok(Some(Event::ReparentNotify(event))) if event.event != event.window => {
+                    windows().left(event.event, event.window);
+                    if !windows().ours(event.parent) {
+                        let _ = display.conn.change_window_attributes(event.window, &ChangeWindowAttributesAux::new().event_mask(EventMask::NO_EVENT));
+                        sent = true;
+                    }
+                }
+                Ok(Some(Event::DestroyNotify(event))) => windows().left(event.event, event.window),
+                Ok(Some(Event::ConfigureNotify(event))) if event.event == event.window => {
+                    resized |= windows().configured(event.window, (u32::from(event.width), u32::from(event.height)));
+                }
+                Ok(Some(Event::PropertyNotify(event)))
+                    if event.atom == display.xembed_info && event.state == Property::NEW_VALUE && windows().embeds(event.window) =>
+                {
+                    map_as_asked(display, event.window);
+                    sent = true;
+                }
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(e) => return Err(e),
+            }
+        }
+        let again = windows().ask_again(Instant::now());
+        for (id, (width, height)) in &again {
+            let _ = display.conn.configure_window(*id, &ConfigureWindowAux::new().width(*width).height(*height));
+        }
+        if closed || sent || !again.is_empty() {
+            let _ = display.conn.flush();
+        }
+        Ok((closed, resized))
     }
 
     /// Whether the interface is still to answer a wake for the run loop, `since` ago: one left
@@ -654,12 +684,12 @@ mod x11 {
         poll(fds, timeout).iter().any(|p| p.revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0)
     }
 
-    /// A VST3 editor's run loop watches the file `fd`.
+    /// An editor's run loop watches the file `fd`.
     pub fn watch(fd: c_int) {
         WATCHED.lock().unwrap_or_else(PoisonError::into_inner).push(fd);
     }
 
-    /// A VST3 editor's run loop no longer watches the file `fd` (for one handler).
+    /// An editor's run loop no longer watches the file `fd` (for one handler).
     pub fn unwatch(fd: c_int) {
         let mut watched = WATCHED.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(at) = watched.iter().position(|&w| w == fd) {
@@ -667,7 +697,7 @@ mod x11 {
         }
     }
 
-    /// A VST3 editor set a run-loop timer next due at `at`.
+    /// An editor set a run-loop timer next due at `at`.
     pub fn schedule(at: Instant) {
         let mut next = NEXT.lock().unwrap_or_else(PoisonError::into_inner);
         *next = Some(next.map_or(at, |n| n.min(at)));
@@ -986,7 +1016,7 @@ mod x11 {
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-pub use x11::{Window, idled, readable, resize_handle, scale, schedule, unwatch, watch};
+pub use x11::{Window, idled, readable, resize_handle, scale, schedule, serve, unwatch, watch};
 
 #[cfg(target_os = "macos")]
 mod cocoa {
@@ -1176,7 +1206,12 @@ pub fn scale() -> f64 {
     1.0
 }
 
-/// Linux's VST3 run loop, where there is none: nothing is ever watched or scheduled.
+/// Linux's editor run loop, where there is none: nothing is ever watched or scheduled.
+#[cfg(not(all(unix, not(target_os = "macos"))))]
+pub fn serve() -> bool {
+    false
+}
+
 #[cfg(not(all(unix, not(target_os = "macos"))))]
 pub fn watch(_fd: std::ffi::c_int) {}
 

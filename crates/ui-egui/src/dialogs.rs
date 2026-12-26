@@ -224,9 +224,8 @@ pub(crate) fn ask_unsaved(app: &mut LoopcraftApp, id: &str, params: Value) {
 
 /// Offers the work a session that ended badly left behind.
 pub(crate) fn offer_recovery(app: &mut LoopcraftApp) {
-    let Some(project) = loopcraft_engine::autosave::recovery() else { return };
+    let Some((project, age)) = app.session.offer_recovery() else { return };
     let name = if project.title.trim().is_empty() { "Untitled project".to_owned() } else { project.title.clone() };
-    let age = loopcraft_engine::autosave::recovery_age().unwrap_or_default();
     let document = RecoveredDocument::new("recovery", name, age).note("LoopCraft did not close cleanly last time. The work that was not saved has been kept.");
     app.dialogs.open(RecoveryDialog::new(document));
 }
@@ -270,8 +269,9 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
 }
 
 /// Whether the window may close now, or the exit waits on a question. While an update replaces
-/// the app's files the window stays. A close the app sent itself goes through. Unsaved work or a
-/// render still running goes through File ▸ Exit, whose guard asks about it and closes once answered.
+/// the app's files the window stays. A close the app sent itself goes through. Unsaved work, an audio
+/// take in progress among it, or a render still running goes through File ▸ Exit, whose guard asks
+/// about it and closes once answered.
 pub(crate) fn close_requested(app: &mut LoopcraftApp) -> CloseDecision {
     #[cfg(not(target_arch = "wasm32"))]
     if app.updates.is_installing() {
@@ -279,6 +279,10 @@ pub(crate) fn close_requested(app: &mut LoopcraftApp) -> CloseDecision {
     }
     if std::mem::take(&mut app.pending.leaving) {
         return CloseDecision::Close;
+    }
+    if !app.session.jobs.busy() {
+        // What a take has captured is in the project, and so unsaved work, only once it ends.
+        app.end_take();
     }
     if app.session.dirty || app.session.jobs.busy() {
         app.invoke("file.exit");
@@ -418,6 +422,7 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
         match result.ok().map(|choice| choice.answer) {
             Some(RecoveryAnswer::Recover) => drop(app.exec("file.recover", json!({}))),
             Some(RecoveryAnswer::Discard) => drop(app.exec("file.discardRecovery", json!({}))),
+            // Dismissed: the copy stays, and is offered again at the next start.
             _ => {}
         }
     }

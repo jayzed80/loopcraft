@@ -4,10 +4,12 @@
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use craft::automation::control::{ControlChannel, ControlRequest};
 use craft::host::ScriptedFiles;
 use craft::ui::runtime::egui::access::AccessTree;
+use craft::ui::runtime::egui::repaint::NEXT_FRAME;
 use craft::ui::runtime::windows::WindowHost;
 use egui::{Pos2, Rect, Vec2, ViewportId, vec2};
 use egui_kittest::Harness;
@@ -18,6 +20,12 @@ use crate::LoopcraftApp;
 
 /// The default workspace for a desktop test with no special size requirement.
 const TEST_DESK: Vec2 = vec2(1400.0, 900.0);
+
+/// The frames a control request has, for its input to play back and its effects to settle.
+const REQUEST_FRAMES: usize = 24;
+
+/// Quiet frames in a row before the rest of a wait is skipped.
+const IDLE_FRAMES: usize = 2;
 
 /// The preferences, the browser's library and the user's presets of a test are its own (never the
 /// real user's, never another test's), starting from the defaults. Every app made in a test asks
@@ -61,6 +69,10 @@ pub(crate) struct Rig {
     pub step: f32,
     /// The time the next frame runs at, in seconds.
     clock: f64,
+    /// Every wait for a frame the app asks for. A frame's output has only its shortest.
+    asked: Receiver<Duration>,
+    /// The times those waits end at, in seconds, that no frame has reached yet.
+    wakes: Vec<f64>,
 }
 
 impl Rig {
@@ -85,10 +97,13 @@ impl Rig {
         let (tx, rx) = channel();
         let files = Arc::new(ScriptedFiles::new());
         let given: Arc<dyn craft::host::Files> = files.clone();
+        let (ask, asked) = channel();
         let harness = Harness::builder().with_size(size).with_pixels_per_point(scale).with_step_dt(step);
         let h = harness.build_eframe(move |cc| {
             // The tree is kept from the first frame on, so every read below has one.
             WindowHost::of(&cc.egui_ctx).keep_access_tree();
+            // Nobody listens once the rig is gone.
+            cc.egui_ctx.set_repaint_observer(move |info| _ = ask.send(info.delay));
             // No system to follow: every machine draws the tests alike.
             let mut app = host(LoopcraftApp::new(session).install(cc, crate::SystemReader::unwatched()).expect("the framework installs on a fresh context"));
             app.attach_control(ControlChannel::new(rx), None);
@@ -97,7 +112,7 @@ impl Rig {
         });
         // The clock goes on from the frames the harness ran while it was built.
         let clock = h.ctx.input(|input| input.time) + f64::from(step);
-        let mut rig = Rig { h: Box::new(h), tx, files, size, step, clock };
+        let mut rig = Rig { h: Box::new(h), tx, files, size, step, clock, asked, wakes: Vec::new() };
         rig.frames(3);
         rig
     }
@@ -108,10 +123,19 @@ impl Rig {
     pub fn frames(&mut self, n: usize) {
         for _ in 0..n {
             // A second pass in one frame must not age the input clock.
-            self.h.input_mut().time = Some(self.clock);
+            let now = self.clock;
+            self.h.input_mut().time = Some(now);
             self.clock += f64::from(self.step);
             self.h.step();
+            self.keep_wakes(now);
         }
+    }
+
+    /// Drops the waits the frame at `now` ended, and adds those asked for since the frame before.
+    fn keep_wakes(&mut self, now: f64) {
+        self.wakes.retain(|end| *end > now);
+        // A nanosecond less, so that its rounding cannot carry the end past its frame.
+        self.wakes.extend(self.asked.try_iter().map(|wait| now + wait.saturating_sub(NEXT_FRAME).as_secs_f64()));
     }
 
     /// The window at another size, in points; [`Rig::size`] reads it back.
@@ -132,11 +156,32 @@ impl Rig {
         replies
     }
 
-    /// A control request, then the frames its pointer events take to play back. The reply, whole.
+    /// A control request, then its [`REQUEST_FRAMES`] frames, less the ones skipped while the app
+    /// waits. The reply, whole.
     pub fn request(&mut self, method: &str, params: Value) -> Value {
         let replies = self.post(method, params);
-        self.frames(24);
-        replies.try_recv().unwrap()
+        let (mut reply, mut idle, mut left) = (None, 0, REQUEST_FRAMES);
+        while left > 0 {
+            self.frames(1);
+            left -= 1;
+            reply = reply.or_else(|| replies.try_recv().ok());
+            let unasked = self.unasked_frames();
+            idle = if reply.is_some() && unasked > 0 { idle + 1 } else { 0 };
+            if idle == IDLE_FRAMES {
+                // The last frame always runs, at the time it would have.
+                let skipped = unasked.min(left.saturating_sub(1));
+                self.clock += f64::from(self.step) * skipped as f64;
+                left -= skipped;
+                idle = 0;
+            }
+        }
+        reply.expect("the reply comes within the request's frames")
+    }
+
+    /// The frames before the next one the app asked for: none while it asks for one at once.
+    fn unasked_frames(&self) -> usize {
+        let next = self.wakes.iter().copied().fold(f64::INFINITY, f64::min);
+        ((next - self.clock) / f64::from(self.step)).ceil() as usize
     }
 
     /// A control request that must succeed: its result.
@@ -276,5 +321,64 @@ impl Rig {
     /// (whether a node is clipped, its role, the bounds of every node of a key).
     pub fn tree(&self) -> AccessTree {
         WindowHost::of(&self.h.ctx).access_tree_view(ViewportId::ROOT).expect("the rig keeps the access tree from its first frame")
+    }
+}
+
+mod tests {
+    use std::sync::{Mutex, PoisonError};
+
+    use super::*;
+
+    const STEP: f32 = 1.0 / 60.0;
+
+    /// The times of the frames of two requests, and those the app waits for: in each of the first
+    /// quiet frames it asks once for the waits of one entry of `asks`, in milliseconds.
+    fn frames_and_ends(asks: &'static [&'static [u64]]) -> (Vec<f64>, Vec<f64>) {
+        let mut rig = Rig::with(Session::default(), STEP);
+        rig.frames(60);
+        let log = Arc::new(Mutex::new((Vec::new(), Vec::new())));
+        let kept = log.clone();
+        let asks = Mutex::new(asks.iter());
+        rig.h.ctx.on_end_pass(
+            "waits",
+            Arc::new(move |ui| {
+                let (frames, ends) = &mut *kept.lock().unwrap_or_else(PoisonError::into_inner);
+                let now = ui.ctx().input(|input| input.time);
+                if frames.last() == Some(&now) {
+                    return;
+                }
+                frames.push(now);
+                if ui.ctx().has_requested_repaint() {
+                    return;
+                }
+                for wait in asks.lock().unwrap_or_else(PoisonError::into_inner).next().copied().unwrap_or_default() {
+                    let wait = Duration::from_millis(*wait);
+                    ui.ctx().request_repaint_after(wait);
+                    ends.push(now + wait.as_secs_f64());
+                }
+            }),
+        );
+        for _ in 0..2 {
+            rig.send("ui.widgets", json!({}));
+        }
+        log.lock().unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// Each wait asked for once ends on its own frame, with one more after it, whatever the frames
+    /// between ask for (nothing, a shorter wait, the same wait again, a frame at once), and in the
+    /// next request if it ends there.
+    #[test]
+    fn a_request_runs_the_frame_a_wait_ends_on_and_the_one_after() {
+        const ASKS: [&[&[u64]]; 6] = [&[&[80]], &[&[500]], &[&[200], &[80]], &[&[0, 80], &[0, 80], &[80]], &[&[80, 200]], &[&[0, 100]]];
+        for asks in ASKS {
+            let (frames, ends) = frames_and_ends(asks);
+            assert_eq!(ends.len(), asks.concat().len(), "{asks:?}: every wait was asked for");
+            for end in ends {
+                let on = frames.iter().position(|at| *at > end - 1e-6).expect("a frame past the wait");
+                assert!(frames[on] - end < f64::from(STEP), "{asks:?}: no frame ran at {end}: {frames:?}");
+                let after = frames.get(on + 1).expect("a frame after it") - frames[on];
+                assert!((after - f64::from(STEP)).abs() < 1e-6, "{asks:?}: no frame followed the one at {end}: {frames:?}");
+            }
+        }
     }
 }

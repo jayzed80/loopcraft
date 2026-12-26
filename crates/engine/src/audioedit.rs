@@ -284,6 +284,13 @@ pub struct State {
     pub batch: Option<Batch>,
 }
 
+impl State {
+    /// The editor open on another sample: its own selection, view and marks, the same settings.
+    fn on(&self, channel: Option<u32>, pad: usize) -> State {
+        State { channel, pad, selection: None, cursor: 0, zoom: 0.0, scroll: 0.0, envelope: Vec::new(), markers: Vec::new(), tempo: None, ..self.clone() }
+    }
+}
+
 impl Default for State {
     fn default() -> Self {
         State {
@@ -458,6 +465,24 @@ pub(crate) fn check(s: &mut Session) {
     }
 }
 
+/// Starts the editor afresh on a sample whose file is in `paths`, as on another sample, and drops
+/// the edits of any of them: its edits, gain envelope, marks and selection were made on audio the
+/// file no longer holds (a package unpacked again where one was), and [`check`] sees the same path.
+pub(crate) fn forget_files(s: &mut Session, paths: &[String]) {
+    let rewritten = |file: &str| paths.iter().any(|path| path == file);
+    let editor = &s.view.audio_editor;
+    let shown = s.project.channels.iter().find(|c| Some(c.id) == editor.channel).and_then(|c| file_of(&c.plugin, editor.pad));
+    let shown = shown.is_some_and(rewritten);
+    if shown {
+        s.view.audio_editor = editor.on(editor.channel, editor.pad);
+    }
+    if shown || s.editing.work.as_ref().is_some_and(|w| rewritten(&w.file)) {
+        s.editing.work = None;
+        mirror(s);
+        s.with_renderer(|r| r.preview(None));
+    }
+}
+
 impl Session {
     /// The audio the editor shows: the sample it is open on, with the edits not yet applied.
     pub fn editor_audio(&self) -> Option<Arc<AudioBuffer>> {
@@ -490,19 +515,7 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let id = s.project.channels.get(i).map(|c| c.id);
     let editor = &mut s.view.audio_editor;
     if (editor.channel, editor.pad) != (id, pad) {
-        // Another sample: its own selection, view and marks, the same settings.
-        *editor = State {
-            channel: id,
-            pad,
-            selection: None,
-            cursor: 0,
-            zoom: 0.0,
-            scroll: 0.0,
-            envelope: Vec::new(),
-            markers: Vec::new(),
-            tempo: None,
-            ..editor.clone()
-        };
+        *editor = editor.on(id, pad);
         s.editing.work = None;
         mirror(s);
     }
@@ -717,7 +730,7 @@ fn effect_slots(s: &Session, p: &Value) -> Result<(Vec<EffectSlot>, String)> {
     let mut plugin = Plugin::new(kind);
     let preset = text(p, "preset").filter(|name| !name.is_empty());
     if let Some(name) = preset {
-        crate::presets::load(&mut plugin, name)?;
+        crate::presets::load(&mut plugin, name, s.read_roots.as_ref())?;
     }
     let name = preset.map_or_else(|| kind.label().to_string(), |preset| format!("{} {preset}", kind.label()));
     Ok((vec![EffectSlot { plugin, ..EffectSlot::default() }], name))
@@ -1206,11 +1219,16 @@ fn clip_props(s: &mut Session, p: &Value) -> Result<Value> {
         let by = |ticks: Tick| (f64::from(ticks) * ratio).round().min(f64::from(MAX_TICK)) as Tick;
         (len, offset) = (by(original.len).max(1), by(original.offset));
         (audio.fade_in, audio.fade_out) = (by(before.fade_in), by(before.fade_out));
+        audio.fade_out_past = by(before.fade_out_past);
         (audio.stretch, audio.keep_length) = (target.stretch, target.keep_length);
         if anchor_end {
             len = len.min(end);
             start = end - len;
         }
+    }
+    // A fade out asked for ends at the clip's end.
+    if tick(p, "fade_out").is_some() {
+        audio.fade_out_past = 0;
     }
     // (A fade that is not asked about stays: the part of a clip cut inside its fade keeps one longer than itself.)
     for (key, fade) in [("fade_in", &mut audio.fade_in), ("fade_out", &mut audio.fade_out)] {
@@ -1609,10 +1627,12 @@ mod tests {
         }
         assert_eq!(s.project.clips, before);
 
-        // Each half of a sliced clip keeps the fade at its own outer end, and its share of one the cut is inside.
+        // Each half of a sliced clip keeps the fade at its own outer end, and its share of one the
+        // cut is inside. Played backwards, the short sample is silent long before the cut: the first
+        // half keeps the whole fade, which reaches silence past its end where the clip's did.
         s.execute("playlist.sliceClip", &json!({"clip": 0, "tick": 96})).unwrap();
         let halves = [s.project.clips[0].audio, s.project.clips[2].audio];
-        assert_eq!(halves.map(|a| (a.fade_in, a.fade_out, a.reversed)), [(48, 96, true), (0, 384, true)]);
+        assert_eq!(halves.map(|a| (a.fade_in, a.fade_out, a.fade_out_past, a.reversed)), [(48, 384, 288, true), (0, 384, 0, true)]);
         for _ in 0..3 {
             s.execute("edit.undo", &json!({})).unwrap();
         }

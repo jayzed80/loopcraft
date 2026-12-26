@@ -83,8 +83,10 @@ about 2.6 dB over at +12 dB gain.
 
 The headroom you need depends on the signal. If the finished file must meet a true-peak limit,
 set the ceiling below that limit and measure the export with an independent true-peak meter.
-The built-in Loudness Meter uses the same detector and can read the same crests low. If the export
-exceeds the limit, lower the ceiling, export again and remeasure.
+The built-in Loudness Meter reads true peak through the BS.1770 Annex 2 filter, so it shows these
+overshoots, but that filter reads a peak between samples a little low: steady tones up to 20 kHz
+by up to 0.3 dB, and a short burst near 20 kHz by up to 0.8 dB. If the export exceeds the limit,
+lower the ceiling, export again and remeasure.
 
 The mixer makes up for the delay. Every other track, send and sidechain key is held back by the same
 amount, so everything still sounds together, and an exported file starts where the song starts.

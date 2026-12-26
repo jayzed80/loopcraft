@@ -303,6 +303,7 @@ fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
     }
     let mut backend: Box<dyn Backend> = match args.bridge {
         Some(port) => Box::new(access::Scoped {
+            read: args.automation_read_root.iter().map(std::path::absolute).collect::<Result<_, _>>().map_err(|e| CliError::Remote(e.to_string()))?,
             roots,
             backend: Box::new(
                 Bridge::connect(port, &args.auth.token()?)
@@ -310,9 +311,10 @@ fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
                     .inspect_err(|_| outln!(err, "start it with `loopcraft --control {port}`"))?,
             ),
         }),
-        None => Box::new(Headless(
-            open(&args.source, err)?.with_command_guard(move |id, params| access::check(&roots, id, params).map_err(loopcraft_engine::Error::BadParam)),
-        )),
+        None => {
+            let session = open(&args.source, err)?.with_read_roots(roots.clone());
+            Box::new(Headless(session.with_command_guard(move |id, params| access::check(&roots, id, params).map_err(loopcraft_engine::Error::BadParam))))
+        }
     };
     serve(backend.as_mut(), BufReader::new(std::io::stdin()), std::io::stdout()).map_err(CliError::Serve)
 }

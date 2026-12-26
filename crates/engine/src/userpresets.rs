@@ -5,8 +5,9 @@
 //! defaults. A preset of a plugin that plays a file keeps the file's path too.
 
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use craft_mcp::roots::{Access, Roots};
 use loopcraft_project::{Plugin, PluginKind};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -193,24 +194,10 @@ fn rename(_: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"kind": kind.id(), "name": name}))
 }
 
-/// Resets `plugin` to its defaults and applies the user's preset `name` of its kind (`preset.apply`
-/// looks among the factory presets first).
-pub(crate) fn load(plugin: &mut Plugin, name: &str) -> Result<()> {
-    let kind = plugin.kind;
-    let Some(own) = find(kind, name) else {
-        let known: Vec<String> = presets::of(kind).map(|factory| factory.name.to_string()).chain(of(kind)).collect();
-        return Err(Error::NotFound(format!("{} has no preset '{name}' (it has: {})", kind.label(), known.join(", "))));
-    };
-    let path = file(kind, &own)?;
-    let unfit = |why: String| Error::Io(format!("{} is not a {} preset: {why}", path.display(), kind.label()));
-    let saved: Saved = serde_json::from_slice(&crate::read_file(&path).map_err(io(&path))?).map_err(|e| unfit(e.to_string()))?;
-    if saved.kind != kind {
-        return Err(unfit(format!("it was saved from {}", saved.kind.label())));
-    }
-    // A preset that names no file leaves the ones that are loaded.
-    plugin.reset();
+/// Points `plugin` at the files `saved` names. A preset that names none leaves the ones that are loaded.
+fn take_files(plugin: &mut Plugin, saved: &Saved) {
     if !saved.sample.is_empty() {
-        plugin.sample = saved.sample;
+        plugin.sample.clone_from(&saved.sample);
     }
     if saved.samples.iter().any(|path| !path.is_empty()) {
         plugin.samples.clear();
@@ -218,6 +205,33 @@ pub(crate) fn load(plugin: &mut Plugin, name: &str) -> Result<()> {
             plugin.set_pad(pad, path);
         }
     }
+}
+
+/// Resets `plugin` to its defaults and applies the user's preset `name` of its kind (`preset.apply`
+/// looks among the factory presets first). With `roots`, the preset's file is checked against them
+/// before it is opened, and the files it plays before the plugin takes them.
+pub(crate) fn load(plugin: &mut Plugin, name: &str, roots: Option<&Roots>) -> Result<()> {
+    let kind = plugin.kind;
+    let Some(own) = find(kind, name) else {
+        let known: Vec<String> = presets::of(kind).map(|factory| factory.name.to_string()).chain(of(kind)).collect();
+        return Err(Error::NotFound(format!("{} has no preset '{name}' (it has: {})", kind.label(), known.join(", "))));
+    };
+    let path = file(kind, &own)?;
+    let allow = |path: &Path| match roots {
+        Some(roots) => roots.check(path, Access::Read).map(drop).map_err(|e| Error::BadParam(e.to_string())),
+        None => Ok(()),
+    };
+    allow(&path)?;
+    let unfit = |why: String| Error::Io(format!("{} is not a {} preset: {why}", path.display(), kind.label()));
+    let saved: Saved = serde_json::from_slice(&crate::read_file(&path).map_err(io(&path))?).map_err(|e| unfit(e.to_string()))?;
+    if saved.kind != kind {
+        return Err(unfit(format!("it was saved from {}", saved.kind.label())));
+    }
+    let mut named = Plugin::new(kind);
+    take_files(&mut named, &saved);
+    named.files().try_for_each(|file| allow(Path::new(file)))?;
+    plugin.reset();
+    take_files(plugin, &saved);
     // By id: what the plugin no longer has is passed over, and `set` brings the rest into range.
     for (id, value) in &saved.params {
         plugin.set_by_id(id, *value);

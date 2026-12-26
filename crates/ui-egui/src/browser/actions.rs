@@ -300,6 +300,8 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &Ui, node: &Node, act: Act) {
     }
     match (&node.kind, act) {
         (Kind::File(path, kind), _) => file(app, ui, path, kind, act),
+        // A click only selects a preset: loading one over a plugin's settings is a drop, Enter or the menu.
+        (Kind::Run { command: "preset.apply", .. }, Act::Click) => {}
         (Kind::Run { command, params, .. }, Act::Click | Act::Open | Act::Menu(_)) => {
             app.exec(command, params.clone());
         }

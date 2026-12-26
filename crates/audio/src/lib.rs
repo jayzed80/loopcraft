@@ -54,7 +54,8 @@ pub use realtime::{Basis, Callback, Snapshot, Staged};
 pub const SPECTRUM_BINS: usize = analyser::SIZE / 2;
 use realtime::{Live, Scratch};
 pub use slicer::{SLICE_KEYS, slices};
-pub use stretch::Stretched;
+pub use stretch::{Reading, Stretched};
+pub use voice::clip_scatter;
 use voice::{Spare, Voice};
 
 /// What the files named by [`loopcraft_project::Plugin::sample`] hold, by that path: decoded
@@ -655,6 +656,9 @@ pub struct Renderer {
     /// once, as an export does: it passes over pause and record markers, and each jump marker
     /// jumps once.
     pub markers: bool,
+    /// Where song playback has reached each playlist marker, in frames rendered (fractional), when
+    /// kept ([`Offline::keep_cues`]): a marker passed over has none, one reached twice two.
+    cues: Option<Vec<f64>>,
     /// The jump markers that have jumped in a playback that does not loop, a bit each by place.
     /// shortcut: a jump marker past the 128th does not jump there; a wider set if songs need it.
     jumped: u128,
@@ -769,6 +773,10 @@ pub struct Renderer {
     /// Each channel's pitch wheel as a speed, where the last block ended and where it is going
     /// (see [`Renderer::bend`]); a channel past the end is not bent.
     bends: Vec<[f32; 2]>,
+    /// The channels whose wheel is being written into their pitch curve (see
+    /// [`Renderer::bend_written`]): until it is back at its middle their notes bend from the
+    /// stored pitch, not from the curve's.
+    written: Vec<bool>,
     /// Touches played live, for the hosted instruments of their channels at the next block.
     touches: Vec<(usize, Note)>,
     /// The notes started and not yet over, for the Envelope Controllers ([`Renderer::envelopes`]).
@@ -939,6 +947,7 @@ impl Renderer {
             carried: Vec::with_capacity(MAX_LATER),
             loop_range: None,
             markers: true,
+            cues: None,
             jumped: 0,
             jump: None,
             record: false,
@@ -992,6 +1001,7 @@ impl Renderer {
             notes: Vec::with_capacity(MAX_VOICES),
             hosted_out: [Vec::new(), Vec::new()],
             bends: Vec::new(),
+            written: Vec::new(),
             touches: Vec::with_capacity(MAX_TOUCHES),
             // As many as are kept of built-in instruments' notes ([`Renderer::keep_gate`]), and as
             // many as there are hosted instruments' queued notes.
@@ -1395,11 +1405,34 @@ impl Renderer {
         let (project, tps) = (self.project.clone(), self.ticks_per_sample(self.block_tempo()));
         self.chord.clear();
         let note = Played { key, vel, pan: 0.0, fine: 0.0, cutoff: 0.0, resonance: 0.0, release: 0.0, len: f64::INFINITY, seed: u32::from(key), porta: false };
-        if let Some(ch) = project.channels.get(channel) {
-            self.events.clear();
-            channel::expand(&project.channels, channel, &note, &self.chord, &mut self.events);
-            self.play_events(&project.channels, note.seed, 0, tps, Some(LiveKey { channel: ch.id, key: hold, strike }), false);
+        // A key struck while automation plays starts as the song's notes do, with what the curves
+        // under the playhead set (a recorded pitch wheel among them), read there now: what the last
+        // block read may be from before a seek or an edit.
+        let mut live = self.live.take();
+        let automated = self.automate(live.as_mut(), &project);
+        // A song without automation yet still starts the key at the pitch of a wheel being written.
+        let mut bent = None;
+        if !automated && self.written.contains(&true) {
+            let mut channels = project.channels.clone();
+            for (ch, channel) in channels.iter_mut().enumerate().filter(|(ch, _)| self.written.get(*ch).copied().unwrap_or(false)) {
+                channel.pitch = self.written_pitch(ch, channel.pitch);
+            }
+            bent = Some(channels);
         }
+        let channels = live
+            .as_ref()
+            .filter(|_| automated)
+            .map(|live| &live.project.channels)
+            .filter(|c| c.len() == project.channels.len())
+            .or(bent.as_ref())
+            .unwrap_or(&project.channels);
+        if let Some(ch) = channels.get(channel) {
+            self.events.clear();
+            channel::expand(channels, channel, &note, &self.chord, &mut self.events);
+            self.play_events(channels, note.seed, 0, tps, Some(LiveKey { channel: ch.id, key: hold, strike }), false);
+        }
+        self.live = live;
+        self.unwrite_without_curves();
     }
 
     pub fn note_off(&mut self, channel: usize, key: u8) {
@@ -1454,7 +1487,62 @@ impl Renderer {
         if let Some(bend) = self.bends.get_mut(channel) {
             bend[1] = (amount * range / 12.0).exp2();
         }
+        if amount == 0.0 {
+            self.bend_written(channel, false);
+        }
         self.touch(channel, Note { at: 0, key: 0, vel: amount, note_id: -1, touch: Touch::Bend });
+    }
+
+    /// With no automation left to play (an undo took the curve a wheel was written into), a
+    /// wheel still marked as written is heard as a wheel again: its held notes bend.
+    fn unwrite_without_curves(&mut self) {
+        if self.live.is_none() {
+            for channel in 0..self.written.len() {
+                if self.written.get(channel).copied().unwrap_or(false) {
+                    self.bend_written(channel, false);
+                }
+            }
+        }
+    }
+
+    /// Whether the wheel of `channel`, off its middle, is being written into the channel's pitch
+    /// curve. While it is, the wheel is heard over the channel's stored pitch and not over the
+    /// curve, which holds the bend already: it is heard once, from the first note struck, and
+    /// for as long as it is held, wherever the playhead goes. Letting it back to the middle
+    /// ([`Renderer::bend`]) hands the pitch back to the curve.
+    pub fn bend_written(&mut self, channel: usize, written: bool) {
+        let bent = self.bends.get(channel).is_some_and(|bend| bend[1] != 1.0);
+        if self.written.len() <= channel {
+            if !written {
+                return;
+            }
+            self.written.resize(channel + 1, false);
+        }
+        if let Some(flag) = self.written.get_mut(channel) {
+            let was = std::mem::replace(flag, written && bent);
+            // Its notes were not bent while it was written: they bend from their middle again.
+            if was
+                && !*flag
+                && let Some(bend) = self.bends.get_mut(channel)
+            {
+                bend[0] = 1.0;
+            }
+        }
+    }
+
+    /// The pitch of `channel`, `stored` in the project, while its wheel is written: the whole bend,
+    /// or as far as the output range of the pitch curve playing here lets the take play it back.
+    fn written_pitch(&self, channel: usize, stored: f32) -> f32 {
+        let bent = stored + 12.0 * self.bends.get(channel).map_or(1.0, |bend| bend[1]).log2();
+        let Some(ch) = self.project.channels.get(channel).filter(|_| self.mode == PlayMode::Song) else { return bent };
+        let target = Target::ChannelPitch { channel: ch.id };
+        // (An empty curve gives no pitch: the wheel is written into the one that does, as [`automation_clip_at`] picks.)
+        let plays = |(_, auto, local): &(&Clip, &AutomationClip, f64)| auto.value_at(*local, self.project.tempo).is_some();
+        let curve = automation_of(&self.project, self.pos, |of| *of == target).filter(plays).last();
+        curve.zip(self.project.automation_scale(&target)).map_or(bent, |((_, auto, _), scale)| {
+            let range = auto.output_range();
+            scale.units(range.units(range.level(scale.level(bent))))
+        })
     }
 
     /// How hard `key` of `channel` is pressed (0–1), or every key of it for `None`: for a hosted
@@ -1725,6 +1813,7 @@ impl Renderer {
         let started = Voice::start(channel, ch, &self.bank, stretched, sr, key, vel, pan, delay, gate, skip_secs, &mut self.spare);
         // Whatever the voice was, the word that it plays a clip was for it alone.
         self.spare.clip = false;
+        self.spare.continued = false;
         let mut v = started?;
         // A closed hat cuts off the open hats of its kit that ring as it starts, in whichever
         // order the two were started.
@@ -2143,7 +2232,7 @@ impl Renderer {
                     // a performance, past the song's end, does not play).
                     let own = if self.performing() { None } else { self.stretched.clip(channel, clip, from - start).map(|(copy, secs)| (copy.clone(), secs)) };
                     // A clip with a stretch of its own plays its own copy, from as far in as the clip is.
-                    let resampled = props.resample && props.stretched() && props.pitch() == 1.0;
+                    let resampled = props.resampled();
                     let stretched = project.channels.get(ch).filter(|_| props.stretched() && !resampled);
                     let copy = stretched.and_then(|c| self.stretched.own(&c.plugin, &self.bank, &props, sane_tempo(project.tempo))).cloned();
                     // A resampled stretched clip changes speed and pitch together; one that is only repitched runs through its sample faster.
@@ -2164,8 +2253,30 @@ impl Renderer {
                     if resampled || repitched || slowed {
                         into *= f64::from(key_ratio(tune));
                     }
+                    let slice = props.marker_slice.unwrap_or_default();
+                    // The frames of the sampler's envelope delay, as the voice counts them.
+                    let amp_delay = channels.get(ch).map_or(0.0, |c| (c.plugin.get(loopcraft_project::sampler::ENV_DELAY) * self.sample_rate) as usize as f64);
+                    let continued = slice.before > 0;
+                    let envelope_frames = (starts_now && continued).then(|| {
+                        let original = start - f64::from(slice.before);
+                        let elapsed = self.tempos.secs(project, start) - self.tempos.secs(project, original);
+                        elapsed * f64::from(self.sample_rate) / f64::from(speed) - original.min(0.0) / tps - amp_delay
+                    });
+                    // An interior cut is the sample boundary nearest its tick: the part before stops on
+                    // the frame the part after starts, and only a continuation skips the delay.
+                    let boundary = |tick: f64| delay(tick + 0.5 * tps);
+                    let onset = if continued && starts_now { boundary(from) } else { delay(from) };
+                    let played_delay = if continued { 0.0 } else { amp_delay };
+                    let gate = if slice.after > 0 {
+                        boundary(end).saturating_sub(onset) as f64 - played_delay
+                    } else if continued {
+                        left + amp_delay
+                    } else {
+                        left
+                    };
                     self.spare.clip = true;
-                    let mut voice = self.spawn(channels, ch, root, 1.0, 0.0, delay(from), left, into, copy.as_ref());
+                    self.spare.continued = continued;
+                    let mut voice = self.spawn(channels, ch, root, 1.0, 0.0, onset, gate, into, copy.as_ref());
                     if let (Some(v), Some((copy, secs))) = (voice.as_deref_mut(), own) {
                         v.play_copy(copy, secs);
                     }
@@ -2175,11 +2286,30 @@ impl Renderer {
                     if let Some(v) = voice.as_deref_mut().filter(|_| starts_now && props.frozen != 0) {
                         v.open();
                     }
+                    // A continuation's envelope stands where the uncut clip's had got to by the cut.
+                    if let (Some(v), Some(frames)) = (voice.as_deref_mut(), envelope_frames) {
+                        v.resume_sample(frames);
+                    }
                     // A plain clip leaves its voice as any note's.
                     if let Some(v) = voice.filter(|_| props != Default::default()) {
-                        let fades = (f64::from(props.fade_in) / tps, f64::from(props.fade_out) / tps);
+                        // A fade the cut left a part runs on through it, in the time its voice was heard
+                        // (a voice that waited out the envelope delay began it that much later); one set on
+                        // the part since starts at its edge. Each is (its frames, those cut away, the lag).
+                        let fade = |own: Tick, cut: loopcraft_project::SliceFade| {
+                            if cut.inherited(own) {
+                                let lag = if cut.delayed { amp_delay } else { 0.0 } - played_delay;
+                                (f64::from(cut.len) / tps, f64::from(cut.trimmed) / tps, lag)
+                            } else {
+                                (f64::from(own) / tps, 0.0, 0.0)
+                            }
+                        };
+                        let ((fade_in, cut_in, lag_in), (fade_out, cut_out, lag_out)) =
+                            (fade(props.fade_in, slice.fade_in), fade(props.fade_out, slice.fade_out));
+                        v.cut_at_gate = slice.after > 0;
+                        let fades = (fade_in, fade_out, f64::from(props.fade_out_past) / tps);
                         let gain = db_to_gain(props.gain.clamp(CLIP_GAIN_DB.0, CLIP_GAIN_DB.1));
-                        v.shape(gain, fades, (props.curve_in, props.curve_out), (from - start) / tps, left, props.reversed);
+                        let (span, trimmed) = (((from - start) / tps, left), (cut_in - lag_in, cut_out + lag_out));
+                        v.shape(gain, fades, (props.curve_in, props.curve_out), span, trimmed, props.reversed);
                     }
                 }
             }
@@ -2540,6 +2670,15 @@ impl Renderer {
                 }
                 at = to;
             }
+            if self.mode == PlayMode::Song
+                && let Some(cues) = self.cues.as_mut()
+            {
+                // The stretch plays [pos, until); a marker that acts at its end is reached there too.
+                let acts = stop.map(|(at, _)| at).filter(|at| t1 >= *at);
+                let (from, base) = (self.pos, self.clock + frame as f64);
+                let reached = self.project.markers.iter().map(|m| f64::from(m.tick)).filter(|t| *t >= from && (*t < until || Some(*t) == acts));
+                cues.extend(reached.map(|t| base + (t - from) / tps));
+            }
             self.parts(frame, frame + n, tps);
             self.pos = t1;
             self.secs += n as f64 / f64::from(self.sample_rate);
@@ -2718,6 +2857,24 @@ impl Renderer {
         (at - self.pos) + left * rate
     }
 
+    /// Writes into `live` what drives `project` where the playhead is now ([`Live::automate`]).
+    /// A wheel being written into its pitch curve is heard over the stored pitch instead, as a
+    /// pitch of the channel and not by bending its notes: a sample's note takes it as it starts and
+    /// keeps it, as it will when the curve plays the take back. Whether `live` is to be played.
+    fn automate(&self, live: Option<&mut Live>, project: &Project) -> bool {
+        let Some(live) = live else { return false };
+        live.playing = self.playing;
+        let mut automated = live.automate(project, (self.mode == PlayMode::Song).then_some(self.pos), &self.fx);
+        let written = self.written.iter().enumerate().filter(|(_, written)| **written);
+        for (ch, stored) in written.filter_map(|(ch, _)| Some((ch, project.channels.get(ch)?.pitch))) {
+            // No further than the curve it is written into can hold, which playback plays.
+            let range = loopcraft_project::PITCH_RANGE;
+            live.set_pitch(ch, self.written_pitch(ch, stored).clamp(-range, range));
+            automated = true;
+        }
+        automated
+    }
+
     /// [`Renderer::render`], of a block in which the playhead neither wraps nor jumps (but for
     /// what [`Renderer::turn`] did not see coming).
     fn render_block(&mut self, out: &mut [f32]) {
@@ -2725,12 +2882,7 @@ impl Renderer {
         // Automation is read where the block starts, so the notes the block starts play its values.
         // Its copy of the project is taken for the block, so that the rest can change while it is read.
         let (project, mut live) = (self.project.clone(), self.live.take());
-        let song = (self.mode == PlayMode::Song).then_some(self.pos);
-        let playing = self.playing;
-        let automated = live.as_mut().is_some_and(|live| {
-            live.playing = playing;
-            live.automate(&project, song, &self.fx)
-        });
+        let automated = self.automate(live.as_mut(), &project);
         // What it sends installed plugins is theirs for this block: each takes its share as it
         // processes it ([`hosted::Sent`]).
         if let Some(live) = live.as_mut() {
@@ -2741,6 +2893,7 @@ impl Renderer {
             std::mem::swap(&mut self.sent, &mut live.sent);
         }
         self.live = live;
+        self.unwrite_without_curves();
         let allocations = unstaged + std::mem::take(&mut self.spare.made) + u32::from(self.held() != held);
         self.load.allocations = self.load.allocations.saturating_add(allocations);
     }
@@ -3208,6 +3361,7 @@ impl Renderer {
         loop {
             let hi = self.onsets_at(channels, clock, lo, (&mut heard, &mut next), frames, due).max(lo);
             let (bufs, spare, bends, gates, struck) = (&mut self.mix.bufs, &mut self.spare, &self.bends, &mut self.gates, &mut self.struck);
+            let written = &self.written;
             let (handoffs, by_voice) = (self.handoffs.get(..due).unwrap_or_default(), self.by_voice.as_slice());
             let key = |i: usize| handoffs.get(i).map_or((u64::MAX, u64::MAX, i), |h| (h.voice, h.at, i));
             self.voices.retain_mut(|v| {
@@ -3230,7 +3384,9 @@ impl Renderer {
                     let gain = ch.volume.clamp(0.0, 2.0) * v.vel;
                     let [l, r] = bufs.get_mut(if ch.insert < inserts { ch.insert } else { 0 })?;
                     // The channel's pitch wheel glides across the block as the master pitch does.
-                    let [bent, bending] = bends.get(v.channel).copied().unwrap_or([1.0; 2]);
+                    // (A wheel being written is the channel's pitch instead: [`Renderer::automate`].)
+                    let being_written = written.get(v.channel).copied().unwrap_or(false);
+                    let [bent, bending] = bends.get(v.channel).copied().filter(|_| !being_written).unwrap_or([1.0; 2]);
                     let bend_glide = (bending - bent) / frames.max(1) as f32;
                     let stretch = l.iter_mut().zip(r.iter_mut()).enumerate().take(hi).skip(start);
                     for (i, (l, r)) in stretch {

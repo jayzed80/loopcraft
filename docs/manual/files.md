@@ -50,7 +50,9 @@ goes into the user data folder instead, so save early.
   made are ever removed: other files in the folder are left alone.
 - **Recovery copy.** While a project has unsaved changes, a copy is written to the user data folder
   every fifteen seconds (the interval is in the same window). A save, a clean exit or a new project
-  removes it. If it is still there at the next start, LoopCraft offers to recover it.
+  removes it. If it is still there at the next start, LoopCraft offers to recover it. Closing that
+  question with Escape keeps the copy, and the next start asks again; only **Discard** deletes it.
+  Each open window keeps a copy of its own. When several are left, each start offers the newest.
 
 ## Demo songs
 
@@ -227,11 +229,21 @@ A name typed without an extension gets the format's (`.wav`, `.flac`, `.mp3`, `.
 | Normalise | Off, 0, -0.3, -1, -3 dB | Brings the peak to that level |
 | Insert effects | on, off | On by default. Turn off to bypass effects on all mixer inserts for this audio export. Master effects and live playback keep their own settings |
 | Master effects | on, off | Off bypasses the effects on the master |
+| Markers | on, off | WAV of the full song or loop region: write the playlist markers as cue points (see below) |
 | As heard | on, off | MIDI only: write what is heard instead of what is written (see [What a MIDI file holds](#what-a-midi-file-holds)) |
 | One track | on, off | MIDI only: one track for all channels, a format 0 file |
 
 The line at the bottom gives the length and an estimate of the size. Export uses the same code as
 playback, so the file is what you heard.
+
+A WAV file of the full song or the loop region can carry the playlist's markers as cue points,
+which audio editors and samplers show as markers: turn on **Markers** in the dialog, or run
+`file.export` with `markers: true`. Each marker lands on the frame where playback reaches it, at
+the tempo it plays at. In the full song a skip or jump marker is where playback reaches it, the
+marker it lands on is on that same frame, and a marker playback passes over, or that lies after a
+stop marker, gets no cue; neither does one on the very end of the range, where the file has ended.
+The sound is the same as without them, and patterns, other formats and an export without the
+option get none.
 
 ### What a MIDI file holds
 
@@ -310,16 +322,17 @@ Two more ways to make audio from the project:
 
 **Render as audio clip** and **Render and replace** ask first: turn **Master effects** off to leave
 the master track's effects out of the audio, which plays through them again in the playlist (the
-mixer tracks' effects stay in). **Quick render** goes ahead with the last choice. Both render in the
-background too: the clip arrives, as one undo step, when the render is done. A pattern that is
-edited before then keeps its clips, and the audio is kept in the recordings folder.
+mixer tracks' effects stay in). The master's level, pan and stereo settings are never in the
+audio: they apply when the playlist plays it. **Quick render** goes ahead with the last choice. Both
+render in the background too: the clip arrives, as one undo step, when the render is done. A pattern
+that is edited before then keeps its clips, and the audio is kept in the recordings folder.
 
 The dialog targets the pattern selected when it opens, even if you move it or select another.
 Opening a project closes the dialog. Automation can set the same switch with
 `pattern.setRenderMasterFx` and a boolean `master_fx` before calling `pattern.quickRender`.
 
 **Tools ▸ Purge unused audio clips** removes sampler channels that were made for audio clips and no
-longer have any.
+longer have any. A channel that has notes, or is layered under one that does, stays.
 
 ## Known limits
 

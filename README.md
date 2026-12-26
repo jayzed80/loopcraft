@@ -197,7 +197,8 @@ window is covered step by step in the [user manual](docs/manual/README.md).
 
 - **Playlist.** Place pattern, audio and automation clips; move, resize, copy, slice and mute them;
   insert or delete time; loop a region. Markers, time signature and tempo changes along the song, an
-  overview bar to scroll and zoom, track heights you set with Alt+wheel, and track groups that fold away
+  overview bar to scroll and zoom, middle-button drag to pan (with Ctrl it sets the track's height,
+  with Alt it zooms in time), track heights you set with Alt+wheel, and track groups that fold away
   and mute together.
 - **Audio clips.** Gain, fades (straight, equal power or S-curve), reverse, pitch, time-stretch, crossfades, slip editing,
   chopping at transients and stripping silence.

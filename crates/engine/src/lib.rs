@@ -6,6 +6,7 @@
 
 use std::sync::{Arc, Mutex, PoisonError};
 
+use craft_mcp::roots::Roots;
 use loopcraft_audio::{PlayMode, Renderer, SampleBank};
 pub use loopcraft_audio::{SPECTRUM_BINS, Snapshot};
 use loopcraft_dsp::{AudioBuffer, SoundFont};
@@ -309,6 +310,21 @@ impl Held {
     }
 }
 
+/// A command's answer with `warnings` added to those it gave (an answer of nothing becomes one of them).
+fn with_warnings(value: Value, warnings: Vec<String>) -> Value {
+    if warnings.is_empty() {
+        return value;
+    }
+    let mut value = if value.is_null() { json!({}) } else { value };
+    if let Some(answer) = value.as_object_mut() {
+        let listed = answer.entry("warnings").or_insert_with(|| json!([]));
+        if let Some(list) = listed.as_array_mut() {
+            list.extend(warnings.into_iter().map(Value::from));
+        }
+    }
+    value
+}
+
 /// Drops the note lists that hold nothing: a channel without notes in a pattern is one the
 /// pattern does not list. Kept true of every project a session holds, so that a command which
 /// only looked at a channel's notes, or took the last of them away, leaves the project as one
@@ -372,6 +388,9 @@ type HistoryStep = (Arc<Project>, &'static str, bool, Arc<Vec<u64>>);
 pub struct Session {
     /// Checked at dispatch so that a script cannot bypass its caller's restrictions.
     command_guard: Option<Box<dyn Fn(&str, &Value) -> Result<()> + Send + Sync>>,
+    /// The folders an agent may read from, for the files a command finds by a name (a preset and
+    /// what it plays) instead of being given: they are checked where they are opened.
+    pub(crate) read_roots: Option<Roots>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -441,6 +460,9 @@ pub struct Session {
     pub(crate) taps: Vec<f64>,
     /// The revision the recovery copy holds.
     pub(crate) autosaved: Option<u64>,
+    /// The recovery copy this session wrote or adopted, and the one it offered that waits for an answer.
+    pub(crate) copy: Option<std::path::PathBuf>,
+    pub(crate) offered: Option<std::path::PathBuf>,
     /// Notes cut or copied in the piano roll.
     pub(crate) clipboard: Vec<loopcraft_project::Note>,
     /// The steps of a channel rack row taken by `step.copyRow`.
@@ -486,6 +508,7 @@ impl Session {
         let bank = Arc::new(SampleBank::new());
         let mut s = Session {
             command_guard: None,
+            read_roots: None,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -523,6 +546,8 @@ impl Session {
             last_drag: None,
             taps: Vec::new(),
             autosaved: None,
+            copy: None,
+            offered: None,
             clipboard: Vec::new(),
             steps: None,
             clips: arrange::Clipboard::default(),
@@ -648,9 +673,14 @@ impl Session {
     /// reverb's impulse response) that isn't in the bank yet. Missing or unreadable files stay
     /// silent (a reverb plays its synthesised space) and are reported, never fatal.
     pub(crate) fn load_samples(&mut self) -> Vec<String> {
-        let (mut problems, mut tried) = (Vec::new(), std::collections::BTreeSet::new());
         let project = self.project.clone();
-        for (plugin, path) in project.plugins().flat_map(|plugin| plugin.files().map(move |path| (plugin, path))) {
+        self.load_files(project.plugins())
+    }
+
+    /// [`Session::load_samples`] for the files of `plugins` alone.
+    fn load_files<'a>(&mut self, plugins: impl Iterator<Item = &'a Plugin>) -> Vec<String> {
+        let (mut problems, mut tried) = (Vec::new(), std::collections::BTreeSet::new());
+        for (plugin, path) in plugins.flat_map(|plugin| plugin.files().map(move |path| (plugin, path))) {
             let font = plugin.kind == PluginKind::SoundFont;
             // (A file that several pads or channels play is read, and reported, once.)
             if if font { self.bank.fonts.contains_key(path) } else { self.bank.contains_key(path) } || !tried.insert((path, font)) {
@@ -679,7 +709,19 @@ impl Session {
     /// played, or not at the output's rate, whether its file was read now or was in the bank
     /// already. A file is reported once.
     pub(crate) fn load_impulses(&mut self, plugins: &[Plugin]) -> Vec<String> {
-        let mut problems = self.load_samples();
+        let problems = self.load_samples();
+        self.check_impulses(plugins, problems)
+    }
+
+    /// [`Session::load_impulses`] for an effect just added, reading its own files alone: the rest of
+    /// the project's missing files are neither tried again nor reported.
+    pub(crate) fn load_added(&mut self, plugin: &Plugin) -> Vec<String> {
+        let problems = self.load_files(std::iter::once(plugin));
+        self.check_impulses(std::slice::from_ref(plugin), problems)
+    }
+
+    /// `problems`, with the warnings for the impulse responses of `plugins` that cannot be played.
+    fn check_impulses(&mut self, plugins: &[Plugin], mut problems: Vec<String>) -> Vec<String> {
         let rate = self.with_renderer(|r| r.sample_rate()) as u32;
         for path in plugins.iter().filter(|p| p.kind == PluginKind::Convolution).flat_map(Plugin::files) {
             let told = format!("{path}: ");
@@ -732,6 +774,28 @@ impl Session {
     /// Registers a parsed SoundFont under `name`, as [`Session::add_sample`] does audio.
     pub fn add_soundfont(&mut self, name: &str, font: SoundFont) {
         Arc::make_mut(&mut self.bank).fonts.insert(name.to_string(), Arc::new(font));
+    }
+
+    /// Drops what the bank holds of each file in `paths`, so the next load reads it again, and the
+    /// audio editor's edits of any of them: a file written where one was read before (a package
+    /// unpacked into a folder that was removed and freed its name) must not play, or be edited
+    /// from, what was read then.
+    pub(crate) fn forget_files(&mut self, paths: &[String]) {
+        audioedit::forget_files(self, paths);
+        let held = |bank: &SampleBank, path: &String| bank.contains_key(path) || bank.fonts.contains_key(path);
+        if !paths.iter().any(|path| held(&self.bank, path)) {
+            return;
+        }
+        let bank = Arc::make_mut(&mut self.bank);
+        for path in paths {
+            let (audio, font) = (bank.remove(path), bank.fonts.remove(path));
+            bank.onsets.remove(path);
+            bank.markers.remove(path);
+            if audio.is_some() || font.is_some() {
+                // A picture of the old audio is redrawn even if the new file does not load.
+                *self.sample_revisions.entry(path.clone()).or_default() += 1;
+            }
+        }
     }
 
     pub fn soundfont(&self, name: &str) -> Option<&Arc<SoundFont>> {
@@ -803,6 +867,8 @@ impl Session {
         self.dirty = true;
         midiio::forget_places(self);
         self.live.follow_patterns(&|_| None);
+        // What a control was last written at may be what the step takes back: nothing holds it on.
+        self.live.automation.end();
         true
     }
 
@@ -856,6 +922,12 @@ impl Session {
         self
     }
 
+    /// Holds the files a named preset reads to `roots`.
+    pub fn with_read_roots(mut self, roots: Roots) -> Self {
+        self.read_roots = Some(roots);
+        self
+    }
+
     /// Runs a command by id. A failed command leaves the project untouched. Pass `"drag": "<key>"`
     /// in `params` to merge a continuous gesture (a knob drag) into one undo step.
     pub fn execute(&mut self, id: &str, params: &Value) -> Result<Value> {
@@ -869,6 +941,12 @@ impl Session {
         views::record(&mut self.log, id, params, result.as_ref().err());
         scripts::capture(self, id, params, result.is_ok());
         result
+    }
+
+    /// The pitch wheel of the selected channel is held at `amount` as a key is about to end the wait
+    /// for input: the key starts at the pitch the take it opens will hold, if the wheel is recorded.
+    pub fn expect_wheel(&mut self, amount: f32) {
+        autoedit::expect_wheel(self, amount);
     }
 
     /// The project as the gesture in progress found it, the start of its undo step, when command `id` with `params`
@@ -892,6 +970,7 @@ impl Session {
         {
             self.project = began;
         }
+        autoedit::leaving(self, id, params);
         let result = (cmd.run)(self, params);
         if result.is_err() {
             // The selection and the armed track go back with the project: they may name what the
@@ -901,7 +980,7 @@ impl Session {
             return result;
         }
         // A parameter moved while automation is recorded writes its curve too: the whole pass is one step.
-        let pass = autoedit::follow(self, id, params, &before);
+        let (pass, failed) = autoedit::follow(self, id, params, &before);
         if !Arc::ptr_eq(&before, &self.project) {
             prune(&mut self.project);
             midiio::follow_channel(self);
@@ -931,6 +1010,9 @@ impl Session {
             if cmd.history || pass.is_some() {
                 let drag = pass.or(drag);
                 if drag.is_none() || drag != self.last_drag {
+                    if drag.is_some() && drag.as_deref() == self.live.take_key() {
+                        self.live.take_began(&before);
+                    }
                     self.undo.push((before, cmd.label, self.track_edits != track_edits, pattern_ids));
                     if self.undo.len() > UNDO_LIMIT {
                         self.undo.remove(0);
@@ -947,20 +1029,20 @@ impl Session {
             }
         }
         self.sync();
-        result
+        result.map(|value| with_warnings(value, failed))
     }
 
-    /// The engine half of the control protocol (`engine.execute`, `engine.commands`,
-    /// `engine.inspect`), shared by the running app and the headless MCP server. `None` when
+    /// The engine half of the control protocol (`engine.execute`, `engine.executeWithin`,
+    /// `engine.commands`, `engine.inspect`), shared by the running app and the headless MCP server. `None` when
     /// `method` isn't an engine method.
     pub fn control(&mut self, method: &str, p: &Value) -> Option<std::result::Result<Value, String>> {
         // A host with no frames of its own (the headless MCP server) carries its jobs on here.
         self.poll_jobs();
         Some(match method {
-            "engine.execute" => match p.get("command").and_then(Value::as_str) {
-                Some(command) => self.execute(command, p.get("params").unwrap_or(&json!({}))).map_err(|e| e.to_string()),
-                None => Err("'command' is required".into()),
-            },
+            "engine.execute" => self.execute_request(p),
+            // The bridge's `engine.execute` for a command that names a preset, which this process
+            // looks up and reads: an app that does not know the method refuses, rather than reads unchecked.
+            "engine.executeWithin" => self.execute_within(p),
             "engine.commands" => Ok(COMMANDS
                 .iter()
                 .map(|c| json!({"id": c.id, "label": c.label, "menu": c.menu, "shortcut": prefs::shortcut_of(c.id), "scope": c.scope, "params": c.params}))
@@ -968,6 +1050,25 @@ impl Session {
             "engine.inspect" => Ok(self.inspect()),
             _ => return None,
         })
+    }
+
+    fn execute_request(&mut self, p: &Value) -> std::result::Result<Value, String> {
+        let command = p.get("command").and_then(Value::as_str).ok_or("'command' is required")?;
+        self.execute(command, p.get("params").unwrap_or(&json!({}))).map_err(|e| e.to_string())
+    }
+
+    /// [`Session::execute_request`] with the request's `read_roots` in force while it runs.
+    fn execute_within(&mut self, p: &Value) -> std::result::Result<Value, String> {
+        let folders = p.get("read_roots").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+        let folders: Vec<std::path::PathBuf> = folders.map(Into::into).collect();
+        if folders.is_empty() {
+            return Err("'read_roots' is required".into());
+        }
+        let roots = Roots::new(&folders, &[]).map_err(|e| e.to_string())?;
+        let own = self.read_roots.replace(roots);
+        let reply = self.execute_request(p);
+        self.read_roots = own;
+        reply
     }
 
     /// Why a requested half speed is temporarily inactive, if it is.

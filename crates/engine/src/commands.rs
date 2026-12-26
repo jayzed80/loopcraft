@@ -169,7 +169,7 @@ pub const CORE: &[Command] = &[
         Ok(json!({"cents": s.project.master_pitch}))
     }),
     cmd("transport.mode", "Pattern / song mode", "", "L", "mode? (song|pattern; toggles when omitted)", transport_mode),
-    cmd("channel.add", "Add channel", "", "", "kind? (plugin id), name?, sample? (path), at? (the row it takes; the end when omitted)", channel_add),
+    cmd("channel.add", "Add channel", "", "", "kind? (plugin id), name?, sample? (path), preset?, at? (the row it takes; the end when omitted)", channel_add),
     cmd("channel.remove", "Delete channel", "", "", MANY, |s, p| each(s, p, true, channel_remove)),
     cmd("channel.clone", "Clone channel", "", "", MANY, |s, p| each(s, p, true, channel_clone)),
     cmd("channel.move", "Move channel", "", "", "channel?, to", channel_move),
@@ -324,7 +324,7 @@ pub const CORE: &[Command] = &[
         "insert, inserts? (tracks selected with it, whose faders move together; selecting one alone ends that)",
         mixer_select,
     ),
-    cmd("mixer.addEffect", "Add effect", "", "", "insert?, kind (plugin id)", mixer_add_effect),
+    cmd("mixer.addEffect", "Add effect", "", "", "insert?, kind (plugin id), preset?", mixer_add_effect),
     cmd("mixer.removeEffect", "Remove effect", "", "", "insert?, slot", mixer_remove_effect),
     cmd(
         "mixer.effect",
@@ -644,7 +644,7 @@ fn transport_mode(s: &mut Session, p: &Value) -> Result<Value> {
         // The playhead, and the start it remembers, mean something else in the other mode.
         s.live.start = 0.0;
         s.with_renderer(|r| r.seek(0.0));
-        s.live.automation.end();
+        // (The pass of automation ends in autoedit::follow, once what is held in it is written.)
     }
     Ok(json!({"mode": if s.song_mode { "song" } else { "pattern" }}))
 }
@@ -673,6 +673,9 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
     room_in_rack(s, 1)?;
     let kind = plugin_kind(p, true)?;
     let mut plugin = Plugin::new(kind);
+    if let Some(preset) = text(p, "preset") {
+        crate::presets::load(&mut plugin, preset, s.read_roots.as_ref())?;
+    }
     if let Some(sample) = text(p, "sample") {
         plugin.sample = sample.to_string();
     }
@@ -997,7 +1000,7 @@ pub(crate) fn free_track(project: &Project) -> usize {
     heard().find(empty).or_else(|| heard().next()).or_else(|| open().find(empty)).or_else(|| open().next()).unwrap_or(0)
 }
 
-fn playlist_add_clip(s: &mut Session, p: &Value) -> Result<Value> {
+pub(crate) fn playlist_add_clip(s: &mut Session, p: &Value) -> Result<Value> {
     let track = index(p, "track", 0)?;
     if track >= s.project.tracks.len() {
         return Err(missing("track", track));
@@ -1250,12 +1253,17 @@ pub use loopcraft_project::MAX_EFFECTS;
 
 fn mixer_add_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = plugin_kind(p, false)?;
+    let mut plugin = Plugin::new(kind);
+    if let Some(preset) = text(p, "preset") {
+        crate::presets::load(&mut plugin, preset, s.read_roots.as_ref())?;
+    }
     let effects = &mut insert_mut(s, p)?.effects;
     if effects.len() >= MAX_EFFECTS {
         return Err(Error::BadParam(format!("a mixer track holds at most {MAX_EFFECTS} effects")));
     }
-    effects.push(EffectSlot { plugin: Plugin::new(kind), ..EffectSlot::default() });
-    Ok(json!({"slot": effects.len() - 1}))
+    effects.push(EffectSlot { plugin: plugin.clone(), ..EffectSlot::default() });
+    let slot = effects.len() - 1;
+    Ok(json!({"slot": slot, "warnings": s.load_added(&plugin)}))
 }
 
 fn slot_index(p: &Value, len: usize) -> Result<usize> {

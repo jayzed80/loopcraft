@@ -301,6 +301,8 @@ fn body(ui: &mut Ui, o: &mut RenderOptions, estimate: &Result<String, &'static s
         lamp(ui, "export", "insertFx", "Insert effects", &mut o.insert_fx, hint, audio);
         let hint = "Off exports without the effects on the master track";
         lamp(ui, "export", "masterFx", "Master effects", &mut o.master_fx, hint, audio && (o.split != Split::Tracks || o.include_master));
+        let hint = "Write the playlist markers into the WAV file as cue points";
+        lamp(ui, "export", "markers", "Markers", &mut o.markers, hint, o.format == Format::Wav && o.mode != Range::Pattern);
         // A MIDI file's own choices, out of reach for sound.
         let hint = "Write arpeggios, echoes, layers and swing as they play, not the notes as written";
         lamp(ui, "export", "expand", "As heard", &mut o.expand, hint, !audio);
@@ -430,6 +432,25 @@ mod tests {
         rig.click("export.masterFx");
         rig.click("export.insertFx");
         assert_eq!(effects(&rig), Some((true, false)));
+    }
+
+    #[test]
+    fn markers_can_be_turned_on_for_a_wav_file_of_the_song() {
+        let mut rig = crate::rig::Rig::with(loopcraft_engine::Session::default(), 1.0 / 60.0);
+        rig.h.state_mut().invoke("file.export");
+        rig.frames(2);
+        let markers = |rig: &crate::rig::Rig| rig.app().session.view.export.map(|o| o.markers);
+        assert_eq!(markers(&rig), Some(false), "off by default");
+        // A pattern has no playlist markers.
+        rig.click("export.markers");
+        assert_eq!(markers(&rig), Some(false));
+        rig.click("export.mode.song");
+        rig.click("export.markers");
+        assert_eq!(markers(&rig), Some(true));
+        // Nor does another format take them.
+        rig.click("export.format.flac");
+        rig.click("export.markers");
+        assert_eq!(markers(&rig), Some(true));
     }
 
     #[test]

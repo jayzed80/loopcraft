@@ -106,7 +106,7 @@ fn a_job_writes_byte_for_byte_what_the_render_at_once_writes() {
             };
             let tail = if params["tail_mode"] == "cut" { 0.0 } else { 0.5 };
             let (audio, body) = render_span(Arc::new(project), s.bank(), o.sample_rate, mode, span, tail);
-            assert!(std::fs::read(at("once")).unwrap() == o.encode(o.shape(audio, body)).unwrap(), "{name}: the command no longer writes what it did");
+            assert!(std::fs::read(at("once")).unwrap() == o.encode(o.shape(audio, body), &[]).unwrap(), "{name}: the command no longer writes what it did");
         }
         let (seen, sliced) = background(&mut s, "file.export", &to("sliced"), |_, _| {});
         assert!(seen.len() > 2 && seen.windows(2).all(|pair| pair[0] <= pair[1]) && seen.last() == Some(&1.0), "{name}: progress {seen:?}");

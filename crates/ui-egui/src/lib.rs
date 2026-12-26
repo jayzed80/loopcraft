@@ -461,6 +461,10 @@ pub struct LoopcraftApp {
     /// The channel a MIDI keyboard's pitch wheel bent, while it is off its middle, and the MIDI
     /// channel of that wheel.
     bent: Option<(usize, u8)>,
+    /// Where that wheel stands (-1 to 1).
+    wheel: f32,
+    /// Why a wheel or a controller was not written, until the frame tells it ([`Self::tell_unwritten`]).
+    unwritten: Option<String>,
     /// The engine's commands and the user's scripts with their bindings, the user's shortcuts over
     /// them: what the shortcuts page shows ([`LoopcraftApp::keymap`]) and the runtime fires.
     keymap: Keymap,
@@ -612,6 +616,8 @@ impl LoopcraftApp {
             keyed: Vec::new(),
             previewed: Vec::new(),
             bent: None,
+            wheel: 0.0,
+            unwritten: None,
             keymap,
             catalog,
             scripts,
@@ -1019,7 +1025,10 @@ impl LoopcraftApp {
         self.follow_input();
         let waiting = self.lead == LeadIn::Input;
         if waiting && self.take.is_some() && self.rec.level > INPUT_THRESHOLD {
+            let waited = self.waiting_wheel();
             self.session.with_renderer(|r| r.go());
+            self.open_take();
+            self.write_waited(waited);
         }
         let want = self.recording && self.session.record_audio && self.transport.playing && self.lead != LeadIn::Count;
         if want == std::mem::replace(&mut self.capture_wanted, want) {
@@ -1623,16 +1632,17 @@ impl LoopcraftApp {
         let Some(ch) = self.session.project.channels.get(channel) else { return };
         let held = self.session.live.hold_channel(ch.id);
         let strike = self.session.live.next_strike();
+        // The bend is written once the key has started the song: the key starts at the pitch the
+        // take will play it back at, not bent afresh by the wheel.
+        let waited = self.waiting_wheel();
+        if let Some((amount, _)) = waited {
+            self.session.expect_wheel(amount);
+        }
         self.record_key(channel, note, true, vel, strike);
         // Playback that started in this frame's input (this key ending a wait for input, an
         // external clock's Start or Continue, Space) opens the take now, for this note.
-        if self.recording && !self.rolling() {
-            let (playing, at, lead) = self.session.with_renderer(|r| (r.playing, r.pos_ticks(), r.leading()));
-            if playing && lead == LeadIn::None {
-                (self.transport, self.lead) = (Transport { playing, tick: at }, lead);
-                self.record_pass();
-            }
-        }
+        self.open_take();
+        self.write_waited(waited);
         // Only into an open take: not one a wrap ended earlier this frame (Loop record off).
         let mut start = (self.recording && self.rolling() && self.session.live.recording_pass()).then_some(self.transport.tick);
         // Record as steps writes the strike now, and nothing when the key is let go.
@@ -1667,12 +1677,50 @@ impl LoopcraftApp {
         self.exec("record.key", json!({"channel": channel, "key": key, "on": on, "vel": vel, "seconds": self.now, "grid": grid, "strike": strike}));
     }
 
+    /// The pitch wheel (where it stands, and its MIDI channel) held off its middle while the song
+    /// waits for input: a lead-in records nothing, so it is written into the take that opens.
+    fn waiting_wheel(&self) -> Option<(f32, u8)> {
+        let (_, wheel) = self.bent.filter(|(channel, _)| *channel == self.session.channel)?;
+        (self.session.with_renderer(|r| r.leading()) == LeadIn::Input).then_some((self.wheel, wheel))
+    }
+
+    /// The wait for input the wheel was held through ([`Self::waiting_wheel`]) may be over.
+    fn write_waited(&mut self, waited: Option<(f32, u8)>) {
+        if waited.is_some() && self.session.with_renderer(|r| r.playing && r.leading() == LeadIn::None) {
+            self.unwritten = self.midi_moves(waited, Vec::new(), Vec::new()).or(self.unwritten.take());
+        }
+    }
+
+    /// Says why a wheel or a controller was not recorded, unless something else is being said: once a
+    /// frame, from [`Self::frame`], so the hint is painted before a key of the next frame clears it.
+    fn tell_unwritten(&mut self) {
+        if let Some(warning) = self.unwritten.take().filter(|_| self.status.is_empty()) {
+            self.status = warning;
+        }
+    }
+
+    /// Opens the take now, not on the next frame, when playback started in this frame's input.
+    fn open_take(&mut self) {
+        // Armed earlier in this frame (the Record shortcut), the take is this frame's too.
+        // (One armed while the song already plays opens now too; a pass that ended this frame stays ended.)
+        let armed = self.session.live.armed && !self.recording;
+        self.recording |= armed;
+        if self.recording && (armed || !self.rolling()) {
+            let (playing, at, lead) = self.session.with_renderer(|r| (r.playing, r.pos_ticks(), r.leading()));
+            if playing && lead == LeadIn::None {
+                (self.transport, self.lead) = (Transport { playing, tick: at }, lead);
+                self.record_pass();
+            }
+        }
+    }
+
     /// Notes from the MIDI inputs play and record as the typing keyboard's do, at their own
     /// velocity through their port's curve (Settings ▸ MIDI), whether or not the typing keyboard
     /// is on. Performance pads and rack preview take their configured MIDI channels first. Other notes play
     /// the assigned instruments or the focused row. Sustain holds released keys, pitch bend moves the selected
     /// channel and key pressure follows the held pitch. Controllers move what they are linked to (a
     /// linked wheel or pedal then neither bends nor holds); an external clock moves the transport.
+    /// While automation is recorded the wheel and the linked controllers write their curves (the engine's `follow`).
     fn midi_input(&mut self) {
         let events = self.settings.midi_events();
         self.route_midi(events, None);
@@ -1685,10 +1733,15 @@ impl LoopcraftApp {
             self.bent = None;
             self.exec("channel.bend", json!({"channel": old, "amount": 0}));
         }
+        // A song started this frame before the poll (the Play shortcut) is recorded from here: what
+        // the wheels move in the poll belongs to its take.
+        if !events.is_empty() {
+            self.open_take();
+        }
         // shortcut: notes are taken once a frame, so they sound up to a frame late; hand them to
         // the renderer from the MIDI thread when that is too loose.
         let (mut moved, mut pressed, mut bend) = (Vec::<(midi::MidiControl, usize)>::new(), Vec::<(usize, Option<u8>, f32)>::new(), None);
-        let mut routing = None;
+        let (mut routing, mut warned) = (None, None);
         for (port, event) in events {
             let disabled = enabled.is_some_and(|ports| !ports.contains(&*port));
             if disabled {
@@ -1700,6 +1753,13 @@ impl LoopcraftApp {
                     }
                     _ => continue,
                 }
+            }
+            // A key struck after the wheel moved in this poll starts bent, as it would a poll later.
+            if let midi::MidiEvent::Note(note) = &event
+                && note.vel > 0
+                && let Some(moved) = bend.take()
+            {
+                warned = self.midi_moves(Some(moved), Vec::new(), Vec::new()).or(warned);
             }
             match event {
                 midi::MidiEvent::Note(note) if rack::release(self, &port, note) || perform::midi(self, note) || rack::midi(self, &port, note) => {}
@@ -1769,18 +1829,49 @@ impl LoopcraftApp {
                         queue(self.session.channel, key);
                     }
                 }
-                midi::MidiEvent::Sync { message, micros } => controllers::clocked(self, message, micros),
+                midi::MidiEvent::Sync { message, micros } => {
+                    // The wheel and the controllers moved before the transport does are acted on
+                    // first: where the song was when they moved (a recording pass writes them there).
+                    if !matches!(message, loopcraft_midi::sync::SyncMessage::Clock) {
+                        warned = self.midi_moves(bend.take(), std::mem::take(&mut pressed), std::mem::take(&mut moved)).or(warned);
+                        routing = None;
+                    }
+                    let waited = self.waiting_wheel();
+                    controllers::clocked(self, message, micros);
+                    // What the wheels move after Start or Continue in this poll belongs to the take.
+                    if matches!(message, loopcraft_midi::sync::SyncMessage::Start | loopcraft_midi::sync::SyncMessage::Continue) {
+                        self.open_take();
+                        self.write_waited(waited);
+                    }
+                }
             }
         }
+        warned = self.midi_moves(bend, pressed, moved).or(warned);
+        // A wheel or controller that could not be written says so, though a key after it in the
+        // poll or typed in the frame ran a command of its own since.
+        self.unwritten = warned.or(self.unwritten.take());
+    }
+
+    /// Acts on where the pitch wheel, key pressure and the controllers of a MIDI poll stand by now.
+    /// Answers what they warned of (a move not written), if anything.
+    fn midi_moves(&mut self, bend: Option<(f32, u8)>, pressed: Vec<(usize, Option<u8>, f32)>, moved: Vec<(midi::MidiControl, usize)>) -> Option<String> {
+        // (Nothing moved: what is being said is not about this.)
+        if bend.is_none() && pressed.is_empty() && moved.is_empty() {
+            return None;
+        }
+        let mut warned = None;
         if let Some((amount, wheel)) = bend {
             let channel = self.session.channel;
             self.bent = (amount != 0.0).then_some((channel, wheel));
+            self.wheel = amount;
             self.exec("channel.bend", json!({"channel": channel, "amount": amount, "drag": "wheel"}));
+            warned = (!self.status.is_empty()).then(|| self.status.clone());
         }
         for (channel, key, amount) in pressed {
             self.exec("channel.pressure", json!({"channel": channel, "key": key, "amount": amount, "drag": "pressure"}));
         }
         controllers::moved(self, &moved.into_iter().map(|(control, _)| control).collect::<Vec<_>>());
+        (!self.status.is_empty()).then(|| self.status.clone()).or(warned)
     }
 
     /// What the MIDI keyboards do this frame, and what the hosted plugins left for this thread.
@@ -1947,6 +2038,8 @@ impl LoopcraftApp {
             && !craft::ui::runtime::overlay::any_open(ui.ctx(), craft::ui::runtime::overlay::OpenFilter::Modal)
             && craft::ui::runtime::overlay::open_popups(ui.ctx()).is_empty();
         self.typing_keyboard(ui.ctx());
+        // After every key of the frame, which clears the hint, and before the desk bar paints it.
+        self.tell_unwritten();
         let chrome = self.chrome;
         let shell = widgets::built_apart(|| {
             // The desk is two rows: both its slots are as tall as the bar, where the slots' defaults
@@ -1997,9 +2090,10 @@ impl eframe::App for LoopcraftApp {
         if self.settings.persistent() {
             self.exec("options.set", json!({}));
         }
-        // A clean exit: whatever was unsaved was let go on purpose.
+        // A clean exit: whatever was unsaved was let go on purpose. Work that was offered and not
+        // answered was not, nor was another window's.
         if self.recovery {
-            loopcraft_engine::autosave::clear();
+            self.session.clear_autosave();
         }
     }
 
@@ -3669,6 +3763,35 @@ mod tests {
     }
 
     #[test]
+    fn the_wheels_moved_before_a_stop_in_the_same_poll_are_recorded() {
+        use loopcraft_project::Target;
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (mut app, _) = app("clock-wheel");
+        app.attach_midi_input(Box::new(Queued(queued.clone())));
+        let id = app.session.project.channels[app.session.channel].id;
+        app.exec("playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0}));
+        app.exec("playlist.setClip", json!({"clip": 0, "len": 8 * app.session.project.bar_ticks()}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("options.midiClockIn", json!({"on": true}));
+        app.exec("options.recordAutomation", json!({"on": true}));
+        app.exec("options.midiRemote", json!({"on": true}));
+        app.exec("controller.link", json!({"target": {"type": "channel-volume", "channel": id}, "cc": 1}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 12000);
+        // The wheel up, the mod wheel down, then Stop, all in one poll.
+        queued.borrow_mut().extend([vec![0xE0, 0x7F, 0x7F], vec![0xB0, 1, 0], vec![0xFC]]);
+        app.midi_input();
+        assert!(!app.session.with_renderer(|r| r.playing), "the clock stopped the song");
+        let levels = |target: Target| {
+            let curve = app.session.project.automation.iter().find(|a| a.target == target);
+            curve.map(|a| a.points.iter().map(|p| p.value).collect::<Vec<_>>()).unwrap_or_default()
+        };
+        assert!(levels(Target::ChannelPitch { channel: id }).iter().any(|level| *level > 0.5), "{:?}", levels(Target::ChannelPitch { channel: id }));
+        assert!(levels(Target::ChannelVolume { channel: id }).contains(&0.0), "{:?}", levels(Target::ChannelVolume { channel: id }));
+    }
+
+    #[test]
     fn a_note_in_the_poll_that_starts_the_song_is_recorded() {
         let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
         let (mut app, _) = app("clock-continue");
@@ -3701,6 +3824,454 @@ mod tests {
         app.exec("transport.stop", json!({}));
         app.exec("edit.undo", json!({}));
         assert_eq!(app.session.project, before);
+    }
+
+    #[test]
+    fn a_sample_struck_after_the_wheel_in_the_same_poll_starts_bent() {
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (mut app, dir) = app("wheel-then-key");
+        app.attach_midi_input(Box::new(Queued(queued.clone())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave = dir.join("sine.wav");
+        crate::tests_journeys::write_wav(&wave, 96_000, |i| (i as f32 * std::f32::consts::TAU * 440.0 / 48_000.0).sin() * 0.5);
+        app.exec("channel.add", json!({"kind": "sampler", "sample": wave.to_str().unwrap()}));
+        app.exec("channel.settings", json!({"bend_range": 12}));
+        app.exec("playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0}));
+        app.exec("playlist.setClip", json!({"clip": 0, "len": 8 * app.session.project.bar_ticks()}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("options.recordAutomation", json!({"on": true}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 1000);
+        let hz = |app: &LoopcraftApp| {
+            app.session.with_renderer(|r| {
+                let mut out = vec![0.0; 2 * 8192];
+                out.chunks_mut(512).for_each(|block| r.render(block));
+                let left: Vec<f32> = out.iter().step_by(2).skip(2048).copied().collect();
+                left.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f32 * r.sample_rate() / left.len() as f32
+            })
+        };
+        queued.borrow_mut().push(vec![0x90, 60, 100]);
+        app.midi_input();
+        let base = hz(&app);
+        queued.borrow_mut().push(vec![0x80, 60, 0]);
+        app.midi_input();
+        advance(&mut app, 8192);
+        // The wheel all the way up, then a key, in one poll.
+        queued.borrow_mut().extend([vec![0xE0, 0x7F, 0x7F], vec![0x90, 60, 100]]);
+        app.midi_input();
+        let bent = hz(&app);
+        assert!(base > 300.0 && (bent / base - 2.0).abs() < 0.1, "{base} {bent}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_wheel_moved_in_the_poll_that_starts_the_song_is_undone_with_the_take() {
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (mut app, _) = app("clock-start-wheel");
+        app.attach_midi_input(Box::new(Queued(queued.clone())));
+        app.exec("playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0}));
+        app.exec("playlist.setClip", json!({"clip": 0, "len": 8 * app.session.project.bar_ticks()}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("options.midiClockIn", json!({"on": true}));
+        app.exec("options.recordAutomation", json!({"on": true}));
+        app.exec("transport.record", json!({"on": true}));
+        advance(&mut app, 0);
+        let before = app.session.project.clone();
+        // Start and the wheel arrive together, before any frame has seen the song playing.
+        queued.borrow_mut().extend([vec![0xFA], vec![0xE0, 0x7F, 0x7F]]);
+        app.midi_input();
+        advance(&mut app, 12000);
+        queued.borrow_mut().extend([vec![0x90, 60, 100], vec![0xE0, 0, 0x40]]);
+        app.midi_input();
+        advance(&mut app, 12000);
+        queued.borrow_mut().extend([vec![0x80, 60, 0], vec![0xFC]]);
+        app.midi_input();
+        advance(&mut app, 0);
+        assert!(!app.session.project.automation.is_empty() && !notes(&app).is_empty(), "the take wrote the wheel and the note");
+        app.exec("edit.undo", json!({}));
+        assert_eq!(app.session.project, before);
+    }
+
+    #[test]
+    fn the_wheel_moved_with_the_key_that_ends_a_wait_is_cancelled_with_the_take() {
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (mut app, _) = app("wait-wheel-cancel");
+        app.attach_midi_input(Box::new(Queued(queued.clone())));
+        app.exec("playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0}));
+        app.exec("playlist.setClip", json!({"clip": 0, "len": 8 * app.session.project.bar_ticks()}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("options.startOnInput", json!({"on": true}));
+        app.exec("options.recordAutomation", json!({"on": true}));
+        app.exec("transport.record", json!({"on": true}));
+        let before = app.session.project.clone();
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 1000);
+        // The wheel and the key that starts the song arrive together.
+        queued.borrow_mut().extend([vec![0xE0, 0x7F, 0x7F], vec![0x90, 60, 100]]);
+        app.midi_input();
+        advance(&mut app, 12000);
+        queued.borrow_mut().extend([vec![0x80, 60, 0]]);
+        app.midi_input();
+        advance(&mut app, 0);
+        assert!(!app.session.project.automation.is_empty() && !notes(&app).is_empty(), "the take wrote the wheel and the note");
+        app.exec("transport.cancelRecording", json!({}));
+        assert_eq!(app.session.project, before);
+    }
+
+    #[test]
+    fn a_sample_struck_with_the_wheel_that_ends_a_wait_starts_bent_as_the_take_plays_it() {
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (mut app, dir) = app("wait-wheel-sample");
+        app.attach_midi_input(Box::new(Queued(queued.clone())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave = dir.join("sine.wav");
+        crate::tests_journeys::write_wav(&wave, 96_000, |i| (i as f32 * std::f32::consts::TAU * 440.0 / 48_000.0).sin() * 0.5);
+        app.exec("channel.add", json!({"kind": "sampler", "sample": wave.to_str().unwrap()}));
+        app.exec("channel.settings", json!({"bend_range": 12}));
+        app.exec("playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0}));
+        app.exec("playlist.setClip", json!({"clip": 0, "len": 8 * app.session.project.bar_ticks()}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        let hz = |app: &LoopcraftApp| {
+            app.session.with_renderer(|r| {
+                let mut out = vec![0.0; 2 * 8192];
+                out.chunks_mut(512).for_each(|block| r.render(block));
+                let left: Vec<f32> = out.iter().step_by(2).skip(2048).copied().collect();
+                left.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f32 * r.sample_rate() / left.len() as f32
+            })
+        };
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 1000);
+        queued.borrow_mut().push(vec![0x90, 60, 100]);
+        app.midi_input();
+        let base = hz(&app);
+        app.exec("transport.stop", json!({}));
+        queued.borrow_mut().push(vec![0x80, 60, 0]);
+        app.midi_input();
+        advance(&mut app, 0);
+        app.exec("options.startOnInput", json!({"on": true}));
+        app.exec("options.recordAutomation", json!({"on": true}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 1000);
+        // The wheel all the way up and the key that starts the song, in one poll.
+        queued.borrow_mut().extend([vec![0xE0, 0x7F, 0x7F], vec![0x90, 60, 100]]);
+        app.midi_input();
+        let bent = hz(&app);
+        assert!(!app.session.project.automation.is_empty(), "the take wrote the wheel");
+        assert!(base > 300.0 && (bent / base - 2.0).abs() < 0.1, "{base} {bent}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// How high a sine of 440 Hz struck at its own key sounds, in octaves over that, when the
+    /// wheel goes all the way up (an octave) in `polls` with the key that ends a wait for input,
+    /// recorded; and the app after. `locked`: with no track free for the wheel's curve.
+    fn waited(name: &str, locked: bool, polls: &[&[[u8; 3]]]) -> (f32, LoopcraftApp) {
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (mut app, dir) = app(name);
+        app.attach_midi_input(Box::new(Queued(queued.clone())));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wave = dir.join("sine.wav");
+        crate::tests_journeys::write_wav(&wave, 96_000, |i| (i as f32 * std::f32::consts::TAU * 440.0 / 48_000.0).sin() * 0.5);
+        app.exec("channel.add", json!({"kind": "sampler", "sample": wave.to_str().unwrap()}));
+        app.exec("channel.settings", json!({"bend_range": 12}));
+        app.exec("playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0}));
+        app.exec("playlist.setClip", json!({"clip": 0, "len": 8 * app.session.project.bar_ticks()}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        for track in 0..if locked { app.session.project.tracks.len() } else { 0 } {
+            app.exec("playlist.track", json!({"track": track, "locked": true}));
+        }
+        app.exec("options.startOnInput", json!({"on": true}));
+        app.exec("options.recordAutomation", json!({"on": true}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        for poll in polls {
+            advance(&mut app, 1000);
+            queued.borrow_mut().extend(poll.iter().map(|message| message.to_vec()));
+            app.midi_input();
+            // (As the frame does after its keys.)
+            app.tell_unwritten();
+        }
+        let hz = app.session.with_renderer(|r| {
+            let mut out = vec![0.0; 2 * 8192];
+            out.chunks_mut(512).for_each(|block| r.render(block));
+            let left: Vec<f32> = out.iter().step_by(2).skip(2048).copied().collect();
+            left.windows(2).filter(|w| w[0] < 0.0 && w[1] >= 0.0).count() as f32 * r.sample_rate() / left.len() as f32
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        ((hz / 440.0).log2(), app)
+    }
+
+    const WHEEL_UP: [u8; 3] = [0xE0, 0x7F, 0x7F];
+
+    #[test]
+    fn a_wheel_held_from_an_earlier_poll_through_the_wait_is_written_as_the_take_opens() {
+        let (up, app) = waited("wait-wheel-held", false, &[&[WHEEL_UP], &[], &[[0x90, 60, 100]]]);
+        let id = app.session.project.channels[app.session.channel].id;
+        let target = loopcraft_project::Target::ChannelPitch { channel: id };
+        let level = loopcraft_audio::automation_clip_at(&app.session.project, 2.0, &target).map(|(_, level)| level);
+        assert!(level.is_some_and(|level| (level - 0.625).abs() < 0.001), "{level:?}");
+        assert!((up - 1.0).abs() < 0.1, "{up} octaves up");
+    }
+
+    #[test]
+    fn a_wheel_that_cannot_be_written_as_the_wait_ends_bends_the_key_once() {
+        let (up, app) = waited("wait-wheel-locked", true, &[&[WHEEL_UP, [0x90, 60, 100]]]);
+        assert!(app.session.project.automation.is_empty());
+        assert!((up - 1.0).abs() < 0.1, "{up} octaves up");
+    }
+
+    #[test]
+    fn a_wheel_not_written_as_the_wait_ends_says_so_though_another_key_follows() {
+        let (_, app) = waited("wait-wheel-warning", true, &[&[WHEEL_UP, [0x90, 60, 100], [0x90, 64, 100]]]);
+        assert!(app.status.contains("not recorded"), "status: {:?}", app.status);
+    }
+
+    #[test]
+    fn a_wheel_not_written_is_told_once_when_a_key_on_screen_ends_the_wait() {
+        let (_, mut app) = waited("wait-wheel-screen", true, &[&[WHEEL_UP], &[]]);
+        app.status.clear();
+        controllers::touch_strike(&mut app, 60, 0.8);
+        app.tell_unwritten();
+        assert!(app.status.contains("not recorded"), "status: {:?}", app.status);
+        assert!(app.unwritten.is_none(), "nothing is left to tell at a later key");
+    }
+
+    /// The app in a window, its song armed to record automation with no track free for a wheel's
+    /// curve, and the MIDI messages its next frame takes.
+    fn unwritable(wait: bool) -> (rig::Rig, std::rc::Rc<std::cell::RefCell<Vec<Vec<u8>>>>) {
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        rig::scratch_data();
+        let (mut session, input) = (Session::default(), Queued(queued.clone()));
+        let mut run = |id: &str, params: Value| session.execute(id, &params).unwrap();
+        run("playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0}));
+        run("playlist.setClip", json!({"clip": 0, "len": 8 * 384}));
+        run("transport.mode", json!({"mode": "song"}));
+        run("options.startOnInput", json!({"on": wait}));
+        run("options.recordAutomation", json!({"on": true}));
+        for track in 0..session.project.tracks.len() {
+            session.execute("playlist.track", &json!({"track": track, "locked": true})).unwrap();
+        }
+        let mut rig = rig::Rig::hosted(session, 0.02, move |mut app| {
+            app.attach_midi_input(Box::new(input));
+            app
+        });
+        rig.run("transport.record", json!({"on": true}));
+        rig.run("transport.play", json!({}));
+        (rig, queued)
+    }
+
+    #[test]
+    fn a_wheel_not_written_is_shown_though_a_key_follows_before_the_next_paint() {
+        let (mut rig, queued) = unwritable(true);
+        queued.borrow_mut().push(WHEEL_UP.to_vec());
+        rig.frames(2);
+        assert_eq!(rig.app().lead, LeadIn::Input);
+        // The key on screen is struck in the body, after the desk bar painted; a MIDI key opens the next frame.
+        controllers::touch_strike(rig.h.state_mut(), 60, 0.8);
+        queued.borrow_mut().push(vec![0x90, 64, 100]);
+        rig.frames(1);
+        assert!(rig.rendered_hint().contains("not recorded"), "{:?}", rig.rendered_hint());
+    }
+
+    #[test]
+    fn a_wheel_not_written_is_shown_though_a_key_is_typed_in_its_frame() {
+        let (mut rig, queued) = unwritable(false);
+        rig.run("options.typingKeyboard", json!({"on": true}));
+        rig.h.state_mut().session.with_renderer(|r| r.render(&mut vec![0.0; 2 * 2000]));
+        rig.frames(1);
+        queued.borrow_mut().push(WHEEL_UP.to_vec());
+        rig.h.key_down(egui::Key::Z);
+        rig.frames(1);
+        assert!(!rig.app().held.is_empty(), "the key plays");
+        assert!(rig.rendered_hint().contains("not recorded"), "{:?}", rig.rendered_hint());
+    }
+
+    #[test]
+    fn a_wheel_held_until_a_sound_ends_the_wait_is_written_as_the_take_opens() {
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (mut app, dir) = app("wait-wheel-sound");
+        app.attach_midi_input(Box::new(Queued(queued.clone())));
+        let level = std::rc::Rc::new(std::cell::Cell::new(0.0));
+        app.attach_audio_recorder(Box::new(Input(true, level.clone(), None)));
+        app.exec("channel.settings", json!({"bend_range": 12}));
+        let target = loopcraft_project::Target::ChannelPitch { channel: app.session.project.channels[app.session.channel].id };
+        for (id, params) in [
+            ("playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0})),
+            ("playlist.setClip", json!({"clip": 0, "len": 8 * 384})),
+            ("transport.mode", json!({"mode": "song"})),
+            ("options.recordAudio", json!({"on": true})),
+            ("options.startOnInput", json!({"on": true})),
+            ("options.recordAutomation", json!({"on": true})),
+            ("transport.record", json!({"on": true})),
+            ("transport.play", json!({})),
+        ] {
+            app.exec(id, params);
+        }
+        advance(&mut app, 1000);
+        app.record_audio();
+        queued.borrow_mut().push(WHEEL_UP.to_vec());
+        app.midi_input();
+        advance(&mut app, 1000);
+        app.record_audio();
+        assert_eq!(app.lead, LeadIn::Input, "the wheel alone does not end the wait");
+        level.set(0.5);
+        app.record_audio();
+        advance(&mut app, 24_000);
+        app.record_audio();
+        assert!(app.rolling() && app.take.is_some(), "the sound starts the song and is recorded");
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        app.record_audio();
+        let written = loopcraft_audio::automation_clip_at(&app.session.project, 24.0, &target).map(|(_, level)| level);
+        assert!(written.is_some_and(|level| (level - 0.625).abs() < 0.001), "{written:?}, status: {:?}", app.status);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_wheel_held_until_a_stop_marker_is_written_up_to_it() {
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (mut app, _) = app("wheel-stop-marker");
+        app.attach_midi_input(Box::new(Queued(queued.clone())));
+        app.exec("channel.settings", json!({"bend_range": 12}));
+        let target = loopcraft_project::Target::ChannelPitch { channel: app.session.project.channels[0].id };
+        app.exec("automation.add", json!({"target": target, "points": [[0, 0.5], [384, 0.5]]}));
+        app.exec("playlist.addClip", json!({"automation": 0, "track": 1, "start": 0, "len": 384}));
+        app.exec("playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0}));
+        app.exec("playlist.setClip", json!({"clip": 1, "len": 8 * 384}));
+        app.exec("marker.add", json!({"tick": 960, "kind": "stop"}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("options.recordAutomation", json!({"on": true}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        advance(&mut app, 12_000);
+        queued.borrow_mut().push(WHEEL_UP.to_vec());
+        app.midi_input();
+        for _ in 0..1000 {
+            advance(&mut app, 1000);
+            if !app.transport.playing {
+                break;
+            }
+        }
+        assert!(!app.transport.playing, "the marker stopped the song");
+        for at in [300.0, 500.0, 950.0] {
+            let level = loopcraft_audio::automation_clip_at(&app.session.project, at, &target).map(|(_, level)| level);
+            assert!(level.is_some_and(|level| (level - 0.625).abs() < 0.001), "at {at}: {level:?}");
+        }
+    }
+
+    #[test]
+    fn a_wheel_that_could_not_be_written_says_so_though_a_key_follows_in_the_poll() {
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (mut app, _) = app("wheel-warning-key");
+        app.attach_midi_input(Box::new(Queued(queued.clone())));
+        app.exec("playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0}));
+        app.exec("playlist.setClip", json!({"clip": 0, "len": 8 * app.session.project.bar_ticks()}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("options.recordAutomation", json!({"on": true}));
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 0);
+        advance(&mut app, 1000);
+        // No track is free for the pitch curve's clip: the wheel cannot be written.
+        for track in 0..app.session.project.tracks.len() {
+            app.exec("playlist.track", json!({"track": track, "locked": true}));
+        }
+        queued.borrow_mut().extend([vec![0xE0, 0x7F, 0x7F], vec![0x90, 60, 100]]);
+        app.midi_input();
+        app.tell_unwritten();
+        assert!(app.status.contains("not recorded"), "status: {:?}", app.status);
+    }
+
+    #[test]
+    fn the_wheel_moved_in_the_frame_record_is_armed_and_the_song_starts_is_in_the_take() {
+        let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (mut app, _) = app("arm-key-wheel");
+        app.attach_midi_input(Box::new(Queued(queued.clone())));
+        app.exec("playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0}));
+        app.exec("playlist.setClip", json!({"clip": 0, "len": 8 * app.session.project.bar_ticks()}));
+        app.exec("transport.mode", json!({"mode": "song"}));
+        app.exec("options.recordAutomation", json!({"on": true}));
+        advance(&mut app, 0);
+        let before = app.session.project.clone();
+        // Record armed and Play (as their shortcuts run them) and the wheel, all before a frame has seen them.
+        app.exec("transport.record", json!({"on": true}));
+        app.exec("transport.play", json!({}));
+        queued.borrow_mut().push(vec![0xE0, 0x7F, 0x7F]);
+        app.midi_input();
+        advance(&mut app, 12000);
+        queued.borrow_mut().extend([vec![0x90, 60, 100], vec![0xE0, 0, 0x40]]);
+        app.midi_input();
+        advance(&mut app, 12000);
+        queued.borrow_mut().push(vec![0x80, 60, 0]);
+        app.midi_input();
+        advance(&mut app, 0);
+        assert!(!app.session.project.automation.is_empty() && !notes(&app).is_empty(), "the take wrote the wheel and the note");
+        app.exec("edit.undo", json!({}));
+        assert_eq!(app.session.project, before, "one undo takes the wheel back with the take");
+    }
+
+    #[test]
+    fn the_wheel_moved_in_the_frame_record_is_armed_during_playback_is_in_the_take() {
+        for cancel in [false, true] {
+            let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let (mut app, _) = app("arm-while-playing-wheel");
+            app.attach_midi_input(Box::new(Queued(queued.clone())));
+            app.exec("playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0}));
+            app.exec("playlist.setClip", json!({"clip": 0, "len": 8 * app.session.project.bar_ticks()}));
+            app.exec("transport.mode", json!({"mode": "song"}));
+            app.exec("options.recordAutomation", json!({"on": true}));
+            // The song has been playing for a while, not recorded.
+            app.exec("transport.play", json!({}));
+            advance(&mut app, 12000);
+            advance(&mut app, 12000);
+            let before = app.session.project.clone();
+            // Record (as its shortcut runs it) and the wheel in the same frame.
+            app.exec("transport.record", json!({"on": true}));
+            queued.borrow_mut().push(vec![0xE0, 0x7F, 0x7F]);
+            app.midi_input();
+            advance(&mut app, 12000);
+            queued.borrow_mut().extend([vec![0x90, 60, 100], vec![0xE0, 0, 0x40]]);
+            app.midi_input();
+            advance(&mut app, 12000);
+            queued.borrow_mut().push(vec![0x80, 60, 0]);
+            app.midi_input();
+            advance(&mut app, 0);
+            assert!(!app.session.project.automation.is_empty() && !notes(&app).is_empty(), "the take wrote the wheel and the note");
+            app.exec(if cancel { "transport.cancelRecording" } else { "edit.undo" }, json!({}));
+            assert_eq!(app.session.project, before, "cancelled: {cancel}");
+        }
+    }
+
+    #[test]
+    fn the_wheel_moved_in_the_frame_the_play_shortcut_starts_the_song_is_in_the_take() {
+        for cancel in [false, true] {
+            let queued = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+            let (mut app, _) = app("play-key-wheel");
+            app.attach_midi_input(Box::new(Queued(queued.clone())));
+            app.exec("playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0}));
+            app.exec("playlist.setClip", json!({"clip": 0, "len": 8 * app.session.project.bar_ticks()}));
+            app.exec("transport.mode", json!({"mode": "song"}));
+            app.exec("options.recordAutomation", json!({"on": true}));
+            app.exec("transport.record", json!({"on": true}));
+            advance(&mut app, 0);
+            let before = app.session.project.clone();
+            // Play (as the shortcut runs it) and the wheel in the same frame, before a frame has seen the song playing.
+            app.exec("transport.play", json!({}));
+            queued.borrow_mut().push(vec![0xE0, 0x7F, 0x7F]);
+            app.midi_input();
+            advance(&mut app, 12000);
+            queued.borrow_mut().extend([vec![0x90, 60, 100], vec![0xE0, 0, 0x40]]);
+            app.midi_input();
+            advance(&mut app, 12000);
+            queued.borrow_mut().push(vec![0x80, 60, 0]);
+            app.midi_input();
+            advance(&mut app, 0);
+            assert!(!app.session.project.automation.is_empty() && !notes(&app).is_empty(), "the take wrote the wheel and the note");
+            app.exec(if cancel { "transport.cancelRecording" } else { "edit.undo" }, json!({}));
+            assert_eq!(app.session.project, before, "cancelled: {cancel}");
+        }
     }
 
     #[test]
@@ -3814,6 +4385,23 @@ mod tests {
         app.recording = false;
         app.record_audio();
         assert_eq!(app.session.project.channels.len(), channels + 2);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn closing_the_window_during_a_take_keeps_the_take_and_asks_about_it() {
+        let dir = rig::sandbox("take-closed");
+        let mut app = LoopcraftApp::new(Session::default());
+        app.session.path = Some(dir.join("song.loopproj").to_string_lossy().into_owned());
+        app.attach_audio_recorder(Box::new(Input(true, Default::default(), None)));
+        (app.session.song_mode, app.session.record_audio) = (true, true);
+        frame(&mut app, true);
+        assert!(app.take.is_some() && !app.session.dirty, "capturing, and nothing else to save: {}", app.status);
+
+        let held = matches!(dialogs::close_requested(&mut app), craft::ui::shell::embed::CloseDecision::Hold);
+        assert!(held && app.dialogs.shows_modal(), "the window waits for an answer");
+        assert!(app.take.is_none() && app.session.project.clips.len() == 1 && app.session.dirty);
+        assert_eq!(app.session.project.channels.last().unwrap().name, "Take 1");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -2,6 +2,7 @@
 //! presets are the tables below (original settings, tuned by ear); a preset only names the
 //! parameters it changes, so it layers over the plugin's defaults.
 
+use craft_mcp::roots::Roots;
 use loopcraft_dsp::{Biquad, BiquadKind};
 use loopcraft_project::{Plugin, PluginKind, parametric_eq as peq};
 use serde_json::{Value, json};
@@ -640,9 +641,9 @@ fn list(_: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Resets the plugin to its defaults (keeping the files it plays), then applies the preset: the
-/// factory one of that name, else the user's.
-pub(crate) fn load(plugin: &mut Plugin, name: &str) -> Result<()> {
-    let Some(preset) = of(plugin.kind).find(|pr| pr.name.eq_ignore_ascii_case(name)) else { return userpresets::load(plugin, name) };
+/// factory one of that name, else the user's. The files the user's reads are held to `roots`.
+pub(crate) fn load(plugin: &mut Plugin, name: &str, roots: Option<&Roots>) -> Result<()> {
+    let Some(preset) = of(plugin.kind).find(|pr| pr.name.eq_ignore_ascii_case(name)) else { return userpresets::load(plugin, name, roots) };
     plugin.reset();
     for (id, value) in preset.params {
         plugin.set_by_id(id, *value);
@@ -658,9 +659,10 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam("'kind' must be a plugin id".into()));
     }
     let kind = kind_param(p)?;
+    let roots = s.read_roots.clone();
     let checked = |plugin: &mut Plugin, what: String| match kind {
         Some(kind) if kind != plugin.kind => Err(Error::BadParam(format!("{what} is not {}", kind.label()))),
-        _ => load(plugin, name),
+        _ => load(plugin, name, roots.as_ref()),
     };
     if p.get("slot").is_some() {
         let (insert, slot) = (index(p, "insert", s.insert)?, index(p, "slot", 0)?);
@@ -699,7 +701,7 @@ mod tests {
     fn eq_response_is_the_sum_of_the_bands() {
         let mut eq = Plugin::new(PluginKind::ParametricEq);
         assert!([20.0, 1000.0, 20000.0].into_iter().all(|hz| eq_response(&eq, 48000.0)(hz).abs() < 1e-3), "flat by default");
-        load(&mut eq, "Smile").unwrap();
+        load(&mut eq, "Smile", None).unwrap();
         let curve = eq_response(&eq, 48000.0);
         assert!((curve(700.0) + 4.0).abs() < 0.5 && curve(25.0) > 3.0 && curve(19000.0) > 3.0, "{} {} {}", curve(25.0), curve(700.0), curve(19000.0));
     }
@@ -742,7 +744,7 @@ mod tests {
         s.execute("preset.apply", &json!({"insert": 1, "slot": 0, "kind": "multiband", "name": "Loud"})).unwrap();
         let preset = |kind, name| {
             let mut plugin = Plugin::new(kind);
-            load(&mut plugin, name).map(|()| plugin)
+            load(&mut plugin, name, None).map(|()| plugin)
         };
         assert_eq!(s.project.channels[channel as usize].plugin, preset(PluginKind::Additive, "Bell").unwrap());
         assert_eq!(s.project.mixer[1].effects[0].plugin, preset(PluginKind::Multiband, "Loud").unwrap());

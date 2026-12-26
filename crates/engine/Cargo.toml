@@ -18,6 +18,7 @@ loopcraft-midi = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 craft-atomic = { workspace = true }
+craft-mcp = { workspace = true }
 
 # A package open makes, and takes back, its samples relative to the folder it made (openat, unlinkat).
 [target.'cfg(unix)'.dependencies]

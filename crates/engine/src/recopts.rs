@@ -201,6 +201,8 @@ struct Pass {
     before: Option<Arc<Project>>,
     /// Playlist positions and pattern offsets used by a take over the song.
     song: Option<SongTake>,
+    /// The undo key of the take's events (`record.pass` with its `drag`).
+    key: Option<String>,
 }
 
 fn note_counts(project: &Project, pattern: usize) -> BTreeMap<u32, usize> {
@@ -339,6 +341,19 @@ impl PartialEq for HeldChannel {
 }
 
 impl Live {
+    /// The undo key of the take of notes in progress, if it has one: what else it records joins its step.
+    pub(crate) fn take_key(&self) -> Option<&str> {
+        self.pass.as_ref().and_then(|pass| pass.key.as_deref())
+    }
+
+    /// The take in progress has a step that begins at `before` (what it recorded first may have been
+    /// automation): cancelling it goes back there.
+    pub(crate) fn take_began(&mut self, before: &Arc<Project>) {
+        if let Some(pass) = &mut self.pass {
+            pass.before.get_or_insert_with(|| before.clone());
+        }
+    }
+
     /// A nonzero ID to distinguish live notes sharing a channel and pitch.
     pub fn next_strike(&mut self) -> u64 {
         self.last_strike = self.last_strike.wrapping_add(1).max(1);
@@ -661,6 +676,7 @@ fn record(s: &mut Session, p: &Value, open: &mut Option<Pass>) -> Result<Value> 
             ahead: BTreeMap::new(),
             before: None,
             song,
+            key: p.get("drag").and_then(Value::as_str).map(|d| format!("record.pass:{d}")),
         });
     }
     if p.get("key").is_some() {

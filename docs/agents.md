@@ -20,6 +20,8 @@ serves the Model Context Protocol on stdio with a headless session. Tools: `exec
 Both root options are required. Give the server the smallest input and output folders it needs.
 Use an explicit path to save. Run scripts in the headless session so that each command can be
 checked against the same grants. The bridge cannot enforce those checks inside an app script.
+A preset named over the bridge is looked up by the app, which holds the files it reads to the read
+roots; an app too old to do so refuses the command.
 
 To drive the real window, start the app with a control port and bridge to it:
 
@@ -103,7 +105,8 @@ wrap) and `tail` seconds, `normalize` (peak in dBFS), `channels` (of a WAV file:
 `path` is a folder for split exports), `master_fx` and `insert_fx` (false
 leaves out the master's or every other insert's effects). Mixer tracks contain each audible insert's own output, including
 returns fed by sends. Set `include_master` to false to omit the full mix. A MIDI file takes `expand` (true writes
-what is heard) and `one_track` (true writes one track for all channels). In the app, File ▸ Export opens a dialog over the same options
+what is heard) and `one_track` (true writes one track for all channels). A WAV file of the song or loop region takes `markers`
+(true writes the playlist markers in the range as cue points). In the app, File ▸ Export opens a dialog over the same options
 (`view.export` in `inspect`; its controls are `export.*`).
 
 ### Templates
@@ -190,6 +193,7 @@ An audio clip's own fields are part of the clip in `engine.inspect` (`project.cl
 | `playlist.split` | `clips`, `tick?` (the playhead). Cuts those the tick lies inside; answers `clips`, the new parts last |
 | `playlist.quantizeClips` | `clips`, `zoom?`. Moves each listed clip's start to the nearest line of the playlist's snap (`playlist.snap`, else the toolbar's); Line's grid follows `zoom` (the playlist's points a tick), else it is beats. Omitted group members stay in place. Preserves lengths, offsets and tracks. Returns the number moved in `quantized` |
 | `playlist.chop` | `clip`, `sensitivity?` (0 to 1; 0.5). Answers `clips`: the clip and the parts after it |
+| `playlist.chopMarkers` | `clip`. Cuts a forward audio clip where the markers of its sample (a WAV file's cue points) play, as playback reaches them (the clip's offset, stretch and pitch, the sampler's pitch, tempo and loop, the song's tempo); each part's offset has it play on from its marker, and what plays before the first marker stays the first part. Refused when the sampler plays backwards or no marker plays inside the clip. Answers `clips` as `playlist.chop` does |
 | `playlist.stripSilence` | `clip`, `threshold?` (dB; -48), `min?` (milliseconds; 100). Answers `clips` and `removed` (0 when nothing was silent: no undo step) |
 | `playlist.setClip` | `offset` slides what a clip plays under it (slip editing) |
 | `playlist.stretchMode` | `open?` (toggles when omitted): dragging either edge of an audio clip stretches it instead of trimming (`view.arrange.stretch_mode`) |
@@ -473,7 +477,9 @@ its tests hand the app scripted devices. What an agent can drive anywhere:
   velocity curve (`linear`, `soft`, `hard`, `fixed` or `custom`; kept as `midi_velocity` in `options.get`).
   `points` (`[[struck, played], …]`, MIDI velocities 0–127) are what `custom` runs through, and
   given alone they make the curve custom: `{"port": "Keys", "points": [[32, 48], [96, 88]]}`;
-  `channel.bend {channel?, amount}` moves the pitch wheel (-1 to 1 of the channel's `bend_range`);
+  `channel.bend {channel?, amount}` moves the pitch wheel (-1 to 1 of the channel's `bend_range`;
+  while automation is recorded it writes the channel's pitch curve, as a linked `controller.input` writes its target's,
+  except on a hosted instrument, which is handed the wheel itself and gets no curve);
   `channel.pressure {channel?, key?, amount}` presses a held key, or every one (for a plugin instrument).
 - `record.import {path, tick?, track?, muted?, group?, insert?}` places a file as a take, as a host
   does once a take is written. Left out, `insert` is the one the track is linked to

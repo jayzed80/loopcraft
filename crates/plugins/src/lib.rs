@@ -65,10 +65,12 @@ pub(crate) fn wake() {
 /// Does what plugins and other threads left for the main thread. The interface calls it every frame.
 pub fn idle() {
     main_thread::pump();
-    for instance in clap::instances() {
-        instance.idle();
-    }
     let mut next: Option<std::time::Instant> = None;
+    for instance in clap::instances() {
+        if let Some(due) = instance.idle() {
+            next = Some(next.map_or(due, |n| n.min(due)));
+        }
+    }
     for instance in vst3::instances() {
         if let Some(due) = instance.idle() {
             next = Some(next.map_or(due, |n| n.min(due)));

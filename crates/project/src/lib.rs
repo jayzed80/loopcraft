@@ -265,6 +265,84 @@ pub const CLIP_STRETCH: (f32, f32) = (0.25, 4.0);
 pub const CLIP_TRANSPOSE: f32 = 24.0;
 pub const CLIP_FINE: f32 = 100.0;
 
+/// The surrounding placement of a marker-cut part, for its fades and tempo-warped sample.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MarkerSlice {
+    pub before: Tick,
+    pub after: Tick,
+    pub original_offset: Tick,
+    /// Ticks trimmed from the current warp when a slip gave it different bounds from the fades.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub warp_trims: Option<(Tick, Tick)>,
+    /// Source offset assigned to this part when cut, before any slip edit.
+    pub cut_offset: Option<Tick>,
+    /// The fades the cut left the part: while they stand, they run on through the cut.
+    pub fade_in: SliceFade,
+    pub fade_out: SliceFade,
+}
+
+/// A fade a part was cut from: it plays on through the part while the part keeps the fade the cut left it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SliceFade {
+    /// The part's own fade when cut.
+    pub kept: Tick,
+    /// The whole fade, from where it starts (or, for a fade out, ends) beyond the part.
+    pub len: Tick,
+    /// The ticks of it that lie beyond the part's edge.
+    pub trimmed: Tick,
+    /// It started on a voice that waited out the sampler's envelope delay.
+    pub delayed: bool,
+}
+
+impl SliceFade {
+    /// Whether a part whose own fade is `fade` still plays this one.
+    pub fn inherited(self, fade: Tick) -> bool {
+        self.len > 0 && fade == self.kept
+    }
+
+    /// What is left of it once `by` more ticks are cut off a part that played `fade` (on a voice
+    /// that waited out the delay if `delayed`), leaving that part a fade of `kept`.
+    fn trimmed(self, fade: Tick, by: Tick, kept: Tick, delayed: bool) -> Self {
+        let whole = if self.inherited(fade) { self } else { SliceFade { len: fade, trimmed: 0, delayed, kept: fade } };
+        SliceFade { kept, trimmed: whole.trimmed.saturating_add(by), ..whole }
+    }
+}
+
+impl MarkerSlice {
+    /// What is left of the part playing `audio` once `left` ticks are cut from its start and
+    /// `right` from its end, leaving it the fades `kept`: it keeps its warp, its fades and its
+    /// source. It plays on from the audio before it as a continuation where `continues`, and
+    /// otherwise only if the part already was one.
+    pub fn trimmed(self, audio: &AudioProps, (left, right): (Tick, Tick), kept: (Tick, Tick), continues: bool) -> Self {
+        if (left, right) == (0, 0) {
+            return self;
+        }
+        let delayed = self.before == 0;
+        let before = if continues || !delayed { self.before.saturating_add(left) } else { 0 };
+        let after = self.after.saturating_add(right);
+        let (warp_left, warp_right) = self.warp_trims.unwrap_or((self.before, self.after));
+        let warp = (warp_left.saturating_add(left), warp_right.saturating_add(right));
+        MarkerSlice {
+            before,
+            after,
+            warp_trims: (warp != (before, after)).then_some(warp),
+            cut_offset: self.cut_offset.map(|offset| offset.saturating_add(left)),
+            fade_in: self.fade_in.trimmed(audio.fade_in, left, kept.0, delayed),
+            fade_out: self.fade_out.trimmed(audio.fade_out, right, kept.1, delayed),
+            ..self
+        }
+    }
+
+    /// The trims into the shared warp if it still covers the part's source offset.
+    pub fn shared_warp_trims(self, offset: Tick) -> Option<(Tick, Tick)> {
+        let (before, after) = self.warp_trims.unwrap_or((self.before, self.after));
+        (self.cut_offset == Some(offset) || offset.checked_sub(self.original_offset).is_some_and(|into| into <= before.saturating_add(after)))
+            .then_some((before, after))
+    }
+}
+
 /// How a clip plays its sample, plus placement properties for automation trims and frozen tracks.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -274,6 +352,12 @@ pub struct AudioProps {
     /// The fades at the clip's two ends, in ticks.
     pub fade_in: Tick,
     pub fade_out: Tick,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub marker_slice: Option<MarkerSlice>,
+    /// How many ticks past the clip's end its fade out reaches silence (0 = at its end): the
+    /// sounding part of a reversed clip cut off the silence after it keeps the fade it was in.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub fade_out_past: Tick,
     /// Plays the sample backwards.
     pub reversed: bool,
     /// The shape of each fade.
@@ -310,8 +394,10 @@ impl Default for AudioProps {
         let (curve_in, curve_out) = Default::default();
         AudioProps {
             gain: 0.0,
+            marker_slice: None,
             fade_in: 0,
             fade_out: 0,
+            fade_out_past: 0,
             reversed: false,
             curve_in,
             curve_out,
@@ -328,6 +414,11 @@ impl Default for AudioProps {
 }
 
 impl AudioProps {
+    /// Whether the voice applies the clip's stretch directly to its playback rate.
+    pub fn resampled(&self) -> bool {
+        self.resample && self.stretched() && self.pitch() == 1.0
+    }
+
     /// Whether the clip plays a stretched copy of its sample: it has a stretch, or keeps its
     /// length while repitched.
     pub fn stretched(&self) -> bool {

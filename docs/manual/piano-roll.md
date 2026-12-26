@@ -57,6 +57,9 @@ phrase's end a grid cell (with <kbd>Ctrl</kbd> a bar), each press an undo step o
 
 Click a key at the left to hear it.
 
+Drag with the middle mouse button to move around the grid. With <kbd>Ctrl</kbd> held, dragging up
+makes the keys taller and down shorter; with <kbd>Alt</kbd>, up zooms in time and down zooms out.
+
 ## Selection and clipboard
 
 With the Select tool, drag from empty grid space to replace the selection with the notes inside the box.
@@ -93,6 +96,15 @@ Undo clears the selection.
 Drag along the ruler to select a stretch of time. The note tools and Select all then act on the
 notes inside it. **View ▸ Clear the time selection** removes it. A click on the ruler places the
 step-edit cursor (see [Recording](recording.md)); the flag on the ruler marks the pattern's end.
+
+**Tools ▸ Time selection from the selected notes** fits the ruler from the earliest selected
+note's start to the latest selected note's end. The notes stay selected and the zoom stays the
+same. With no notes selected, the ruler keeps its current range.
+
+Press <kbd>Ctrl</kbd>+<kbd>Enter</kbd> with the pointer over the piano roll, or choose another
+binding in Keyboard Shortcuts. Over the roll, that binding takes precedence over other shortcuts,
+except that a focused playlist marker keeps <kbd>Ctrl</kbd>+<kbd>Enter</kbd> to select its section.
+For automation, use `pianoRoll.timeOfNotes` with the note `indexes`.
 
 With a stretch selected on the ruler, open **Tools** and choose a time edit.
 

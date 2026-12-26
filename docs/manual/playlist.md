@@ -49,6 +49,10 @@ Open it with <kbd>F5</kbd>. The transport must read **SONG** (<kbd>L</kbd>) for 
 - **The ruler** with bar numbers; under it the [marker lane](#time-markers) while the song has
   markers; then the grid.
 
+Drag with the middle mouse button to move around the grid. With <kbd>Ctrl</kbd> held, dragging up
+makes the track you pressed on taller and down shorter (one step to undo); with <kbd>Alt</kbd>, up
+zooms in time and down zooms out.
+
 Any kind of clip can go on any track.
 
 ## Tools
@@ -59,7 +63,7 @@ Any kind of clip can go on any track.
 | Paint | Drag to lay copies of the selected pattern end to end along a track |
 | Delete | Click or drag over clips to remove them |
 | Mute | Click a clip to mute or unmute it. Drag across clips to mute or unmute them all: the first clip you touch flips, and every clip after it takes the same state. A clip's mute is its own, apart from the track's mute switch. The stroke undoes in one step |
-| Slice | Click a clip to cut it in two at the grid. Drag up or down across lanes to cut every clip you cross (and no other clip of its group) at the grid line nearest where you let go; <kbd>Esc</kbd> calls the stroke off. The cuts undo together |
+| Slice | Click a clip to cut it in two at the grid (a reversed audio clip can become three: see the notes below). Drag up or down across lanes to cut every clip you cross (and no other clip of its group) at the grid line nearest where you let go; <kbd>Esc</kbd> calls the stroke off. The cuts undo together |
 | Select | Drag a box around clips, click one to pick it, drag the selection to move it |
 
 With any tool:
@@ -173,6 +177,7 @@ Its menu adds:
 | Fit to bars… | Stretches the clip to last that many bars |
 | Reset stretch | Returns the factor to 1 and keeps the same part of the sample. If the factor is already 1, it switches off Keep length. |
 | Chop at transients… | Cuts the clip at the hits of its sample. Sensitivity sets how faint a hit still cuts |
+| Chop at markers | Splits at embedded WAV cue points and keeps the audio before the first cut. Fades continue through each cut. The cuts follow the clip's offset, stretch and pitch, the sampler's pitch, tempo, loop and amp delay, and the song's tempo. Disabled when the clip or its sampler plays backwards, or no cue plays inside the clip (a sampler loop ends before the cues after it) |
 | Strip silence… | Takes the silent stretches out and leaves what sounds as clips of its own. Threshold is the level below which it counts as silence; the shortest silence is in milliseconds |
 
 Chopping and stripping silence are each one undo step, and need a clip that plays forwards.
@@ -281,6 +286,8 @@ Use it to save processor load on a finished track.
   with the project, so **Unfreeze** brings them back after a save and reload too, not only by undo.
 - **Unfreeze** removes the frozen clip from the current arrangement and unmutes its originals.
   If another clip uses the render, its channel stays available. The WAV stays on disk.
+- Until then the originals are left out when you edit a clip group they are in, and when
+  **Select all** or another command selects clips.
 - Clips that were muted when you froze the track are left alone.
 - While a track is frozen, edits to its channels and effects are not heard on it until you unfreeze
   and freeze again.
@@ -466,6 +473,16 @@ table is under [Keyboard and screen readers](interface.md#keyboard-and-screen-re
   the two parts: the part that keeps the clip's end keeps the whole fade and stops where the fade
   had got to, and the other part fades over what was left of it, to or from silence. So the level
   dips at the cut instead of running on; drag the fade handles of the two parts to taste.
+- A reversed audio clip plays its sample from the end of its length back to its start, and when
+  the sample (or its sampler's region) is shorter than the clip, falls silent before the clip ends.
+  Each part of a cut plays what the clip played there. A cut inside the sound of such a clip
+  leaves the part after the cut as two clips: one that plays the rest of the sound and a silent one
+  that keeps the clip's length, so a slice there makes three clips instead of two. A cut of an
+  ordinary clip, or of a reversed one that sounds all the way through, still makes two.
+- A reversed audio clip whose sampler loop it reaches goes round that loop for the rest of its
+  length. No part of it could start where it is in the loop, so a slice, split or cut of time
+  through it is refused and the clip is left as it is. Turn the loop off or play the clip
+  forwards to cut it; time edits that only move it still work.
 - From the keyboard a clip is placed, selected, moved, trimmed at either end and removed; fades,
   gain, stretch and the points of an automation clip are the pointer's (or the clip menu's and the
   automation editor's).

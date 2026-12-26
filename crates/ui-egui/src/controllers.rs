@@ -421,7 +421,7 @@ pub(crate) fn body_remote(app: &mut LoopcraftApp, ui: &mut Ui) {
 }
 
 /// Plays `note` from the touch controller: one pointer, one note, so the note held before it ends first.
-fn touch_strike(app: &mut LoopcraftApp, note: u8, vel: f32) {
+pub(crate) fn touch_strike(app: &mut LoopcraftApp, note: u8, vel: f32) {
     if let Some(old) = app.controllers.touch.replace(note) {
         app.input_key(InputSource::Touch, old, false, None);
     }

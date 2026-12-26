@@ -23,12 +23,13 @@ Click a folder to open or close it.
   folder shows once the project has one.
 - A **history** entry: click to go back (or forward) to that step.
 - A **channel**: click to select it.
-- A **preset** (PLUGINS tab, shown as "Plugin: name"): click it, or right-click ▸ **Load into
-  selected channel** for an instrument's preset or **Load into selected mixer track** for an
-  effect's. An instrument's preset loads into the selected channel; an effect's into the first
-  effect of that plugin on the selected mixer track. When the selected channel holds another
-  instrument, or the track has no such effect, nothing changes and the status bar says why: a
-  preset only ever loads into its own plugin, even where another plugin has one of the same name.
+- A **preset** (PLUGINS tab, shown as "Plugin: name"): a click or a double click only selects it.
+  Drag it (see below), press <kbd>Enter</kbd> on it, or right-click ▸ **Load into selected
+  channel** for an instrument's preset or **Load into selected mixer track** for an effect's. An
+  instrument's preset loads into the selected channel; an effect's into the first effect of that
+  plugin on the selected mixer track. When the selected channel holds another instrument, or the
+  track has no such effect, nothing changes and the status bar says why: a preset only ever loads
+  into its own plugin, even where another plugin has one of the same name.
 
 ## Your folders
 
@@ -89,6 +90,8 @@ matches in the project, the plugins and your folders. <kbd>Esc</kbd> or the cros
 | An automation clip (PROJECT tab) | The playlist grid | A clip of that automation clip, as long as its curve (at least a bar) |
 | A sound, a pattern or an automation clip | A playlist track's header (its name or anywhere else on it) | The same, on that track at the playhead (in pattern mode, at the start of the song) |
 | An instrument | The rack | A new channel |
+| An instrument's preset | A row in the rack playing that instrument, or between rows | Loads the preset into that channel, or adds a channel with the preset loaded |
+| An effect's preset | A mixer strip or a linked playlist track's header | Adds the effect to the track with the preset loaded |
 | An effect | A mixer strip | The effect in that track's next free slot |
 | An effect | A linked playlist track's header | The effect in the linked mixer insert's next free slot |
 | An effect | An unlinked track header or the playlist grid | The project stays unchanged |

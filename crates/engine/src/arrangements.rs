@@ -28,6 +28,23 @@ fn name(p: &Value) -> Option<String> {
     text(p, "name").map(|n| n.chars().take(64).collect())
 }
 
+/// Whether command `id` puts another arrangement in the playlist, and the one there now stays in
+/// the project.
+pub(crate) fn switches(s: &Session, id: &str, p: &Value) -> bool {
+    let room = s.project.arrangements.len() < MAX_ARRANGEMENTS;
+    match id {
+        "arrangement.add" => room,
+        "arrangement.clone" => room && place(s, p).is_ok(),
+        "arrangement.select" => p.get("arrangement").is_some() && place(s, p).is_ok_and(|i| i != s.project.arrangement),
+        _ => false,
+    }
+}
+
+/// Whether command `id` deleted the arrangement that was current in `before`.
+pub(crate) fn removes_current(before: &loopcraft_project::Project, id: &str, p: &Value) -> bool {
+    id == "arrangement.remove" && index(p, "arrangement", before.arrangement).is_ok_and(|i| i == before.arrangement)
+}
+
 /// Puts `arrangement` after the current one and makes it current.
 fn insert(s: &mut Session, arrangement: Arrangement) -> Result<Value> {
     if s.project.arrangements.len() >= MAX_ARRANGEMENTS {

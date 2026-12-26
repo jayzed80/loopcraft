@@ -1042,6 +1042,29 @@ fn automated_bar(mut p: Project, target: Target, from: f32, to: f32) -> Arc<Proj
 }
 
 #[test]
+fn a_kept_cue_falls_on_the_frame_playback_plays_its_marker_on() {
+    // One kick half way through a bar whose tempo ramps from 60 to 120 BPM, a marker on it, and
+    // one at the song's end, which the render never reaches.
+    let mut p = kick_pattern();
+    let id = p.channels[0].id;
+    p.patterns[0].notes.insert(id, vec![Note { start: 192, ..Note::default() }]);
+    let mut p = (*automated_bar(p, Target::Tempo, tempo_value(60.0), tempo_value(120.0))).clone();
+    p.markers = [192, 384].map(|tick| loopcraft_project::Marker { tick, ..Default::default() }).to_vec();
+    let mut render = Offline::span(Arc::new(p), bank(), 48000, PlayMode::Song, None, 0.0);
+    render.keep_cues();
+    while render.step(usize::MAX) {}
+    let cues = render.cues();
+    let (out, body) = render.finish();
+    let onset = out.channels[0].iter().position(|s| s.abs() > 1e-4).unwrap();
+    assert!(cues.len() == 1 && cues[0].abs_diff(onset) <= 1, "cue {cues:?}, kick at {onset}");
+    assert!(cues[0] < body);
+    // Not kept, none.
+    let mut plain = Offline::span(Arc::new(Project::default()), bank(), 48000, PlayMode::Song, None, 0.0);
+    while plain.step(usize::MAX) {}
+    assert!(plain.cues().is_empty());
+}
+
+#[test]
 fn dense_automation_of_other_targets_leaves_song_time_alone_and_costs_it_nothing() {
     let ramp = automated_bar(kick_pattern(), Target::Tempo, tempo_value(60.0), tempo_value(120.0));
     let mut p = (*ramp).clone();

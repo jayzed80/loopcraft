@@ -195,6 +195,11 @@ impl Node {
         matches!(&self.kind, Kind::File(..)) || matches!(&self.kind, Kind::Run { command, .. } if *command != "edit.step")
     }
 
+    /// Whether the row loads a preset.
+    pub(crate) fn is_preset(&self) -> bool {
+        matches!(&self.kind, Kind::Run { command: "preset.apply", .. })
+    }
+
     /// What the hint bar says of the row. (A file says where it is instead, or what it holds.)
     pub(crate) fn hint(&self) -> &str {
         match &self.kind {
@@ -209,7 +214,7 @@ impl Node {
                 "edit.step" => "History: click to go back or forward to this step",
                 "channel.add" => "Instrument: click to add it as a channel, or drag it onto the channel rack",
                 "mixer.addEffect" => "Effect: click to add it to the selected mixer track, or drag it onto a track",
-                _ => "Preset: click to load it into the selected channel or mixer track; right-click for the same",
+                _ => "Preset: drag it onto the channel rack or a mixer track; right-click to load it into the selected channel or mixer track",
             },
             Kind::AddFolder => "Add a folder of yours: its audio, MIDI and project files are listed and searched here",
             // Lettering only: it says what it says.
@@ -218,12 +223,16 @@ impl Node {
     }
 
     /// What dragging the row out of the browser carries: an audio file, a SoundFont or a MIDI
-    /// file, a plugin, a pattern or an automation clip. The other rows stay where they are.
+    /// file, a plugin, a preset, a pattern or an automation clip. The other rows stay where they are.
     pub(crate) fn payload(&self) -> Option<DragPayload> {
         match &self.kind {
             Kind::File(path, kind) if matches!(kind.as_str(), "audio" | "soundfont" | "midi") => Some(DragPayload::File(path.clone(), kind.clone())),
             Kind::Run { command: "channel.add" | "mixer.addEffect", params, .. } => {
                 params["kind"].as_str().and_then(PluginKind::from_id).map(DragPayload::Plugin)
+            }
+            Kind::Run { command: "preset.apply", params, .. } => {
+                let kind = params["kind"].as_str().and_then(PluginKind::from_id)?;
+                Some(DragPayload::Preset(kind, params["name"].as_str()?.to_string()))
             }
             Kind::Run { command: "pattern.select", params, .. } => params["pattern"].as_u64().map(|i| DragPayload::Pattern(i as usize)),
             Kind::Run { command: "automation.edit", params, .. } => params["automation"].as_u64().map(|i| DragPayload::Automation(i as usize)),

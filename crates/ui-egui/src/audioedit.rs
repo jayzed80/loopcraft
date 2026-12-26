@@ -205,9 +205,9 @@ fn choose<T: Copy + PartialEq>(ui: &mut Ui, key: &str, caption: &str, current: T
     if Some(at) == was { None } else { options.get(at).copied() }
 }
 
-/// The effects the Effect key can run: each mixer slot's as it is set, then every effect kind on
-/// offer (Options ▸ Manage plugins), the favourites first.
-fn effects(project: &Project) -> Vec<(Option<(usize, usize)>, PluginKind, String)> {
+/// The effects the Effect key can run: each mixer slot's as it is set, then the effect kinds on
+/// offer (Options ▸ Manage plugins), favourites first, and `chosen` even if it is hidden since.
+fn effects(project: &Project, chosen: &str) -> Vec<(Option<(usize, usize)>, PluginKind, String)> {
     let track = |i: usize, name: &str| {
         if !name.is_empty() {
             name.to_string()
@@ -220,7 +220,10 @@ fn effects(project: &Project) -> Vec<(Option<(usize, usize)>, PluginKind, String
     let slots = project.mixer.iter().enumerate().flat_map(|(i, insert)| {
         insert.effects.iter().enumerate().map(move |(n, fx)| (Some((i, n)), fx.plugin.kind, format!("{} · {}", track(i, &insert.name), fx.plugin.kind.label())))
     });
-    let kinds = loopcraft_engine::workspace::visible_kinds().into_iter().filter(|k| !k.is_generator()).map(|k| (None, k, k.label().to_string()));
+    let mut offered = loopcraft_engine::workspace::visible_kinds();
+    let kept = PluginKind::from_id(chosen).filter(|k| !offered.contains(k));
+    offered.extend(kept);
+    let kinds = offered.into_iter().filter(|k| !k.is_generator()).map(|k| (None, k, k.label().to_string()));
     slots.chain(kinds).collect()
 }
 
@@ -844,7 +847,7 @@ fn settings(ui: &mut Ui, state: &mut State, project: &Project) {
         if let Some(v) = choose(ui, "rate", "Rate", state.rate, &RATES, |v| format!("{v} Hz"), "The sample rate the Resample key converts the sample to") {
             state.rate = v;
         }
-        let choices = effects(project);
+        let choices = effects(project, if state.effect_slot.is_none() { &state.effect_kind } else { "" });
         let chosen = choices.iter().position(|(slot, kind, _)| match state.effect_slot {
             Some(at) => *slot == Some(at),
             None => slot.is_none() && kind.id() == state.effect_kind,
@@ -1131,6 +1134,22 @@ mod tests {
     use super::*;
     use crate::rig::{Rig, sandbox};
 
+    #[test]
+    fn the_effect_list_offers_what_the_plugin_manager_offers() {
+        crate::rig::scratch_data();
+        let mut s = Session::default();
+        for p in [json!({"kind": "reverb", "hidden": true}), json!({"kind": "delay", "hidden": true}), json!({"kind": "compressor", "favorite": true})] {
+            s.execute("options.plugins", &p).unwrap();
+        }
+        let kinds = |chosen: &str| effects(&s.project, chosen).into_iter().map(|(_, kind, _)| kind).collect::<Vec<_>>();
+        let offered = kinds("eq");
+        assert!(!offered.contains(&PluginKind::Reverb) && !offered.contains(&PluginKind::Delay), "hidden effects are not offered: {offered:?}");
+        assert_eq!(offered.first(), Some(&PluginKind::Compressor), "favourites first");
+        // The effect chosen before it was hidden stays in the list: the Effect key still runs it.
+        assert_eq!(kinds("reverb").iter().filter(|k| **k == PluginKind::Reverb).count(), 1);
+        s.execute("options.reset", &json!({})).unwrap();
+    }
+
     /// The app with a sampler channel playing a one-second stereo sample, "saved" in a sandbox
     /// folder `name`: the rig, the channel and the folder.
     fn rig(name: &str) -> (Rig, usize, std::path::PathBuf) {
@@ -1169,7 +1188,7 @@ mod tests {
         s.execute("options.plugins", &json!({"kind": "reverb", "hidden": true})).unwrap();
         s.execute("options.plugins", &json!({"kind": "limiter", "favorite": true})).unwrap();
         s.execute("mixer.addEffect", &json!({"insert": 1, "kind": "reverb"})).unwrap();
-        let choices = effects(&s.project);
+        let choices = effects(&s.project, "");
         // A mixer slot stays on offer as it is set, even with its kind hidden.
         assert!(choices.iter().any(|(slot, kind, _)| *slot == Some((1, 0)) && *kind == PluginKind::Reverb), "{choices:?}");
         let kinds: Vec<PluginKind> = choices.into_iter().filter(|(slot, ..)| slot.is_none()).map(|(_, kind, _)| kind).collect();

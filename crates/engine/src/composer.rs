@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use loopcraft_project::{ClipSource, Note, STEP, Tick};
+use loopcraft_project::{Clip, ClipSource, Note, STEP, Tick};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -530,7 +530,8 @@ fn pattern_index(s: &Session, p: &Value) -> Result<usize> {
 /// Which clips are selected is the playlist's to know, so the engine only passes the request on.
 fn select_in_playlist(s: &mut Session, p: &Value) -> Result<Value> {
     let pattern = pattern_index(s, p)?;
-    let clips: Vec<usize> = s.project.clips.iter().enumerate().filter(|(_, c)| c.source == ClipSource::Pattern { index: pattern }).map(|(i, _)| i).collect();
+    let shown = |c: &Clip| c.source == ClipSource::Pattern { index: pattern } && !c.frozen_original();
+    let clips: Vec<usize> = s.project.clips.iter().enumerate().filter(|(_, c)| shown(c)).map(|(i, _)| i).collect();
     s.view.playlist = true;
     s.view.composer.select = Some(clips.clone());
     Ok(json!({"clips": clips}))

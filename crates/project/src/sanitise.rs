@@ -396,7 +396,14 @@ impl Project {
                 }
         });
         for clip in &mut self.clips {
-            for (tick, min) in [(&mut clip.start, 0), (&mut clip.len, 1), (&mut clip.offset, 0), (&mut clip.audio.fade_in, 0), (&mut clip.audio.fade_out, 0)] {
+            for (tick, min) in [
+                (&mut clip.start, 0),
+                (&mut clip.len, 1),
+                (&mut clip.offset, 0),
+                (&mut clip.audio.fade_in, 0),
+                (&mut clip.audio.fade_out, 0),
+                (&mut clip.audio.fade_out_past, 0),
+            ] {
                 r.tick(tick, min, "a playlist clip's position or length out of its range was brought into it");
             }
             r.float(&mut clip.audio.gain, CLIP_GAIN_DB, 0.0, "a clip gain out of its range was brought into it");

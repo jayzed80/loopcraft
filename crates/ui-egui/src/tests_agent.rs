@@ -282,6 +282,39 @@ fn exit_run_as_a_command_closes_the_window_after_the_question_about_unsaved_work
 }
 
 #[test]
+fn work_to_recover_stays_until_it_is_recovered_or_discarded() {
+    use egui_kittest::kittest::Queryable as _;
+    use loopcraft_engine::autosave;
+    for (name, edits) in [("recovery-dismissed", false), ("recovery-dismissed-edits", true)] {
+        let dir = crate::rig::sandbox(name);
+        let mut crashed = bare();
+        crashed.execute("transport.tempo", &json!({"bpm": 133})).unwrap();
+        assert!(crashed.autosave().unwrap());
+        drop(crashed);
+        let start = || Rig::hosted(bare(), 1.0 / 60.0, |app| app.with_recovery());
+
+        // Escape answers nothing, whatever is worked on and autosaved after it.
+        let mut rig = start();
+        assert!(rig.app().dialogs.shows_modal());
+        rig.key("Escape");
+        assert!(!rig.app().dialogs.shows_modal());
+        if edits {
+            rig.run("transport.tempo", json!({"bpm": 99}));
+            assert!(rig.h.state_mut().session.autosave().unwrap());
+        }
+        eframe::App::on_exit(rig.h.state_mut());
+        assert_eq!(autosave::recovery().map(|project| project.tempo), Some(133.0), "edits: {edits}");
+
+        // The next start asks again, and Discard deletes the copy.
+        let mut rig = start();
+        let discard = rig.h.get_by_label("Discard").rect().center();
+        rig.click_at(discard, json!({}));
+        assert!(!rig.app().dialogs.shows_modal() && autosave::recovery().is_none());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[test]
 fn inspect_shows_the_snap_the_floating_windows_and_the_piano_rolls_switches() {
     let mut session = bare();
     session.view.piano_roll = true;
