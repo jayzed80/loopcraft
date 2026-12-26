@@ -56,6 +56,20 @@ fn saving_an_installed_plugins_changed_state_is_no_edit() {
     let history = s.history();
     assert!(!history.0.is_empty() && !history.1.is_empty() && s.dirty);
 
+    // A save that fails leaves everything as it was: the project, its file, its history.
+    let blocked = dir.join("blocked.loopcraft");
+    std::fs::create_dir_all(&blocked).unwrap();
+    let unsaved = s.project.clone();
+    let blocked = json!({"path": blocked.to_str().unwrap()});
+    for (id, params) in
+        [("file.save", &json!({})), ("file.saveAs", &json!({})), ("file.saveNewVersion", &json!({})), ("file.save", &blocked), ("file.saveAs", &blocked)]
+    {
+        assert!(s.execute(id, params).is_err(), "{id} {params} fails");
+        assert!(std::sync::Arc::ptr_eq(&s.project, &unsaved), "{id} {params} leaves the project untouched");
+        assert!(s.dirty && s.path.is_none(), "{id} {params} leaves it unsaved");
+        assert_eq!(s.history(), history, "{id} {params} leaves the history");
+    }
+
     for (id, name) in [("file.save", "saved"), ("file.saveAs", "saved as"), ("file.saveNewVersion", "")] {
         let params = if name.is_empty() { json!({}) } else { json!({"path": dir.join(format!("{name}.loopcraft")).to_str().unwrap()}) };
         s.execute(id, &params).unwrap();
