@@ -962,7 +962,7 @@ impl Session {
         // command is compared with: what is saved is no edit, but later undo steps, copies and
         // saves start from it.
         let unstored = self.project.clone();
-        if commands::SAVES.contains(&id) {
+        if commands::saves(self, id, params) {
             hosting::store_states(self);
         }
         let (before, selected, armed) = (self.project.clone(), (self.pattern, self.channel, self.insert), self.view.arrange.armed);

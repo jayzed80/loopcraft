@@ -14,9 +14,13 @@ struct Tweaked;
 /// Whether the plugin has stopped giving its state.
 static SILENT: AtomicBool = AtomicBool::new(false);
 
+/// Whether the plugin has been asked for its state.
+static ASKED: AtomicBool = AtomicBool::new(false);
+
 impl hosted::Plugin for Tweaked {
     fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
     fn save(&mut self) -> Option<Vec<u8>> {
+        ASKED.store(true, Ordering::SeqCst);
         (!SILENT.load(Ordering::SeqCst)).then(|| b"tweaked".to_vec())
     }
 }
@@ -64,7 +68,9 @@ fn saving_an_installed_plugins_changed_state_is_no_edit() {
     for (id, params) in
         [("file.save", &json!({})), ("file.saveAs", &json!({})), ("file.saveNewVersion", &json!({})), ("file.save", &blocked), ("file.saveAs", &blocked)]
     {
+        ASKED.store(false, Ordering::SeqCst);
         assert!(s.execute(id, params).is_err(), "{id} {params} fails");
+        assert_eq!(ASKED.load(Ordering::SeqCst), params == &blocked, "{id} {params} asks the plugin for its state only with a file to write to");
         assert!(std::sync::Arc::ptr_eq(&s.project, &unsaved), "{id} {params} leaves the project untouched");
         assert!(s.dirty && s.path.is_none(), "{id} {params} leaves it unsaved");
         assert_eq!(s.history(), history, "{id} {params} leaves the history");
