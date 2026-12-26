@@ -204,6 +204,12 @@ unsafe extern "C" fn process(plugin: *const clap_plugin, p: *const clap_process)
 
 unsafe extern "C" fn save(plugin: *const clap_plugin, stream: *const clap_ostream) -> bool {
     unsafe {
+        if stand(plugin).gain > 100.0 {
+            // A byte more than a state may be, and it does not look at what was taken.
+            let bytes = vec![0u8; loopcraft_project::hosted::MAX_STATE + 1];
+            let _ = (*stream).write.map(|write| write(stream, bytes.as_ptr().cast(), bytes.len() as u64));
+            return true;
+        }
         let bytes = stand(plugin).gain.to_le_bytes();
         (*stream).write.is_some_and(|write| write(stream, bytes.as_ptr().cast(), 4) == 4)
     }
@@ -453,6 +459,16 @@ fn an_instrument_plays_its_notes_at_their_frames_and_keeps_its_state() {
     check_staggered_releases(&mut *synth);
     assert_eq!(synth.save(), Some(0.25f32.to_le_bytes().to_vec()));
     assert!(synth.handle() > 0);
+}
+
+#[test]
+fn a_state_too_large_is_not_saved_in_part_and_says_so() {
+    let _lib = library();
+    for (gain, fits) in [(0.25f32, true), (1000.0, false)] {
+        let state = gain.to_le_bytes().to_vec();
+        let mut synth = load("test.synth", &state);
+        assert_eq!((synth.save(), synth.too_large()), (fits.then_some(state), !fits), "gain {gain}");
+    }
 }
 
 #[test]

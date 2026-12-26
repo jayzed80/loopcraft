@@ -128,6 +128,11 @@ pub trait Plugin: Send {
     fn save(&mut self) -> Option<Vec<u8>> {
         None
     }
+    /// Whether it last gave no state because that is more than a project keeps
+    /// ([`loopcraft_project::hosted::MAX_STATE`]).
+    fn too_large(&self) -> bool {
+        false
+    }
     /// What reads its state as [`Plugin::save`] does without holding the copy's lock: a plugin's
     /// own state call waits for the main thread, which takes the lock to save the project, so a
     /// worker that holds it waiting would hold that up. `None`: it is read with the lock held.
@@ -403,7 +408,14 @@ impl Hosts {
         let (mut changed, mut too_large) = (0, Vec::new());
         for entry in project.hosted_mut() {
             let Some((_, shared)) = self.live.get(&entry.uid).filter(|(was, _)| was.is(entry)) else { continue };
-            let Some(state) = lock(shared).save() else { continue };
+            let mut plugin = lock(shared);
+            let Some(state) = plugin.save() else {
+                if plugin.too_large() {
+                    too_large.push(entry.uid);
+                }
+                continue;
+            };
+            drop(plugin);
             let before = std::mem::take(&mut entry.state);
             if entry.set_state(&state) {
                 changed += usize::from(entry.state != before);

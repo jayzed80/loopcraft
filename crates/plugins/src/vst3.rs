@@ -364,6 +364,8 @@ impl IComponentHandlerTrait for Handler {
 struct Stream {
     bytes: RefCell<Vec<u8>>,
     at: Cell<usize>,
+    /// It was handed more than a state may be, which it did not take.
+    full: Cell<bool>,
 }
 
 impl Class for Stream {
@@ -372,7 +374,7 @@ impl Class for Stream {
 
 impl Stream {
     fn of(bytes: Vec<u8>) -> ComWrapper<Stream> {
-        ComWrapper::new(Stream { bytes: RefCell::new(bytes), at: Cell::new(0) })
+        ComWrapper::new(Stream { bytes: RefCell::new(bytes), at: Cell::new(0), full: Cell::new(false) })
     }
 }
 
@@ -401,7 +403,11 @@ impl IBStreamTrait for Stream {
         let n = usize::try_from(count).unwrap_or(0);
         let mut bytes = self.bytes.borrow_mut();
         let at = self.at.get().min(bytes.len());
-        if buffer.is_null() || at + n > loopcraft_project::hosted::MAX_STATE {
+        if at + n > loopcraft_project::hosted::MAX_STATE {
+            self.full.set(true);
+            return kInvalidArgument;
+        }
+        if buffer.is_null() {
             return kInvalidArgument;
         }
         // SAFETY: the plugin hands `count` bytes at `buffer`.
@@ -847,6 +853,8 @@ pub struct Instance {
     active: AtomicBool,
     crashed: AtomicU32,
     latency: AtomicU32,
+    /// Its state was too large when last asked for ([`Instance::save`]).
+    too_large: AtomicBool,
     editor: Mutex<Option<Editor>>,
     /// Its parameters as its controller described them once set up, by id, and the value (0..1)
     /// each had then.
@@ -933,6 +941,7 @@ impl Instance {
             active: AtomicBool::new(false),
             crashed: AtomicU32::new(0),
             latency: AtomicU32::new(0),
+            too_large: AtomicBool::new(false),
             editor: Mutex::new(None),
             params: Vec::new(),
             values: Vec::new(),
@@ -1114,12 +1123,19 @@ impl Instance {
         Ok(())
     }
 
-    /// Its state as it saves it: the component's, then a separate controller's. Main thread.
+    /// Its state as it saves it: the component's, then a separate controller's. Main thread. None,
+    /// with `too_large` set, where either is more than a state may be: a part of it is not its state.
     pub fn save(&self) -> Option<Vec<u8>> {
+        self.too_large.store(false, Ordering::Release);
         let state = |save: &dyn Fn(*mut IBStream) -> tresult| -> Option<Vec<u8>> {
             let stream = Stream::of(Vec::new());
             let s = stream.as_com_ref::<IBStream>()?;
-            (self.call(|| save(s.as_ptr())).ok()? == kResultOk).then(|| stream.bytes.take())
+            let saved = self.call(|| save(s.as_ptr())).ok()?;
+            if stream.full.get() {
+                self.too_large.store(true, Ordering::Release);
+                return None;
+            }
+            (saved == kResultOk).then(|| stream.bytes.take())
         };
         let component = &self.component;
         // SAFETY: the component's own state call, into our stream.
@@ -1127,6 +1143,9 @@ impl Instance {
         let controller = self.controller.as_ref().filter(|_| self.separate);
         // SAFETY: as above, for the controller.
         let theirs = controller.and_then(|controller| state(&|s| unsafe { controller.getState(s) })).unwrap_or_default();
+        if self.too_large.load(Ordering::Acquire) {
+            return None;
+        }
         let mut out = MAGIC.to_vec();
         out.extend_from_slice(&(own.len() as u32).to_le_bytes());
         out.extend(own);
@@ -1567,6 +1586,10 @@ impl Played for Vst3 {
 
     fn save(&mut self) -> Option<Vec<u8>> {
         self.saver().and_then(|read| read())
+    }
+
+    fn too_large(&self) -> bool {
+        self.instance.as_ref().is_some_and(|instance| instance.too_large.load(Ordering::Acquire))
     }
 
     fn saver(&self) -> Option<Saver> {
