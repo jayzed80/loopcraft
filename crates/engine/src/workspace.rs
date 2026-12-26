@@ -495,14 +495,16 @@ pub fn checked(id: &str) -> Option<bool> {
 /// `clips` with every clip that shares a group with one of them, each once and in ascending
 /// order: what acting on those clips acts on. With groups disabled, `clips` as given. `in_sight`
 /// is the playlist's view of them: a member on the track of a folded track group is out of
-/// sight, and of reach, and is taken only when named itself.
+/// sight, and of reach, and is taken only when named itself, as an original hidden behind a
+/// frozen track's audio always is.
 pub fn grouped(project: &Project, mut clips: Vec<usize>, in_sight: bool) -> Vec<usize> {
     let groups: BTreeSet<u32> = clips.iter().filter_map(|i| project.clips.get(*i)).map(|c| c.group).filter(|group| *group != 0).collect();
     if groups.is_empty() || !groups_on() {
         return clips;
     }
     let folded = |c: &Clip| in_sight && project.group_of(c.track).is_some_and(|g| g.folded);
-    clips.extend(project.clips.iter().enumerate().filter(|(_, c)| groups.contains(&c.group) && !folded(c)).map(|(i, _)| i));
+    let reached = |c: &Clip| groups.contains(&c.group) && !c.frozen_original() && !folded(c);
+    clips.extend(project.clips.iter().enumerate().filter(|(_, c)| reached(c)).map(|(i, _)| i));
     clips.sort_unstable();
     clips.dedup();
     clips

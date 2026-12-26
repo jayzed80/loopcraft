@@ -551,14 +551,16 @@ fn export_data(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"copied": copied, "missing": missing_files}))
 }
 
-/// Removes sampler channels that nothing plays: no notes in any pattern and no audio clip.
+/// Removes sampler channels that nothing plays: no notes in any pattern, their own or those of a
+/// channel they are layered under, and no audio clip.
 fn purge_audio(s: &mut Session, _: &Value) -> Result<Value> {
     let project = &s.project;
+    let played = crate::chansettings::played(project);
     let unused: Vec<u32> = project
         .channels
         .iter()
         .filter(|c| c.plugin.kind == loopcraft_project::PluginKind::Sampler)
-        .filter(|c| !project.patterns.iter().any(|pat| pat.notes.get(&c.id).is_some_and(|n| !n.is_empty())))
+        .filter(|c| !played.contains(&c.id))
         .filter(|c| !project.all_clips().any(|clip| clip.source == ClipSource::Audio { channel: c.id }))
         .map(|c| c.id)
         .collect();
@@ -796,6 +798,32 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A clip group and the commands that pick clips reach the clips a track shows, not the
+    /// originals a freeze keeps muted behind its audio.
+    #[test]
+    fn frozen_originals_stay_out_of_clip_groups_and_picked_clips() {
+        let (mut s, dir) = saved_session("freeze-groups");
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        for track in [0, 1] {
+            s.execute("playlist.addClip", &json!({"track": track, "start": 0})).unwrap();
+        }
+        s.execute("playlist.group", &json!({"clips": [0, 1]})).unwrap();
+        let original = s.project.clips[0].clone();
+        s.execute("playlist.freezeTrack", &json!({"track": 0, "tail": 0})).unwrap();
+        assert!(s.project.clips[0].frozen_original());
+        for muted in [true, false] {
+            s.execute("playlist.muteClips", &json!({"clips": [1], "muted": muted})).unwrap();
+            assert!(s.project.clips[0].muted && s.project.clips[1].muted == muted, "the original would sound on top of its render");
+        }
+        for (id, picked) in [("playlist.selectClipsInTime", json!([1, 2])), ("pattern.selectInPlaylist", json!([1]))] {
+            assert_eq!(s.execute(id, &json!({"start": 0, "end": 96})).unwrap()["clips"], picked, "{id}");
+        }
+        assert_eq!(s.execute("playlist.removeClips", &json!({"clips": [1]})).unwrap()["removed"], 1);
+        assert_eq!(s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap()["restored"], 1);
+        assert_eq!(s.project.clips, [original]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_track_freezes_to_audio_that_plays_the_same_and_thaws_to_what_it_was() {
         let (mut s, dir) = saved_session("freeze");
@@ -1019,6 +1047,28 @@ mod tests {
         let dry = lens(&mut s, json!({"clips": [0], "sample_rate": 8000, "tail": 5, "effects": false}));
         assert!(dry.0 < rung.0, "{dry:?} {rung:?}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn purging_keeps_the_channels_layered_under_one_with_notes() {
+        let mut s = Session::default();
+        for _ in 4..8 {
+            s.execute("channel.add", &json!({"kind": "sampler"})).unwrap();
+        }
+        // The kick plays sampler 4, which plays 5; nothing plays 6, nor so 7 under it.
+        for (channel, child) in [(0, 4), (4, 5), (6, 7)] {
+            s.execute("channel.layer", &json!({"channel": channel, "children": [child]})).unwrap();
+        }
+        // A circle, as only a hand-edited file has one.
+        let back = s.project.channels[4].id;
+        s.edit().channels[5].settings.layer = vec![back];
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        let kept = s.project.channels[..6].to_vec();
+        assert_eq!(s.execute("tools.purgeAudioClips", &json!({})).unwrap()["removed"], 2);
+        assert_eq!(s.project.channels, kept);
+        // With its notes gone, nothing plays the layer.
+        s.execute("note.clear", &json!({"channel": 0})).unwrap();
+        assert_eq!(s.execute("tools.purgeAudioClips", &json!({})).unwrap()["removed"], 2);
     }
 
     #[test]

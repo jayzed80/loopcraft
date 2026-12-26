@@ -2,7 +2,9 @@
 //! (polyphony, cut groups, arpeggiator, echoes, timing, tuning and levels), and layering. The
 //! settings are the table [`ChannelSettings::FIELDS`]; a new entry there is a parameter here.
 
-use loopcraft_project::{Channel, ChannelSettings};
+use std::collections::{HashMap, HashSet};
+
+use loopcraft_project::{Channel, ChannelSettings, Project};
 use serde_json::{Value, json};
 
 use crate::commands::{Command, channel_mut, cmd, index, missing, toggle};
@@ -47,19 +49,25 @@ fn settings(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!(ch.settings))
 }
 
-/// Whether a note given to the channel with id `from` reaches the one with id `to` through layers.
-fn reaches(channels: &[Channel], from: u32, to: u32) -> bool {
-    let (mut seen, mut todo) = (Vec::new(), vec![from]);
+/// The ids of the channels that notes given to those with the ids `from` reach through layers,
+/// `from` included.
+fn reached(channels: &[Channel], from: impl IntoIterator<Item = u32>) -> HashSet<u32> {
+    let layers: HashMap<u32, &[u32]> = channels.iter().map(|c| (c.id, c.settings.layer.as_slice())).collect();
+    let (mut seen, mut todo) = (HashSet::new(), Vec::from_iter(from));
     while let Some(id) = todo.pop() {
-        if id == to {
-            return true;
-        }
-        if !seen.contains(&id) {
-            seen.push(id);
-            todo.extend(channels.iter().filter(|c| c.id == id).flat_map(|c| &c.settings.layer));
+        // (Only a hand-edited file has a circle: each channel is followed once.)
+        if seen.insert(id) {
+            todo.extend(layers.get(&id).copied().unwrap_or_default());
         }
     }
-    false
+    seen
+}
+
+/// The ids of the channels that play a note of some pattern: their own, or one of a channel they
+/// are layered under.
+pub(crate) fn played(project: &Project) -> HashSet<u32> {
+    let noted = project.patterns.iter().flat_map(|pat| &pat.notes).filter(|(_, notes)| !notes.is_empty());
+    reached(&project.channels, noted.map(|(id, _)| *id))
 }
 
 fn layer(s: &mut Session, p: &Value) -> Result<Value> {
@@ -71,7 +79,7 @@ fn layer(s: &mut Session, p: &Value) -> Result<Value> {
     for child in children {
         let i = crate::commands::whole(child).ok_or_else(|| Error::BadParam("'children' must be channel indexes".into()))?;
         let ch = channels.get(i).ok_or_else(|| missing("channel", i))?;
-        if reaches(channels, ch.id, own) {
+        if reached(channels, [ch.id]).contains(&own) {
             return Err(Error::BadParam(format!("channel {i} ('{}') plays channel {parent} itself: a layer cannot go round in a circle", ch.name)));
         }
         if !ids.contains(&ch.id) {

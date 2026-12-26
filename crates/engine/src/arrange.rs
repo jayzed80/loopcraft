@@ -373,6 +373,13 @@ pub(crate) fn cut(s: &mut Session, list: &[usize], cuts: &[Tick]) -> Result<Vec<
     uncut(s, list.iter().copied(), cuts)?;
     // What each reversed clip plays of its sample, as the parts need it.
     let sounds: Vec<Option<Sound>> = list.iter().map(|i| s.project.clips.get(*i).map(|c| s.sound(c))).collect();
+    // A marker part plays on into its pieces from as far as its sampler has read.
+    let session: &Session = s;
+    let read: Vec<_> = list
+        .iter()
+        .filter_map(|&i| Some((i, session.project.clips.get(i)?)))
+        .flat_map(|(i, clip)| cuts.iter().filter_map(move |&at| Some((i, at, session.continued_offset(clip, at)?))))
+        .collect();
     let project = s.edit();
     let mut selected = Vec::new();
     let mut appended = Vec::new();
@@ -387,7 +394,10 @@ pub(crate) fn cut(s: &mut Session, list: &[usize], cuts: &[Tick]) -> Result<Vec<
         let mut from = clip.start;
         let inside = cuts.iter().copied().filter(|at| clip.start < *at && *at < clip.end());
         for to in inside.chain([clip.end()]) {
-            for part in pieces(&clip, sound, from, to) {
+            for mut part in pieces(&clip, sound, from, to) {
+                if let Some(&(.., offset)) = read.iter().find(|(j, at, _)| *j == i && *at == part.start) {
+                    resume(&mut part, offset);
+                }
                 if part.start == clip.start || matches!(clip.source, ClipSource::Automation { .. }) {
                     clips.push(part);
                 } else {
@@ -402,6 +412,16 @@ pub(crate) fn cut(s: &mut Session, list: &[usize], cuts: &[Tick]) -> Result<Vec<
     clips.extend(appended);
     project.clips = clips;
     Ok(selected)
+}
+
+/// Has `part` play from `offset`, still on the source it was cut on if it had not been slipped off it.
+fn resume(part: &mut Clip, offset: Tick) {
+    if let Some(slice) = &mut part.audio.marker_slice
+        && slice.cut_offset == Some(part.offset)
+    {
+        slice.cut_offset = Some(offset);
+    }
+    part.offset = offset;
 }
 
 /// What a reversed audio clip plays of its sample ([`Session::sound`]), as [`pieces`] needs it.
@@ -507,11 +527,15 @@ fn piece(clip: &Clip, sound: Sound, heard: Tick, start: Tick, end: Tick) -> Opti
         (fade_out, if end < clip.end() { 0 } else { clip.audio.fade_out_past })
     };
     let sliced = matches!(clip.source, ClipSource::Automation { .. }) && (start != clip.start || end != clip.end());
+    let trims = (start - clip.start, clip.end().saturating_sub(end));
+    let fades = (clip.audio.fade_in.saturating_sub(trims.0), fade_out);
     let audio = AudioProps {
         automation_trimmed: if sliced { Some(true) } else { clip.audio.automation_trimmed },
-        fade_in: clip.audio.fade_in.saturating_sub(start - clip.start),
+        fade_in: fades.0,
         fade_out,
         fade_out_past,
+        // A part a marker cut made keeps its warp and fades.
+        marker_slice: clip.audio.marker_slice.map(|slice| slice.trimmed(&clip.audio, trims, fades, false)),
         ..clip.audio
     };
     let skipped = start - clip.start;
@@ -708,7 +732,7 @@ fn insert_silence(s: &mut Session, p: &Value, whole: bool) -> Result<Value> {
 /// Every clip that sounds inside the range (with the rest of its group): the playlist selects them.
 fn select_clips_in_time(s: &mut Session, p: &Value) -> Result<Value> {
     let (from, to) = time_range(s, p)?;
-    let inside = s.project.clips.iter().enumerate().filter(|(_, c)| c.start < to && c.end() > from).map(|(i, _)| i).collect();
+    let inside = s.project.clips.iter().enumerate().filter(|(_, c)| !c.frozen_original() && c.start < to && c.end() > from).map(|(i, _)| i).collect();
     let clips = crate::workspace::grouped(&s.project, inside, in_sight(p)?);
     Ok(select_clips(s, clips))
 }
@@ -1545,17 +1569,18 @@ fn tap_tempo(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"taps": s.taps.len(), "bpm": s.project.tempo}))
 }
 
-/// Channels with no notes in any pattern and no audio clip: selects the first and lists them all.
+/// Channels with no notes in any pattern, their own or those of a channel they are layered under,
+/// and no audio clip: selects the first and lists them all.
 fn select_unused(s: &mut Session, _: &Value) -> Result<Value> {
     let project = &s.project;
+    let played = crate::chansettings::played(project);
     let unused: Vec<usize> = project
         .channels
         .iter()
         .enumerate()
         .filter(|(_, ch)| {
-            let notes = project.patterns.iter().any(|p| p.notes.get(&ch.id).is_some_and(|n| !n.is_empty()));
             let audio = project.all_clips().any(|c| c.source == ClipSource::Audio { channel: ch.id });
-            !notes && !audio
+            !played.contains(&ch.id) && !audio
         })
         .map(|(i, _)| i)
         .collect();
@@ -3610,6 +3635,21 @@ mod tests {
         // They are the rack's selection: one delete leaves the channel in use.
         run(&mut s, "channel.remove", json!({}));
         assert_eq!(s.project.channels.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Clap"]);
+    }
+
+    #[test]
+    fn a_channel_layered_under_one_with_notes_is_not_unused() {
+        let mut s = Session::default();
+        // The kick plays the clap, which plays the hat; the snare plays a channel, but nothing plays the snare.
+        let spare = run(&mut s, "channel.add", json!({"kind": "sampler"}))["channel"].clone();
+        for (channel, child) in [(0, json!(1)), (1, json!(2)), (3, spare.clone())] {
+            run(&mut s, "channel.layer", json!({"channel": channel, "children": [child]}));
+        }
+        run(&mut s, "channel.step", json!({"channel": 0, "step": 0}));
+        let kept = s.project.channels[..3].to_vec();
+        assert_eq!(run(&mut s, "channel.selectUnused", json!({}))["channels"], json!([3, spare]));
+        run(&mut s, "channel.remove", json!({}));
+        assert_eq!(s.project.channels, kept, "the delete leaves what the kick plays");
     }
 
     /// The group id of each track, from the first.

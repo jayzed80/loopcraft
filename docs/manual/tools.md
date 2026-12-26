@@ -113,7 +113,7 @@ and **Open in project browser**.
 |---|---|
 | Stop sound (<kbd>Ctrl</kbd>+<kbd>H</kbd>) | Silences everything that is ringing |
 | Reset empty playlist tracks | Resets the tracks that hold no clips |
-| Select unused channels | Selects the channels that are not used |
+| Select unused channels | Selects the channels with no notes and no audio clips that are not layered under one with notes |
 | Purge unused audio clips | Removes the audio channels no clip uses |
 | Macros ▸ Prepare for performance mode | Sets every clip to loop, moves clip starts to the nearest bar line and opens performance mode: see [Performance mode](performance.md) |
 | Macros ▸ Prepare for MIDI export | Gets the project ready for a MIDI file and reports what it changed |

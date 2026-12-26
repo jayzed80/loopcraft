@@ -193,6 +193,7 @@ An audio clip's own fields are part of the clip in `engine.inspect` (`project.cl
 | `playlist.split` | `clips`, `tick?` (the playhead). Cuts those the tick lies inside; answers `clips`, the new parts last |
 | `playlist.quantizeClips` | `clips`, `zoom?`. Moves each listed clip's start to the nearest line of the playlist's snap (`playlist.snap`, else the toolbar's); Line's grid follows `zoom` (the playlist's points a tick), else it is beats. Omitted group members stay in place. Preserves lengths, offsets and tracks. Returns the number moved in `quantized` |
 | `playlist.chop` | `clip`, `sensitivity?` (0 to 1; 0.5). Answers `clips`: the clip and the parts after it |
+| `playlist.chopMarkers` | `clip`. Cuts a forward audio clip where the markers of its sample (a WAV file's cue points) play, as playback reaches them (the clip's offset, stretch and pitch, the sampler's pitch, tempo and loop, the song's tempo); each part's offset has it play on from its marker, and what plays before the first marker stays the first part. Refused when the sampler plays backwards or no marker plays inside the clip. Answers `clips` as `playlist.chop` does |
 | `playlist.stripSilence` | `clip`, `threshold?` (dB; -48), `min?` (milliseconds; 100). Answers `clips` and `removed` (0 when nothing was silent: no undo step) |
 | `playlist.setClip` | `offset` slides what a clip plays under it (slip editing) |
 | `playlist.stretchMode` | `open?` (toggles when omitted): dragging either edge of an audio clip stretches it instead of trimming (`view.arrange.stretch_mode`) |

@@ -643,9 +643,9 @@ fn with_tool<'a>(lane: ClipLane<'a>, tool: Tool) -> ClipLane<'a> {
     .modifier_tool(Mods::CMD, TimelineTool::Selection)
 }
 
-/// Whether clip `clip` is in sight: not on a folded group's track.
+/// Whether clip `clip` is in sight: not on a folded group's track, nor hidden behind a frozen one's audio.
 fn clip_in_sight(project: &Project, clip: usize) -> bool {
-    project.clips.get(clip).is_some_and(|c| tracks::in_sight(project, c.track))
+    project.clips.get(clip).is_some_and(|c| !c.frozen_original() && tracks::in_sight(project, c.track))
 }
 
 /// The playlist panel's header controls: the tool strip and the pattern picker's switches.
@@ -1774,6 +1774,26 @@ mod tests {
         pick(&mut rig, 1, "unfreeze");
         let clips = &rig.app().session.project.clips;
         assert!(clips[..2].iter().all(|c| !c.muted && c.audio.frozen == 0), "{}", rig.app().status);
+    }
+
+    /// The originals behind a frozen track are out of Select all's reach and under no pointer.
+    #[test]
+    fn select_all_and_a_right_click_pass_a_frozen_tracks_originals_by() {
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        for track in [0, 1] {
+            rig.run("playlist.addClip", json!({"track": track, "start": 0}));
+        }
+        let hidden = rig.rect("playlist.clip.0").center();
+        let original = &mut std::sync::Arc::make_mut(&mut rig.h.state_mut().session.project).clips[0];
+        (original.muted, original.audio.frozen) = (true, 99);
+        rig.send("ui.move", json!({"x": hidden.x, "y": hidden.y}));
+        assert!(!rig.has("playlist.clip.0"));
+        rig.h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        rig.frames(2);
+        assert_eq!(rig.app().playlist.selected, [1]);
+        rig.h.state_mut().playlist.selected.clear();
+        rig.click_at(hidden, json!({"button": "secondary"}));
+        assert_eq!(rig.app().session.project.clips.len(), 2, "nothing is shown there to delete");
     }
 
     #[test]

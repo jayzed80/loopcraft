@@ -189,6 +189,17 @@ pub const COMMANDS: &[Command] = &[
         "channel?, pattern?, start?, end? (ticks; the piano roll's time selection when omitted): the channel's notes in the range go, a note across an edge loses what lies inside, and later notes move earlier to close the gap",
         delete_space,
     ),
+    scoped(
+        PIANO_ROLL,
+        cmd(
+            "pianoRoll.timeOfNotes",
+            "Time selection from notes",
+            "",
+            "Ctrl+Enter",
+            "channel?, pattern?, indexes (a list of note indexes): the piano roll's time selection runs from the earliest of their starts to the latest of their ends; an empty list leaves it as it is",
+            time_of_notes,
+        ),
+    ),
     cmd("note.mute", "Mute notes", "", "", addressed!(", muted? (each note toggles when omitted)"), |s, p| switch(s, p, "muted", |n| &mut n.muted)),
     cmd("note.slide", "Slide notes", "", "", addressed!(", on? (each note toggles when omitted)"), |s, p| switch(s, p, "on", |n| &mut n.slide)),
     cmd("note.porta", "Portamento notes", "", "", addressed!(", on? (each note toggles when omitted)"), |s, p| switch(s, p, "on", |n| &mut n.porta)),
@@ -341,7 +352,7 @@ fn picked<'a>(s: &'a mut Session, p: &Value) -> Result<(&'a mut Vec<Note>, Vec<u
         .as_array()
         .ok_or_else(|| bad("'indexes' must be a list of note indexes".into()))?
         .iter()
-        .map(|v| crate::commands::whole(v).filter(|i| *i < len).ok_or_else(|| Error::NotFound(format!("note {v}"))))
+        .map(|v| whole(v).filter(|i| *i < len).ok_or_else(|| Error::NotFound(format!("note {v}"))))
         .collect::<Result<Vec<_>>>()?;
     out.sort_unstable();
     out.dedup();
@@ -1042,6 +1053,24 @@ fn delete_space(s: &mut Session, p: &Value) -> Result<Value> {
     let removed = before - notes.len();
     s.view.piano.range = None;
     Ok(json!({"start": from, "end": to, "removed": removed}))
+}
+
+/// The time `notes` take up, from the earliest start to the latest end; `None` for no notes.
+pub fn time_of<'a>(notes: impl Iterator<Item = &'a Note>) -> Option<(Tick, Tick)> {
+    notes.map(|n| (n.start, n.start.saturating_add(n.len))).reduce(|(a, b), (start, end)| (a.min(start), b.max(end)))
+}
+
+/// Sets the time selection to the time the named notes take up; with none named it stays.
+fn time_of_notes(s: &mut Session, p: &Value) -> Result<Value> {
+    let list = p.get("indexes").and_then(Value::as_array).ok_or_else(|| bad("'indexes' must be a list of note indexes".into()))?;
+    let (ch, pattern) = (index(p, "channel", s.channel)?, index(p, "pattern", s.pattern)?);
+    let id = s.project.channels.get(ch).ok_or_else(|| missing("channel", ch))?.id;
+    let notes = s.project.patterns.get(pattern).ok_or_else(|| missing("pattern", pattern))?.notes.get(&id).map_or(&[][..], Vec::as_slice);
+    let picked = list.iter().map(|v| whole(v).and_then(|i| notes.get(i)).ok_or_else(|| Error::NotFound(format!("note {v}")))).collect::<Result<Vec<_>>>()?;
+    if let Some(range) = time_of(picked.into_iter()) {
+        s.view.piano.range = Some(range);
+    }
+    Ok(json!({"range": s.view.piano.range}))
 }
 
 /// A switch parameter: on, off, or left out.
@@ -2393,6 +2422,21 @@ mod tests {
         // Without slicing, a note across the start stays as it is.
         run(&mut s, "pianoRoll.insertSpace", json!({"start": 96, "end": 120}));
         assert_eq!(notes(&s), [(0, 192, 60), (216, 24, 64), (48, 24, 67)]);
+    }
+
+    #[test]
+    fn the_time_selection_fits_the_named_notes_and_keeps_without_any() {
+        let mut s = session(&[(24, 120, 60), (72, 24, 64), (300, 24, 62)]);
+        s.view.piano.range = Some((0, 12));
+        let (before, history) = (s.project.clone(), s.history());
+        assert_eq!(run(&mut s, "pianoRoll.timeOfNotes", json!({"indexes": []}))["range"], json!([0, 12]));
+        assert_eq!(run(&mut s, "pianoRoll.timeOfNotes", json!({"indexes": [1, 0]}))["range"], json!([24, 144]));
+        assert_eq!(s.view.piano.range, Some((24, 144)));
+        assert_eq!((s.project.clone(), s.history()), (before, history), "the notes stay as they are, and no undo step is made");
+        for params in [json!({}), json!({"indexes": [3]}), json!({"indexes": ["0"]})] {
+            assert!(s.execute("pianoRoll.timeOfNotes", &params).is_err(), "{params}");
+            assert_eq!(s.view.piano.range, Some((24, 144)));
+        }
     }
 
     #[test]

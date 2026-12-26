@@ -650,7 +650,7 @@ pub fn on_playlist(command: &Command) -> bool {
 }
 
 fn reserved_shortcut(command: &Command, keys: &str) -> Option<&'static str> {
-    gridkeys::reserved(keys).filter(|_| gridkeys::on_grid(command.id) || on_playlist(command))
+    gridkeys::reserved(keys).filter(|_| gridkeys::on_grid(command.id) || on_playlist(command) || !command.scope.is_empty())
 }
 
 impl Prefs {
@@ -1262,10 +1262,10 @@ pub(crate) mod tests {
         // A name for no key the keyboard has is refused: it could be another name for one that is taken.
         assert!(matches!(bind(s, json!({"command": "pianoRoll.deleteNotes", "shortcut": "Ctrl+Hyperspace"})), Err(Error::BadParam(_))));
         for tab in ["Tab", "Shift+Tab", "Escape", "Esc"] {
-            for id in ["pianoRoll.deleteNotes", "playlist.cursorDelete"] {
+            for (id, own) in [("pianoRoll.deleteNotes", "Delete"), ("playlist.cursorDelete", "Delete"), ("pianoRoll.timeOfNotes", "Ctrl+Enter")] {
                 let Err(Error::BadParam(why)) = bind(s, json!({"command": id, "shortcut": tab})) else { panic!("{id} accepted {tab}") };
                 assert!(why.contains("grid"), "{why}");
-                assert_eq!(shortcut_of(id), "Delete");
+                assert_eq!(shortcut_of(id), own);
             }
         }
         // The keys that move the keyboard among the controls run no command or script anywhere,

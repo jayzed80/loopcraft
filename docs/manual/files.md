@@ -332,7 +332,7 @@ Opening a project closes the dialog. Automation can set the same switch with
 `pattern.setRenderMasterFx` and a boolean `master_fx` before calling `pattern.quickRender`.
 
 **Tools ▸ Purge unused audio clips** removes sampler channels that were made for audio clips and no
-longer have any.
+longer have any. A channel that has notes, or is layered under one that does, stays.
 
 ## Known limits
 

@@ -91,6 +91,8 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, marks
         .snap(targets)
         .tooltip(HINT)
         .show(ui);
+    // Read by the piano roll's shortcut capture before the next frame dispatches its keys.
+    app.piano.marker_focused |= craft::ui::runtime::focus::is_focused(ui.ctx(), out.response.id);
     let at = |id: MarkerId| usize::try_from(id.0).ok().and_then(|i| Some((i, project.markers.get(i)?)));
     for edit in &out.edits {
         match edit {
@@ -231,5 +233,31 @@ mod tests {
         assert_eq!(rig.app().transport.tick, 0.0);
         rig.key("Enter");
         assert_eq!(rig.app().transport.tick, f64::from(2 * BAR));
+    }
+
+    #[test]
+    fn a_focused_marker_keeps_ctrl_enter_with_the_pointer_over_the_piano_roll() {
+        const BAR: u32 = 384;
+        let mut session = loopcraft_engine::Session::default();
+        let view = loopcraft_engine::View { browser: false, channel_rack: false, mixer: false, playlist: true, piano_roll: true, ..Default::default() };
+        session.view = view;
+        session.view.floating.piano_roll = true;
+        let mut rig = Rig::windows(session, 1.0 / 60.0, |app| app);
+        rig.run("playlist.addClip", json!({"track": 0, "start": 0, "len": 8 * BAR}));
+        for (bar, name) in [(0, "Intro"), (2, "Verse"), (6, "Outro")] {
+            rig.run("marker.add", json!({"tick": bar * BAR, "name": name}));
+        }
+        // Notes selected in the roll, so the ruler fit would change its range if it took the key.
+        rig.run("note.add", json!({"start": 24, "len": 120, "key": 60}));
+        rig.h.state_mut().piano.selected = vec![0];
+        rig.frames(3);
+        let body = rig.rect("piano");
+        assert!(!body.contains(rig.rect("playlist.marker.1").center()));
+        rig.send("ui.focus", json!({"id": "playlist.marker.1"}));
+        rig.send("ui.move", json!({"x": body.center().x, "y": body.center().y}));
+        assert_eq!(rig.focused().as_deref(), Some("playlist.marker.1"));
+        rig.send("ui.key", json!({"key": "Enter", "ctrl": true}));
+        assert_eq!(rig.app().session.view.arrange.time, Some((2 * BAR, 6 * BAR)));
+        assert_eq!(rig.app().session.view.piano.range, None);
     }
 }

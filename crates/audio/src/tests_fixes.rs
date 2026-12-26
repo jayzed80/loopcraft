@@ -36,6 +36,40 @@ fn a_trimmed_reversed_clip_plays_what_it_shows_backwards() {
     assert!(forwards[RATE + 400..].iter().chain(&backwards[RATE + 400..]).all(|s| s.abs() < 1e-3), "nothing plays past what the clip shows");
 }
 
+/// A reversed clip whose window lies wholly on the far side of its sampler's loop never comes to it:
+/// it plays as it does with the loop off, from its start and from a seek into it.
+#[test]
+fn a_reversed_clip_that_plays_away_from_the_loop_is_heard() {
+    use loopcraft_project::sampler::{LOOP, LOOP_END, LOOP_START, REVERSE};
+    let tone: Vec<f32> = (0..RATE * 4).map(|i| (i as f32 * 0.3).sin() * 0.5).collect();
+    // A second of the sample, well before the loop or up to its start (after its end, where the
+    // sampler counts from the sample's end and the reversed clip runs forwards).
+    for (reverse, points) in [(0.0, (0.5, 1.0)), (1.0, (0.0, 0.5))] {
+        for offset in [0, PPQ] {
+            let play = |mode: f32, from: Tick| {
+                let (mut project, bank) = song(tone.clone(), AudioProps { reversed: true, ..AudioProps::default() });
+                let p = Arc::make_mut(&mut project);
+                (p.clips[0].offset, p.clips[0].len) = (offset, PPQ);
+                let sampler = &mut p.channels.last_mut().unwrap().plugin;
+                assert_eq!(sampler.kind, loopcraft_project::PluginKind::Sampler);
+                for (index, value) in [(REVERSE, reverse), (LOOP, mode), (LOOP_START, points.0), (LOOP_END, points.1)] {
+                    sampler.set(index, value);
+                }
+                render_span(project, bank, RATE as u32, PlayMode::Song, Some((from, PPQ)), 0.0).0.channels.swap_remove(0)
+            };
+            for from in [0, PPQ / 2] {
+                let once = play(0.0, from);
+                assert!(once.iter().any(|x| x.abs() > 0.4));
+                for mode in [1.0, 2.0] {
+                    let looped = play(mode, from);
+                    let off = looped.iter().zip(&once).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+                    assert!(off < 1e-6, "loop mode {mode}, reversing sampler {reverse}, offset {offset}, from tick {from}: {off} off");
+                }
+            }
+        }
+    }
+}
+
 /// The pitch of a signal by its strongest autocorrelation lag near `expect` Hz, in cents off it.
 fn cents_off(x: &[f32], rate: f32, expect: f32) -> f32 {
     let score = |lag: usize| x.iter().zip(&x[lag..]).map(|(a, b)| f64::from(a * b)).sum::<f64>();

@@ -273,13 +273,13 @@ impl ClipLaneData<'_> {
         let reach_out = face.handles.map_or(-(audio.fade_out as f32) * ppt, |squares| squares[2].right() - picture.right() - past);
         let ink = DataColor::from(cx.ink());
         cx.with_draw(|draw| {
-            for (fade, corner, reach, shape) in
-                [(audio.fade_in, picture.left(), reach_in, audio.curve_in), (audio.fade_out, picture.right() + past, reach_out, audio.curve_out)]
+            for (out, fade, corner, reach, shape) in
+                [(false, audio.fade_in, picture.left(), reach_in, audio.curve_in), (true, audio.fade_out, picture.right() + past, reach_out, audio.curve_out)]
             {
                 if fade == 0 || reach == 0.0 {
                     continue;
                 }
-                let ramp = fade_line(corner, reach, top, floor, shape);
+                let ramp = fade_line(corner, reach, top, floor, shape, fade_span(clip, out));
                 // What the fade takes away: the room between the clip's top and the ramp.
                 let mut taken = ramp.clone();
                 taken.push(pos2(corner, top));
@@ -304,10 +304,13 @@ impl ClipLaneData<'_> {
             let overlap = Rect::from_min_max(pos2(x(b.start), picture.top()), pos2(x(a.end()), picture.bottom()));
             cx.clipped(overlap, |cx| {
                 let ink = DataColor::from(cx.ink());
-                let fades = [(x(a.end()), -(a.audio.fade_out as f32), a.audio.curve_out), (x(b.start), b.audio.fade_in as f32, b.audio.curve_in)];
+                let fades = [
+                    (x(a.end()), -(a.audio.fade_out as f32), a.audio.curve_out, fade_span(a, true)),
+                    (x(b.start), b.audio.fade_in as f32, b.audio.curve_in, fade_span(b, false)),
+                ];
                 cx.with_draw(|draw| {
-                    for (corner, ticks, shape) in fades {
-                        draw.stroke(&PaintShape::Path(fade_line(corner, ticks * ppt, picture.top(), picture.bottom(), shape)), StrokeWidth::Thin, ink);
+                    for (corner, ticks, shape, span) in fades {
+                        draw.stroke(&PaintShape::Path(fade_line(corner, ticks * ppt, picture.top(), picture.bottom(), shape, span)), StrokeWidth::Thin, ink);
                     }
                 });
             });
@@ -963,6 +966,9 @@ pub(super) fn menu(app: &mut LoopcraftApp, ui: &mut Ui, project: &Project, clip:
         if item(ui, "chop", "Chop at transients…", !audio.reversed) {
             dialog = Some(("chopClip", json!({"clip": clip})));
         }
+        if item(ui, "chopMarkers", "Chop at markers", !app.session.marker_cuts(c).is_empty()) {
+            action = Some(("playlist.chopMarkers", json!({"clip": clip})));
+        }
         if item(ui, "stripSilence", "Strip silence…", !audio.reversed) {
             dialog = Some(("stripSilence", json!({"clip": clip})));
         }
@@ -1331,11 +1337,79 @@ fn sample_range(project: &Project, clip: &Clip, buf: &AudioBuffer) -> TimeRange 
 }
 
 /// The line a fade's level follows: from nothing at the clip's `corner` (at `floor`) to full
-/// level `reach` points into the clip (at `top`), shaped as the fade is.
-fn fade_line(corner: f32, reach: f32, top: f32, floor: f32, shape: FadeCurve) -> Vec<Pos2> {
+/// level `reach` points into the clip (at `top`), shaped as the fade is. `span` is where in the
+/// whole fade the clip's own starts and how much of it that is ([`fade_span`]).
+fn fade_line(corner: f32, reach: f32, top: f32, floor: f32, shape: FadeCurve, (from, part): (f64, f64)) -> Vec<Pos2> {
     let steps = if shape == FadeCurve::Linear { 1 } else { FADE_STEPS };
     let at = |step: usize| step as f32 / steps as f32;
-    (0..=steps).map(|step| pos2(corner + reach * at(step), floor + (top - floor) * shape.level(f64::from(at(step))) as f32)).collect()
+    let level = |step: usize| shape.level(from + part * f64::from(at(step))) as f32;
+    (0..=steps).map(|step| pos2(corner + reach * at(step), floor + (top - floor) * level(step))).collect()
+}
+
+/// Where in the whole fade the fade in (or, with `out`, out) of `clip` starts at its edge, and
+/// how much of the whole fade it is: a fade a marker cut left a part runs on from where it was.
+fn fade_span(clip: &Clip, out: bool) -> (f64, f64) {
+    let slice = clip.audio.marker_slice.unwrap_or_default();
+    let (fade, cut) = if out { (clip.audio.fade_out, slice.fade_out) } else { (clip.audio.fade_in, slice.fade_in) };
+    if !cut.inherited(fade) {
+        return (0.0, 1.0);
+    }
+    let whole = f64::from(cut.len);
+    (f64::from(cut.trimmed) / whole, f64::from(fade) / whole)
+}
+
+#[test]
+fn a_fade_a_marker_cut_left_is_drawn_on_from_where_it_was_at_the_cut() {
+    use loopcraft_project::{MarkerSlice, SliceFade};
+
+    let shape = FadeCurve::EqualPower;
+    // A 96-tick fade, drawn whole: halfway through it is at its middle step.
+    let whole = fade_line(0.0, 96.0, 0.0, 80.0, shape, (0.0, 1.0));
+    let mut clip = Clip { track: 0, start: 0, len: 48, offset: 0, source: ClipSource::Audio { channel: 0 }, muted: false, group: 0, audio: Default::default() };
+    (clip.audio.fade_in, clip.audio.fade_out) = (48, 48);
+    assert_eq!(fade_span(&clip, false), (0.0, 1.0), "a fade of its own starts at its edge");
+    // Each half the cut left plays its 48 ticks from where the whole fade was at the cut.
+    let cut = SliceFade { kept: 48, len: 96, trimmed: 48, delayed: true };
+    clip.audio.marker_slice = Some(MarkerSlice { before: 48, after: 48, fade_in: cut, fade_out: cut, ..Default::default() });
+    for out in [false, true] {
+        let part = fade_line(0.0, 48.0, 0.0, 80.0, shape, fade_span(&clip, out));
+        assert!((part[0].y - whole[FADE_STEPS / 2].y).abs() < 1e-4, "{out}: {} {}", part[0].y, whole[FADE_STEPS / 2].y);
+        assert!((part[FADE_STEPS].y - whole[FADE_STEPS].y).abs() < 1e-4);
+    }
+    // One set on the part since is its own again.
+    clip.audio.fade_in = 24;
+    assert_eq!(fade_span(&clip, false), (0.0, 1.0));
+}
+
+/// Chop at markers cuts a clip of a marked sample at its markers, and is not offered for one of an unmarked sample.
+#[test]
+fn the_clip_menu_chops_at_the_markers_of_a_marked_sample_only() {
+    use loopcraft_engine::Session;
+
+    let mut session = Session::default();
+    let audio = || AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 16_000]] };
+    session.add_marked_sample("marked.wav", audio(), vec![2000, 6000, 12_000]);
+    session.add_sample("plain.wav", audio());
+    for (track, sample) in [(0, "marked.wav"), (1, "plain.wav")] {
+        let channel = session.execute("channel.add", &json!({"kind": "sampler", "sample": sample})).unwrap()["channel"].clone();
+        session.execute("playlist.addClip", &json!({"audio": channel, "track": track, "start": 0, "len": 384})).unwrap();
+    }
+    let mut rig = crate::rig::Rig::with(session, 1.0 / 60.0);
+    let tempo = f64::from(rig.app().session.project.tempo);
+    let at = |frame: f64| (frame / 8000.0 * tempo / 60.0 * f64::from(PPQ)).round() as u32;
+    let open = |rig: &mut crate::rig::Rig, clip: usize| {
+        let shown = rig.rect(&format!("playlist.clip.{clip}"));
+        rig.click_at(pos2(shown.left() + shown.width().min(10.0) / 2.0, shown.bottom() - 5.0), json!({"button": "secondary", "alt": true}));
+        rig.click("playlist.menu.chopMarkers");
+    };
+    open(&mut rig, 1);
+    // Disabled: not even tried, so no refusal shows in the status bar.
+    assert!(rig.app().session.project.clips.len() == 2 && !rig.app().status.contains("marker"), "{}", rig.app().status);
+    rig.key("Escape");
+    open(&mut rig, 0);
+    let starts: Vec<_> = rig.app().session.project.clips.iter().filter(|c| c.track == 0).map(|c| c.start).collect();
+    let expected: Vec<_> = [0.0, 2000.0, 6000.0, 12_000.0].into_iter().map(at).filter(|tick| *tick < 384).collect();
+    assert_eq!(starts, expected);
 }
 
 #[test]

@@ -50,7 +50,7 @@ use craft::ui::runtime::focus::NudgeMods;
 use craft::ui::runtime::keys;
 use craft::ui::style::{DataColor, StyleCx};
 use egui::{Pos2, Rect, Ui, pos2};
-use loopcraft_engine::pianoroll::{CHORDS, KEY_HEIGHTS, SCALES, STAMP_RUN, in_scale, nearest_in_scale};
+use loopcraft_engine::pianoroll::{CHORDS, KEY_HEIGHTS, SCALES, STAMP_RUN, in_scale, nearest_in_scale, time_of};
 use loopcraft_engine::views::{Snap, Tool};
 use loopcraft_engine::{Held, prefs};
 use loopcraft_project::{MAX_TICK, NOTE_COLORS, Note, Project, STEP};
@@ -64,6 +64,8 @@ use crate::{DragPayload, LoopcraftApp, export, gesture, glyphs, readout, widgets
 pub(crate) const NOTE_NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
 /// How far a press of the View menu's key-height entries goes.
 const KEY_ZOOM: f32 = 1.25;
+/// The command that fits the time selection to the selected notes.
+const TIME_OF_NOTES: &str = "pianoRoll.timeOfNotes";
 /// The roll's opening zoom, production's: a point a tick, so a bar of 4/4 is 384 points wide.
 const POINTS_PER_TICK: f32 = 1.0;
 
@@ -402,6 +404,8 @@ enum Pick {
     Lane(Lane),
     /// The displayed score, to a MIDI file the host asks where to write.
     ExportMidi,
+    /// The time selection set to the time the selected notes take up.
+    TimeOfNotes,
 }
 
 /// A range fits the keys and their notes together, without changing the free view.
@@ -441,6 +445,9 @@ pub(crate) struct View {
     color_header: Option<(egui::LayerId, Rect)>,
     color_body: Option<(egui::Id, egui::LayerId, Rect)>,
     color_keys: Vec<(egui::Id, Chord, Pick)>,
+    /// A playlist marker had the focus in the last frame. It keeps its Ctrl+Enter, which selects
+    /// its section, from the time selection's shortcut.
+    pub(crate) marker_focused: bool,
     /// The time axis the roll sits on: its zoom and scroll.
     pub view: TimeView,
     /// Source bar requested by a Playlist clip, consumed when the grid first draws.
@@ -522,6 +529,7 @@ impl Default for View {
             color_header: None,
             color_body: None,
             color_keys: Vec::new(),
+            marker_focused: false,
             view: TimeView { start: at(0), points_per_second: f64::from(POINTS_PER_TICK) / at(1).seconds() },
             open_at: None,
             open_held: false,
@@ -565,11 +573,13 @@ impl Default for View {
 }
 
 impl View {
-    /// Claim the current bindings before Craft dispatches grid, navigation or window commands.
-    /// The pointer may cross the panel edge in the same window batch as the shortcut.
+    /// Claim the current bindings of the colour commands and of the time selection from the notes
+    /// before Craft dispatches grid, navigation or window commands. The pointer may cross the panel
+    /// edge in the same window batch as the shortcut.
     pub(super) fn capture_color_shortcut(&mut self, ctx: &egui::Context, keymap: &Keymap, events: &[egui::Event], enabled: bool) {
         self.color_keys.clear();
         let header = self.color_header.take();
+        let marker_focused = std::mem::take(&mut self.marker_focused);
         let Some((id, layer, body)) = self.color_body.take() else { return };
         if !enabled || ctx.text_edit_focused() || widgets::menu_or_modal_open(ctx) {
             return;
@@ -591,7 +601,10 @@ impl View {
         if !over((layer, body)) && !header.is_some_and(over) {
             return;
         }
-        for (command, pick) in [("note.color", Pick::ChangeColor), ("note.selectColor", Pick::SelectColor)] {
+        for (command, pick) in [("note.color", Pick::ChangeColor), ("note.selectColor", Pick::SelectColor), (TIME_OF_NOTES, Pick::TimeOfNotes)] {
+            if marker_focused && command == TIME_OF_NOTES {
+                continue;
+            }
             if let Some(chord) = keymap.shown_chord(&CommandRef::new(command)) {
                 keys::capture(ctx, id, chord);
                 self.color_keys.push((id, chord, pick));
@@ -734,15 +747,16 @@ fn keyed(pick: Pick, id: &str, label: &'static str, keys: &'static str) -> MenuR
 }
 
 /// Keep the visible and spoken command labels together when a shortcut is rebound.
-fn color_item(pick: Pick, id: &'static str, label: &'static str, command: &str) -> MenuRow<Pick> {
+fn bound_item(pick: Pick, id: &'static str, label: &'static str, command: &str) -> MenuRow<Pick> {
     let keys = prefs::shortcut_of(command);
     if keys.is_empty() { item(pick, id, label) } else { MenuRow::Entry(Entry::new(pick, format!("{label} ({keys})")).key(id)) }
 }
 
 /// The note tools: what a right-click on the roll and the strip's Tools key open, as rows of the
 /// menu they show in. The quick ones work on `grid`; `scale` is the highlighted scale, as its root
-/// and name; the score export leads them where the host has a file picker (`can_export`).
-fn tools_menu(ui: &mut Ui, has_range: bool, grid: u32, scale: Option<(u8, &str)>, can_export: bool) -> Option<Pick> {
+/// and name; the score export leads them where the host has a file picker (`can_export`). The time
+/// edits need a time selection (`has_range`), and fitting it to the notes a selection (`has_notes`).
+fn tools_menu(ui: &mut Ui, (has_range, has_notes): (bool, bool), grid: u32, scale: Option<(u8, &str)>, can_export: bool) -> Option<Pick> {
     let mut pick = None;
     for (id, label, command, params) in [
         ("insertSpace", "Insert space", "pianoRoll.insertSpace", json!({})),
@@ -753,6 +767,11 @@ fn tools_menu(ui: &mut Ui, has_range: bool, grid: u32, scale: Option<(u8, &str)>
             pick = Some(Pick::Time(command, params));
         }
     }
+    let fit = match bound_item(Pick::TimeOfNotes, "timeOfNotes", "Time selection from the selected notes", TIME_OF_NOTES) {
+        MenuRow::Entry(entry) => MenuRow::Entry(entry.enabled(has_notes)),
+        row => row,
+    };
+    pick = menu_rows(ui, &[fit, MenuRow::Entry(Entry::separator())]).or(pick);
     if can_export {
         let score = [item(Pick::ExportMidi, "exportMidi", "Export score as MIDI…"), MenuRow::Entry(Entry::separator())];
         pick = menu_rows(ui, &score).or(pick);
@@ -809,7 +828,7 @@ fn tools_menu(ui: &mut Ui, has_range: bool, grid: u32, scale: Option<(u8, &str)>
         [("mute", "Mute or unmute", "note.mute"), ("slide", "Slide on or off", "note.slide"), ("porta", "Portamento on or off", "note.porta")]
             .map(|(id, label, command)| item(Pick::Run(command, json!({})), id, label)),
     );
-    rows.push(color_item(Pick::ChangeColor, "color", "Change color", "note.color"));
+    rows.push(bound_item(Pick::ChangeColor, "color", "Change color", "note.color"));
     pick = menu_rows(ui, &rows).or(pick);
     let mut moves: Vec<MenuRow<Pick>> = TRANSPOSE
         .iter()
@@ -826,7 +845,7 @@ fn tools_menu(ui: &mut Ui, has_range: bool, grid: u32, scale: Option<(u8, &str)>
         keyed(Pick::Props, "props", "Properties…", "Alt+click a note"),
         MenuRow::Entry(Entry::separator()),
         keyed(Pick::SelectAll, "selectAll", "Select all", "Ctrl+A"),
-        color_item(Pick::SelectColor, "selectColor", "Select by color", "note.selectColor"),
+        bound_item(Pick::SelectColor, "selectColor", "Select by color", "note.selectColor"),
         item(Pick::Stacked, "selectStacked", "Select stacked duplicates"),
         keyed(Pick::Invert, "invertSelection", "Invert selection", "Ctrl+I"),
     ]);
@@ -954,6 +973,8 @@ fn run(app: &mut LoopcraftApp, pick: Pick) {
         }
         Pick::Lane(lane) => app.piano.lane = lane,
         Pick::ExportMidi => export::piano_score(app),
+        // With no note selected, the time selection stays as it is.
+        Pick::TimeOfNotes => drop(app.exec(TIME_OF_NOTES, json!({"channel": channel, "indexes": app.piano.selected}))),
     }
 }
 
@@ -967,12 +988,10 @@ fn zoom(app: &mut LoopcraftApp, whole: bool) {
     let notes = shown(&project, pattern, ch.id).map_or(&[][..], Vec::as_slice);
     // The selection is the notes the tools act on: its span in time, and in keys.
     let picked: Vec<&Note> = app.note_targets().map_or_else(|| notes.iter().collect(), |targets| targets.iter().filter_map(|i| notes.get(*i)).collect());
-    let starts = picked.iter().map(|n| n.start).min();
-    let ends = picked.iter().map(|n| n.start.saturating_add(n.len)).max();
     let (from, to) = match (whole, app.session.view.piano.range.filter(|_| app.piano.selected.is_empty())) {
         (true, _) => (0, project.pattern_len(pattern)),
         (false, Some(range)) => range,
-        (false, None) => (starts.unwrap_or(0), ends.unwrap_or_else(|| project.pattern_len(pattern))),
+        (false, None) => time_of(picked.iter().copied()).unwrap_or_else(|| (0, project.pattern_len(pattern))),
     };
     let span = TimeRange::from_bounds(at(from), at(from.saturating_add(to.saturating_sub(from).max(STEP))));
     let keys = match (whole, picked.iter().map(|n| n.key).min(), picked.iter().map(|n| n.key).max()) {
@@ -1232,6 +1251,7 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
     let mut taken = Taken::default();
     let (on_grid, step, bar) = (app.piano.on_grid, snap_step(app, project.bar_ticks()), project.bar_ticks());
     let can_export = app.host.files().can_pick();
+    let has_notes = !app.piano.selected.is_empty();
     let piano = &mut app.session.view.piano;
     // The row is in the body's instance of the roll's command scope, so the roll's keys act from its controls (L-213).
     roll_commands(cx, on_grid, (step, bar, grid), &mut taken);
@@ -1291,7 +1311,7 @@ fn strip(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
             .focus_mnemonics(true)
             .rows_key(Some("piano.menu".into()))
             .opened_by(&opener.response, Trigger::Press)
-            .show(ui, |ui, _| tools_menu(ui, set.range.is_some(), grid, scale, can_export));
+            .show(ui, |ui, _| tools_menu(ui, (set.range.is_some(), has_notes), grid, scale, can_export));
         picks.extend(shown.inner.flatten());
     });
     match viewed {
@@ -1466,6 +1486,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
     let highlighted = set.highlighted();
     let lane = app.piano.lane;
     let can_export = app.host.files().can_pick();
+    let has_notes = !app.piano.selected.is_empty();
 
     let divisions: Arc<dyn TimeDivisions> = Arc::new(MusicGrid::piano(&project, mode, app.piano.px_per_tick()));
     let mut targets = SnapTargets::new();
@@ -1765,7 +1786,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
             let menu = Menu::context("Note tools", &out.response)
                 .focus_mnemonics(true)
                 .automation_key("piano.menu")
-                .show(ui, |ui, _| tools_menu(ui, set.range.is_some(), grid, menu_scale, can_export));
+                .show(ui, |ui, _| tools_menu(ui, (set.range.is_some(), has_notes), grid, menu_scale, can_export));
             taken.fired.extend(menu.inner.flatten());
         }
         if let Some(ruler) = out.ruler.take() {
@@ -1788,11 +1809,14 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
         applied(app, out, (channel, notes), &set, asked.as_ref(), ghost);
     }
     // A batch makes one colour pick, the last press. An earlier Change color must
-    // not recolour the whole phrase when the batch ends with Select by color.
+    // not recolour the whole phrase when the batch ends with Select by color. Fitting the time
+    // selection changes no note, so each of its presses counts.
     let mut last = None;
     for &(id, chord, ref pick) in &app.piano.color_keys {
         while let Some((_, place)) = keys::take_first_claimed_placed(ui.ctx(), id, &[chord]) {
-            if last.is_none_or(|(previous, _)| place > previous) {
+            if matches!(pick, Pick::TimeOfNotes) {
+                taken.fired.push(Pick::TimeOfNotes);
+            } else if last.is_none_or(|(previous, _)| place > previous) {
                 last = Some((place, pick));
             }
         }
@@ -3143,6 +3167,79 @@ mod tests {
         assert!(hint.contains("No exportable notes") && hint.contains("muted notes (2)") && hint.contains("slide notes (1)"), "{hint}");
         assert_eq!(std::fs::read(&path).unwrap(), saved);
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn the_ruler_selection_fits_the_selected_notes_and_keeps_without_any() {
+        let mut rig = rig();
+        for (start, len, key) in [(24, 120, 60), (72, 24, 64), (300, 24, 62)] {
+            rig.run("note.add", json!({"start": start, "len": len, "key": key}));
+        }
+        rig.h.state_mut().session.view.piano.range = Some((0, 12));
+        rig.frames(2);
+        let zoom = |rig: &Rig| (rig.app().piano.px_per_tick(), rig.app().piano.scroll());
+        let before = zoom(&rig);
+        rig.h.state_mut().piano.selected = vec![0, 1];
+        rig.click("piano.tools");
+        rig.click("piano.menu.timeOfNotes");
+        assert_eq!(rig.app().session.view.piano.range, Some((24, 144)));
+        assert_eq!((rig.app().piano.selected.clone(), zoom(&rig)), (vec![0, 1], before), "the same notes stay selected at the same zoom");
+        // Ctrl+Enter does the same while the pointer is over the roll.
+        let over = cell(&rig, 600, 70);
+        rig.send("ui.move", json!({"x": over.x, "y": over.y}));
+        rig.h.state_mut().piano.selected = vec![1, 2];
+        press(&mut rig, "Enter", &["ctrl"]);
+        assert_eq!(rig.app().session.view.piano.range, Some((72, 324)));
+        // Rebound, the new keys fit and the old ones do not; the menu shows the binding.
+        rig.h.state_mut().piano.selected = vec![0, 1];
+        rig.run("options.shortcut", json!({"command": TIME_OF_NOTES, "shortcut": "Ctrl+Alt+K"}));
+        press(&mut rig, "Enter", &["ctrl"]);
+        assert_eq!(rig.app().session.view.piano.range, Some((72, 324)));
+        press(&mut rig, "K", &["ctrl", "alt"]);
+        assert_eq!(rig.app().session.view.piano.range, Some((24, 144)));
+        rig.click("piano.tools");
+        egui_kittest::kittest::Queryable::get_by_label(&*rig.h, "Time selection from the selected notes (Ctrl+Alt+K)");
+        rig.key("Escape");
+        rig.run("options.shortcut", json!({"command": TIME_OF_NOTES}));
+        // Nothing selected: the time selection stays, and no undo step is made either way.
+        let history = steps(&rig);
+        rig.h.state_mut().piano.selected.clear();
+        rig.h.state_mut().session.view.piano.range = Some((0, 12));
+        rig.send("ui.move", json!({"x": over.x, "y": over.y}));
+        press(&mut rig, "Enter", &["ctrl"]);
+        assert_eq!(rig.app().session.view.piano.range, Some((0, 12)));
+        assert_eq!((steps(&rig), zoom(&rig)), (history, before));
+    }
+
+    #[test]
+    fn a_shared_shortcut_fits_the_ruler_over_the_roll_before_quantizing_the_focused_playlist() {
+        let mut session = Session::default();
+        session.view = View { browser: false, channel_rack: false, mixer: false, playlist: true, piano_roll: true, ..View::default() };
+        session.view.floating.piano_roll = true;
+        let mut rig = Rig::windows(session, 1.0 / 60.0, |app| app);
+        rig.run("note.add", json!({"start": 24, "len": 120, "key": 72}));
+        rig.run("playlist.addClip", json!({"track": 0, "start": 22}));
+        rig.run("playlist.snap", json!({"snap": "step"}));
+        rig.run("options.shortcut", json!({"command": crate::playlist::QUANTIZE, "shortcut": "Shift+Q"}));
+        rig.run("options.shortcut", json!({"command": TIME_OF_NOTES, "shortcut": "Shift+Q"}));
+        rig.send("ui.focus", json!({"id": "playlist.tracks"}));
+        let over = rig.rect("piano").center();
+        rig.send("ui.move", json!({"x": over.x, "y": over.y}));
+        (rig.h.state_mut().piano.selected, rig.h.state_mut().playlist.selected) = (vec![0], vec![0]);
+        let before = rig.app().session.project.clips[0].start;
+        press(&mut rig, "Q", &["shift"]);
+        assert_eq!(rig.app().session.view.piano.range, Some((24, 144)));
+        assert_eq!(rig.app().session.project.clips[0].start, before);
+        assert_eq!(rig.focused().as_deref(), Some("playlist.tracks"));
+
+        // The focused playlist takes the same chord as soon as the pointer leaves the roll.
+        rig.h.state_mut().session.view.piano.range = None;
+        rig.send("ui.move", json!({"x": 1.0, "y": 1.0}));
+        press(&mut rig, "Q", &["shift"]);
+        assert_eq!(rig.app().session.view.piano.range, None);
+        assert_ne!(rig.app().session.project.clips[0].start, before);
+        rig.run("options.shortcut", json!({"command": crate::playlist::QUANTIZE}));
+        rig.run("options.shortcut", json!({"command": TIME_OF_NOTES}));
     }
 }
 

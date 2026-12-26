@@ -54,7 +54,7 @@ pub const SPECTRUM_BINS: usize = analyser::SIZE / 2;
 use realtime::{Live, Scratch};
 pub use sculpt::pitch_moves;
 pub use slicer::{SLICE_KEYS, slices};
-pub use stretch::Stretched;
+pub use stretch::{Reading, Stretched};
 use voice::{Spare, Voice};
 pub use voice::{clip_scatter, crossfade, loop_of};
 
@@ -1702,6 +1702,7 @@ impl Renderer {
         let started = Voice::start(channel, ch, &self.bank, stretched, sr, key, vel, pan, delay, gate, skip_secs, &mut self.spare);
         // Whatever the voice was, the word that it plays a clip was for it alone.
         self.spare.clip = false;
+        self.spare.continued = false;
         let mut v = started?;
         // A closed hat cuts off the open hats of its kit that ring as it starts, in whichever
         // order the two were started.
@@ -2089,7 +2090,7 @@ impl Renderer {
                     // a performance, past the song's end, does not play).
                     let own = if self.performing() { None } else { self.stretched.clip(channel, clip, from - start).map(|(copy, secs)| (copy.clone(), secs)) };
                     // A clip with a stretch of its own plays its own copy, from as far in as the clip is.
-                    let resampled = props.resample && props.stretched() && props.pitch() == 1.0;
+                    let resampled = props.resampled();
                     let stretched = project.channels.get(ch).filter(|_| props.stretched() && !resampled);
                     let copy = stretched.and_then(|c| self.stretched.own(&c.plugin, &self.bank, &props, sane_tempo(project.tempo))).cloned();
                     // A resampled stretched clip changes speed and pitch together; one that is only repitched runs through its sample faster.
@@ -2110,8 +2111,30 @@ impl Renderer {
                     if resampled || repitched || slowed {
                         into *= f64::from(key_ratio(tune));
                     }
+                    let slice = props.marker_slice.unwrap_or_default();
+                    // The frames of the sampler's envelope delay, as the voice counts them.
+                    let amp_delay = channels.get(ch).map_or(0.0, |c| (c.plugin.get(loopcraft_project::sampler::ENV_DELAY) * self.sample_rate) as usize as f64);
+                    let continued = slice.before > 0;
+                    let envelope_frames = (starts_now && continued).then(|| {
+                        let original = start - f64::from(slice.before);
+                        let elapsed = self.tempos.secs(project, start) - self.tempos.secs(project, original);
+                        elapsed * f64::from(self.sample_rate) / f64::from(speed) - original.min(0.0) / tps - amp_delay
+                    });
+                    // An interior cut is the sample boundary nearest its tick: the part before stops on
+                    // the frame the part after starts, and only a continuation skips the delay.
+                    let boundary = |tick: f64| delay(tick + 0.5 * tps);
+                    let onset = if continued && starts_now { boundary(from) } else { delay(from) };
+                    let played_delay = if continued { 0.0 } else { amp_delay };
+                    let gate = if slice.after > 0 {
+                        boundary(end).saturating_sub(onset) as f64 - played_delay
+                    } else if continued {
+                        left + amp_delay
+                    } else {
+                        left
+                    };
                     self.spare.clip = true;
-                    let mut voice = self.spawn(channels, ch, root, 1.0, 0.0, delay(from), left, into, copy.as_ref());
+                    self.spare.continued = continued;
+                    let mut voice = self.spawn(channels, ch, root, 1.0, 0.0, onset, gate, into, copy.as_ref());
                     if let (Some(v), Some((copy, secs))) = (voice.as_deref_mut(), own) {
                         v.play_copy(copy, secs);
                     }
@@ -2121,11 +2144,30 @@ impl Renderer {
                     if let Some(v) = voice.as_deref_mut().filter(|_| starts_now && props.frozen != 0) {
                         v.open();
                     }
+                    // A continuation's envelope stands where the uncut clip's had got to by the cut.
+                    if let (Some(v), Some(frames)) = (voice.as_deref_mut(), envelope_frames) {
+                        v.resume_sample(frames);
+                    }
                     // A plain clip leaves its voice as any note's.
                     if let Some(v) = voice.filter(|_| props != Default::default()) {
-                        let fades = (f64::from(props.fade_in) / tps, f64::from(props.fade_out) / tps, f64::from(props.fade_out_past) / tps);
+                        // A fade the cut left a part runs on through it, in the time its voice was heard
+                        // (a voice that waited out the envelope delay began it that much later); one set on
+                        // the part since starts at its edge. Each is (its frames, those cut away, the lag).
+                        let fade = |own: Tick, cut: loopcraft_project::SliceFade| {
+                            if cut.inherited(own) {
+                                let lag = if cut.delayed { amp_delay } else { 0.0 } - played_delay;
+                                (f64::from(cut.len) / tps, f64::from(cut.trimmed) / tps, lag)
+                            } else {
+                                (f64::from(own) / tps, 0.0, 0.0)
+                            }
+                        };
+                        let ((fade_in, cut_in, lag_in), (fade_out, cut_out, lag_out)) =
+                            (fade(props.fade_in, slice.fade_in), fade(props.fade_out, slice.fade_out));
+                        v.cut_at_gate = slice.after > 0;
+                        let fades = (fade_in, fade_out, f64::from(props.fade_out_past) / tps);
                         let gain = db_to_gain(props.gain.clamp(CLIP_GAIN_DB.0, CLIP_GAIN_DB.1));
-                        v.shape(gain, fades, (props.curve_in, props.curve_out), (from - start) / tps, left, props.reversed);
+                        let (span, trimmed) = (((from - start) / tps, left), (cut_in - lag_in, cut_out + lag_out));
+                        v.shape(gain, fades, (props.curve_in, props.curve_out), span, trimmed, props.reversed);
                     }
                 }
             }
