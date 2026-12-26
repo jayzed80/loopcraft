@@ -179,6 +179,53 @@ fn a_state_file_loaded_where_it_was_saved_brings_its_plugin_settings_back() {
 }
 
 #[test]
+fn a_state_file_from_before_with_the_uid_of_a_running_plugin_brings_its_settings_back() {
+    let dir = folder("older");
+    let mut s = Session::new(project("older", b"kept"));
+    running(&s);
+    let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+    let (channel, mixer) = (path("synth.loopchan"), path("verb.loopmix"));
+    run(&mut s, "channel.saveState", json!({"channel": 0, "path": channel}));
+    run(&mut s, "mixer.saveState", json!({"insert": 0, "path": mixer}));
+    // Files written before kept the uid the plugin had in its project.
+    let mut uids = s.project.hosted().map(|h| h.uid);
+    for (file, plugin) in [(&channel, "/plugin/hosted"), (&mixer, "/effects/0/plugin/hosted")] {
+        let mut state: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+        state.pointer_mut(plugin).unwrap()["uid"] = json!(uids.next().unwrap());
+        std::fs::write(file, serde_json::to_vec(&state).unwrap()).unwrap();
+    }
+    drop(uids);
+    turn(&s, b"turned");
+    run(&mut s, "mixer.loadState", json!({"insert": 0, "path": mixer}));
+    assert_eq!(heard(&s), [b"turned".to_vec(), b"kept".to_vec()], "the effect's, and the channel plays on");
+    run(&mut s, "channel.loadState", json!({"channel": 0, "path": channel}));
+    assert_eq!(heard(&s), both(b"kept"));
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_save_that_fails_leaves_the_project_and_the_running_plugins_as_they_were() {
+    let dir = folder("blocked");
+    let mut s = Session::new(project("blocked", b"kept"));
+    run(&mut s, "transport.tempo", json!({"bpm": 99}));
+    let before = running(&s);
+    turn(&s, b"turned");
+    let (unsaved, history) = (s.project.clone(), s.history());
+    // A folder has the file's name.
+    let path = dir.join("song.loopproj");
+    std::fs::create_dir_all(&path).unwrap();
+    for id in ["file.save", "file.saveAs"] {
+        assert!(s.execute(id, &json!({"path": path.to_str().unwrap()})).is_err(), "{id}");
+        assert!(Arc::ptr_eq(&s.project, &unsaved), "{id} leaves the project untouched");
+        assert!(s.dirty && s.path.is_none() && s.history() == history, "{id} leaves it unsaved, with its history");
+    }
+    let now = running(&s);
+    assert!(now.len() == 2 && now.iter().zip(&before).all(|(now, before)| Arc::ptr_eq(now, before)), "the plugins play on");
+    assert_eq!(heard(&s), both(b"turned"), "as they were turned");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn undoing_a_delete_brings_back_the_plugin_settings_as_they_were_turned() {
     folder("delete");
     let mut s = Session::new(project("delete", b"kept"));

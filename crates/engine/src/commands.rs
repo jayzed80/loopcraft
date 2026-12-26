@@ -571,20 +571,24 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
     if std::path::Path::new(&path).extension().is_none() {
         path = format!("{path}.{PROJECT_EXTENSION}");
     }
-    let json = project_bytes(s)?;
+    let (project, json) = project_bytes(s)?;
     // The file this save replaces is kept as a backup first.
     let out = crate::workspace::back_up(&path);
     // Atomic: a failed save never truncates the previous file.
     craft_atomic::atomic_write(std::path::Path::new(&path), &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    Ok(finish_save(s, path, out))
+    Ok(finish_save(s, project, path, out))
 }
 
-fn project_bytes(s: &mut Session) -> Result<Vec<u8>> {
-    crate::hosting::store_states(s);
-    serde_json::to_vec_pretty(&*s.project).map_err(|e| Error::Io(e.to_string()))
+/// The project to save, with the settings its installed plugins have now, and its file. The open
+/// project takes those settings in [`finish_save`]: a save that fails leaves it untouched.
+fn project_bytes(s: &Session) -> Result<(std::sync::Arc<Project>, Vec<u8>)> {
+    let project = crate::hosting::stored(s);
+    let json = serde_json::to_vec_pretty(&*project).map_err(|e| Error::Io(e.to_string()))?;
+    Ok((project, json))
 }
 
-fn finish_save(s: &mut Session, path: String, mut out: Value) -> Value {
+fn finish_save(s: &mut Session, project: std::sync::Arc<Project>, path: String, mut out: Value) -> Value {
+    s.project = project;
     s.path = Some(path.clone());
     s.dirty = false;
     s.clear_autosave();
@@ -1363,11 +1367,11 @@ fn file_save_new_version(s: &mut Session, _: &Value) -> Result<Value> {
         _ => (stem, 1),
     };
     // A new version takes the next free number and never writes over another version.
-    let json = project_bytes(s)?;
+    let (project, json) = project_bytes(s)?;
     for n in (version..u32::MAX).map(|n| n + 1) {
         let next = path.with_file_name(format!("{base}_{n}.{ext}"));
         match craft_atomic::write_new(&next, &json) {
-            Ok(()) => return Ok(finish_save(s, next.to_string_lossy().into_owned(), json!({"backup": null}))),
+            Ok(()) => return Ok(finish_save(s, project, next.to_string_lossy().into_owned(), json!({"backup": null}))),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(Error::Io(format!("{}: {e}", next.display()))),
         }

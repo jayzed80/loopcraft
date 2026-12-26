@@ -247,17 +247,21 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"insert": insert, "slot": effects.len() - 1, "uid": uid}))
 }
 
-/// Writes the state each loaded copy has now into the project, so that what is written to disk
-/// is what is heard. No undo step: the plugins' own editors changed it, not a command.
-pub(crate) fn store_states(s: &mut Session) {
+/// The project with the state each loaded copy has now, so that what is written to disk is what is
+/// heard.
+pub(crate) fn stored(s: &Session) -> Arc<Project> {
     if s.project.hosted().next().is_none() {
-        return;
+        return s.project.clone();
     }
     let hosts = s.with_renderer(|r| r.hosts());
     let mut project = (*s.project).clone();
-    if hosts.store(&mut project) > 0 {
-        s.project = Arc::new(project);
-    }
+    if hosts.store(&mut project) > 0 { Arc::new(project) } else { s.project.clone() }
+}
+
+/// Keeps in the open project what [`stored`] reads. No undo step: the plugins' own editors changed
+/// it, not a command.
+pub(crate) fn store_states(s: &mut Session) {
+    s.project = stored(s);
 }
 
 /// Makes `plugin`, a clone of one of the project's, a copy with the settings that one has now: an
