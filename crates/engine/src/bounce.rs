@@ -603,22 +603,27 @@ fn templates_dir() -> Option<PathBuf> {
     Some(autosave::data_dir()?.join("templates"))
 }
 
-/// The names of the user's templates.
+/// The names of the user's templates (none where their folder cannot be read).
 pub fn templates() -> Vec<String> {
-    let mut names: Vec<String> = templates_dir()
-        .and_then(|dir| std::fs::read_dir(dir).ok())
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            (path.extension().and_then(|e| e.to_str()) == Some(PROJECT_EXTENSION))
-                .then(|| path.file_stem().and_then(|n| n.to_str()).map(str::to_string))
-                .flatten()
-        })
-        .collect();
+    listed_templates().unwrap_or_default()
+}
+
+/// [`templates`], or why their folder cannot be listed. One that is not there yet holds none.
+fn listed_templates() -> std::io::Result<Vec<String>> {
+    let Some(dir) = templates_dir() else { return Ok(Vec::new()) };
+    let entries = match std::fs::read_dir(dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        entries => entries?,
+    };
+    let mut names = Vec::new();
+    for entry in entries {
+        let path = entry?.path();
+        if path.extension().and_then(|e| e.to_str()) == Some(PROJECT_EXTENSION) {
+            names.extend(path.file_stem().and_then(|n| n.to_str()).map(str::to_string));
+        }
+    }
     names.sort_by_key(|n| n.to_lowercase());
-    names
+    Ok(names)
 }
 
 /// The user template whose file is named exactly `stem` (one of [`templates`]), unlike
@@ -638,7 +643,11 @@ pub fn template(name: &str) -> Option<Project> {
 /// name is made by [`safe_name`], and one spelled otherwise is the same file where case is ignored.
 /// A file [`templates`] does not list (`Mixing.LOOPPROJ`, say) counts too where it is that file.
 pub fn template_taken(name: &str) -> Option<String> {
-    let (name, own) = (safe_name(name), templates());
+    taken_among(&templates(), safe_name(name))
+}
+
+/// [`template_taken`] for the file name `name`, with `own` the templates listed.
+fn taken_among(own: &[String], name: String) -> Option<String> {
     // Its own spelling first: a folder that tells case apart can hold both.
     own.iter().find(|own| **own == name).or_else(|| own.iter().find(|own| own.to_lowercase() == name.to_lowercase())).cloned().or_else(|| {
         let there = templates_dir()?.join(format!("{name}.{PROJECT_EXTENSION}")).exists();
@@ -648,7 +657,13 @@ pub fn template_taken(name: &str) -> Option<String> {
 
 fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     let name = safe_name(text(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| Error::BadParam("'name' is required".into()))?);
-    let (taken, replace) = (template_taken(&name), flag(p, "replace")?.unwrap_or(false));
+    let replace = flag(p, "replace")?.unwrap_or(false);
+    let own = match listed_templates() {
+        // Not known which names are in use: only what may be replaced is written.
+        Err(e) if !replace => return Err(Error::Io(format!("cannot tell whether you already have a template called '{name}': {e}"))),
+        own => own.unwrap_or_default(),
+    };
+    let taken = taken_among(&own, name.clone());
     let refused = |own: &str| Error::BadParam(format!("you already have a template called '{own}': pass \"replace\": true to replace it"));
     if let Some(own) = &taken
         && !replace
@@ -1167,6 +1182,9 @@ mod tests {
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
         let (listed, taken) = (templates(), template_taken("Unlisted"));
         let refused = s.execute("file.saveAsTemplate", &json!({"name": "Unlisted"}));
+        // One spelled otherwise is another file here, but the same template.
+        let other = s.execute("file.saveAsTemplate", &json!({"name": "unlisted"}));
+        let made = dir.join(format!("unlisted.{PROJECT_EXTENSION}")).exists();
         let kept = std::fs::read(&file).unwrap();
         let replaced = s.execute("file.saveAsTemplate", &json!({"name": "Unlisted", "replace": true}));
         std::fs::set_permissions(&dir, mode).unwrap();
@@ -1175,7 +1193,10 @@ mod tests {
             return; // Run as root: the folder lists all the same.
         }
         assert_eq!(taken.as_deref(), Some("Unlisted"));
-        assert!(matches!(refused, Err(Error::BadParam(_))), "{refused:?}");
+        for refused in [refused, other] {
+            assert!(matches!(&refused, Err(Error::Io(why)) if why.contains("cannot tell")), "{refused:?}");
+        }
+        assert!(!made, "nothing is written beside it");
         assert_eq!(kept, b"mine");
         assert_eq!(replaced.unwrap()["replaced"], true);
     }
