@@ -758,6 +758,9 @@ fn handle(app: &mut LoopcraftApp, clip: usize, edit: &EditEvent<ClipHandleEdit>)
         }
         app.clip_command("playlist.clipProps", params);
     }
+    if matches!(edit, EditEvent::Commit { .. } | EditEvent::Cancel { .. }) {
+        app.playlist.fade_drag = None;
+    }
 }
 
 /// A double click on clip `clip`: a pattern opens in its editor ([`super::open_pattern`]); a sound
@@ -1343,7 +1346,9 @@ mod reversed_tests {
         // (Past the lane's edge the playlist scrolls along: back is as far from the clip's end as before.)
         let back = handle.x + rig.rect(&format!("playlist.clip.{part}")).right() - right;
         rig.send("ui.move", json!({"x": back, "y": handle.y}));
+        assert!(rig.app().playlist.fade_drag.is_some());
         rig.send("ui.pointer_up", json!({"x": back, "y": handle.y}));
+        assert!(rig.app().playlist.fade_drag.is_none(), "let go with the drag");
         // (It scrolls by a part of a tick too, so the length can come back a tick off.)
         let audio = rig.app().session.project.clips[part].audio;
         assert!(audio.fade_out.abs_diff(before.audio.fade_out) <= 1, "{audio:?}");
