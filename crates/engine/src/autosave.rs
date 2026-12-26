@@ -153,7 +153,7 @@ impl Session {
         // A named project also keeps each changed copy among its backups, stamped with the time it
         // is written there. From the bytes in hand: another session may replace the shared file.
         if let Some(project) = &self.path
-            && let Err(e) = crate::workspace::keep_backup(project, None, |part| std::fs::write(part, &json))
+            && let Err(e) = crate::workspace::keep_backup(project, |part| std::fs::write(part, &json))
         {
             // Any revision but this one: the next interval tries again, and a save still clears the copy.
             self.autosaved = Some(self.revision.wrapping_sub(1));

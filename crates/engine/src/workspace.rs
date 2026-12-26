@@ -317,11 +317,29 @@ fn written(path: &Path) -> u64 {
     print(path).map_or(0, |(_, secs, _)| secs)
 }
 
-/// Keeps a version of the project file at `path` in the backup folder, and drops that file's oldest
-/// backups beyond the number kept. `write` puts the version in the file it is given; `saved` is
-/// when the version was written (seconds since 1970), or `None` for the time of this write. Saves
-/// keep the file they replace; autosave keeps what it wrote of a project that has a file.
-pub(crate) fn keep_backup(path: &str, saved: Option<u64>, write: impl FnOnce(&Path) -> std::io::Result<()>) -> std::result::Result<Option<String>, String> {
+/// Keeps what autosave wrote of the project file at `path` in the backup folder, and drops that
+/// file's oldest backups beyond the number kept. `write` puts the version in the file it is given.
+pub(crate) fn keep_backup(path: &str, write: impl FnOnce(&Path) -> std::io::Result<()>) -> std::result::Result<(), String> {
+    make_backup(path, None, write)?.map_or(Ok(()), |name| drop_old_backups(path, &name))
+}
+
+/// The backups in `dir` that LoopCraft made. What is gone, or no longer as it was made, is not
+/// LoopCraft's to remove.
+fn made_in(dir: &Path) -> Vec<Made> {
+    let mut made: Vec<Made> = crate::read_file(dir.join(MADE)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    made.retain(|m| is_backup_name(&m.name) && print(&dir.join(&m.name)) == Some(m.print));
+    made
+}
+
+fn list_made(dir: &Path, made: &[Made]) -> std::result::Result<(), String> {
+    let json = serde_json::to_vec(made).map_err(|e| e.to_string())?;
+    craft_atomic::atomic_write(&dir.join(MADE), &json).map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+/// Puts a version of the project file at `path` in the backup folder, and returns its name (`None`
+/// when none are kept); no other backup goes. `write` puts the version in the file it is given;
+/// `saved` is when the version was written (seconds since 1970), or `None` for the time of this write.
+fn make_backup(path: &str, saved: Option<u64>, write: impl FnOnce(&Path) -> std::io::Result<()>) -> std::result::Result<Option<String>, String> {
     let keep = prefs::with(|p| p.workspace.backups_keep) as usize;
     if keep == 0 {
         return Ok(None);
@@ -351,23 +369,27 @@ pub(crate) fn keep_backup(path: &str, saved: Option<u64>, write: impl FnOnce(&Pa
 
     // shortcut: two processes making backups at the same instant can lose one's entry (that backup
     // is then never removed); a lock file would close that.
-    let list = dir.join(MADE);
-    let mut made: Vec<Made> = crate::read_file(&list).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-    // What is gone, or no longer as it was made, is not LoopCraft's to remove.
-    made.retain(|m| is_backup_name(&m.name) && print(&dir.join(&m.name)) == Some(m.print));
-    let id = identity(path);
+    let mut made = made_in(&dir);
     let made_now = print(&dir.join(&name)).ok_or_else(|| format!("{name} went missing"))?;
-    made.push(Made { project: id.clone(), name: name.clone(), print: made_now });
-    // The one just made always stays, though a save stamps it with the older time of the version it
-    // replaces: the oldest of the others go.
+    made.push(Made { project: identity(path), name: name.clone(), print: made_now });
+    list_made(&dir, &made)?;
+    Ok(Some(name))
+}
+
+/// Drops the oldest backups of the project file at `path` beyond the number kept. The one just
+/// made, `name`, always stays, though a save stamps it with the older time of the version it
+/// replaces: the oldest of the others go.
+fn drop_old_backups(path: &str, name: &str) -> std::result::Result<(), String> {
+    let keep = prefs::with(|p| p.workspace.backups_keep) as usize;
+    let dir = backup_folder().ok_or("no user data folder to keep backups in")?;
+    let id = identity(path);
+    let mut made = made_in(&dir);
     let mut ours: Vec<Backup> = made.iter().filter(|m| m.project == id && m.name != name).filter_map(|m| parse(&m.name)).collect();
     ours.sort_by(newest_first);
-    let old: BTreeSet<String> = ours.into_iter().skip(keep - 1).map(|b| b.name).collect();
+    let old: BTreeSet<String> = ours.into_iter().skip(keep.saturating_sub(1)).map(|b| b.name).collect();
     // One that will not go stays listed for another round.
     made.retain(|m| !old.contains(&m.name) || std::fs::remove_file(dir.join(&m.name)).is_err());
-    let json = serde_json::to_vec(&made).map_err(|e| e.to_string())?;
-    craft_atomic::atomic_write(&list, &json).map_err(io)?;
-    Ok(Some(name))
+    list_made(&dir, &made)
 }
 
 /// Gives the written `part` its backup name: `<project> <stamp>`, numbered after every version of
@@ -390,16 +412,32 @@ fn publish(dir: &Path, project: &str, part: &Path, saved: Option<u64>) -> std::i
     Err(std::io::Error::other("too many backups in one second"))
 }
 
-/// What `file.save` reports of the backup it made of the file it replaces: its name (none for a
-/// first save), or why there is none. A backup that fails is a warning, never a failed save.
-pub(crate) fn back_up(path: &str) -> Value {
+/// Writes `json` as the project file at `path`, once the file it replaces is kept as a backup, and
+/// returns what `file.save` reports of that backup: its name (none for a first save), or why there
+/// is none. A backup that fails is a warning, never a failed save. Older backups go only once the
+/// file is written: a save that fails leaves the backups as they were.
+pub(crate) fn write_project(path: &str, json: &[u8]) -> std::io::Result<Value> {
     let file = Path::new(path);
     // A first save replaces nothing. The file is copied as it stands, never read whole.
-    let kept = if file.is_file() { keep_backup(path, Some(written(file)), |part| std::fs::copy(file, part).map(drop)) } else { Ok(None) };
-    match kept {
-        Ok(name) => json!({"backup": name}),
-        Err(e) => json!({"backup": null, "warning": format!("no backup: {e}")}),
+    let kept = if file.is_file() { make_backup(path, Some(written(file)), |part| std::fs::copy(file, part).map(drop)) } else { Ok(None) };
+    // Atomic: a failed save never truncates the previous file.
+    if let Err(e) = craft_atomic::atomic_write(file, json) {
+        // The version just kept is still the project file.
+        if let (Ok(Some(name)), Some(dir)) = (&kept, backup_folder()) {
+            let mut made = made_in(&dir);
+            made.retain(|m| m.name != *name || std::fs::remove_file(dir.join(name)).is_err());
+            let _ = list_made(&dir, &made);
+        }
+        return Err(e);
     }
+    Ok(match kept {
+        Ok(Some(name)) => match drop_old_backups(path, &name) {
+            Ok(()) => json!({"backup": name}),
+            Err(e) => json!({"backup": name, "warning": format!("older backups were not removed: {e}")}),
+        },
+        Ok(None) => json!({"backup": null}),
+        Err(e) => json!({"backup": null, "warning": format!("no backup: {e}")}),
+    })
 }
 
 fn restore(s: &mut Session, p: &Value) -> Result<Value> {
@@ -899,6 +937,38 @@ pub(crate) mod tests {
         }
     }
 
+    /// A save that cannot write the project file leaves the backups as they were: the newer copies
+    /// autosave kept are not given up for a version that is still on disk.
+    #[cfg(unix)]
+    fn failed_save_leaves_the_backups(s: &mut Session) {
+        use std::os::unix::fs::PermissionsExt;
+        let folder = data_folder().unwrap().join("no-write");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("failed-save-test.loopproj");
+        let mode = |mode| std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).unwrap();
+        let mine = || backups().into_iter().filter(|b| b.project == "failed-save-test").map(|b| b.name).collect::<Vec<_>>();
+        run(s, "options.set", json!({"backups_keep": 1}));
+        run(s, "transport.tempo", json!({"bpm": 90}));
+        run(s, "file.save", json!({"path": file.to_str().unwrap()}));
+        run(s, "transport.tempo", json!({"bpm": 100}));
+        assert!(s.autosave().unwrap());
+        let before = mine();
+        assert_eq!(before.len(), 1);
+
+        mode(0o555);
+        // Root writes there all the same.
+        let blocked = std::fs::write(folder.join("probe"), "").is_err();
+        if blocked {
+            assert!(matches!(s.execute("file.save", &json!({})), Err(Error::Io(_))));
+            assert_eq!(mine(), before, "the autosaved version is still there, and the file's own copy is not");
+        }
+        mode(0o755);
+        let name = run(s, "file.save", json!({}))["backup"].as_str().unwrap().to_string();
+        assert_eq!(mine(), std::slice::from_ref(&name), "a save that works keeps the version it replaces in its place");
+        std::fs::remove_file(backup_folder().unwrap().join(name)).unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
     /// Run from the one test of the preferences (`prefs`): they are process-global state, and
     /// everything here reads or changes them.
     pub(crate) fn preferences(s: &mut Session) {
@@ -909,5 +979,7 @@ pub(crate) mod tests {
         groups();
         backed_up(s);
         save_keeps_the_version_it_replaces(s);
+        #[cfg(unix)]
+        failed_save_leaves_the_backups(s);
     }
 }

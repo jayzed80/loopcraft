@@ -572,10 +572,7 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
         path = format!("{path}.{PROJECT_EXTENSION}");
     }
     let json = project_bytes(s)?;
-    // The file this save replaces is kept as a backup first.
-    let out = crate::workspace::back_up(&path);
-    // Atomic: a failed save never truncates the previous file.
-    craft_atomic::atomic_write(std::path::Path::new(&path), &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let out = crate::workspace::write_project(&path, &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     Ok(finish_save(s, path, out))
 }
 
