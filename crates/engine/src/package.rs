@@ -552,7 +552,7 @@ pub(crate) fn open_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> 
     let bytes = read_package(Path::new(path), limit).map_err(|e| io(&e))?;
     let mut archive = zip::open_validated(&bytes).map_err(|e| io(&e))?;
     let json = archive.read(PROJECT_ENTRY).map_err(|e| io(&e))?.ok_or_else(|| io(&format_args!("not a LoopCraft package (no {PROJECT_ENTRY} inside)")))?;
-    let mut project: Project = serde_json::from_slice(&json).map_err(|e| io(&format_args!("the packaged project is damaged: {e}")))?;
+    let mut project = Project::from_json(&json).map_err(|e| io(&format_args!("the packaged project is damaged: {e}")))?;
     drop(json);
     let stem = Path::new(path).file_stem().and_then(|n| n.to_str()).unwrap_or("package");
     let mut unpack: Option<Unpack> = None;

@@ -619,12 +619,12 @@ pub fn templates() -> Vec<String> {
 pub fn own_template(stem: &str) -> Option<Project> {
     // Only a name the folder lists: no other path is read.
     let listed = templates().into_iter().find(|name| name == stem)?;
-    serde_json::from_slice(&crate::read_file(templates_dir()?.join(format!("{listed}.{PROJECT_EXTENSION}"))).ok()?).ok()
+    Project::from_json(&crate::read_file(templates_dir()?.join(format!("{listed}.{PROJECT_EXTENSION}"))).ok()?).ok()
 }
 
 /// A user template by name, if there is one.
 pub fn template(name: &str) -> Option<Project> {
-    serde_json::from_slice(&crate::read_file(templates_dir()?.join(format!("{}.{PROJECT_EXTENSION}", safe_name(name)))).ok()?).ok()
+    Project::from_json(&crate::read_file(templates_dir()?.join(format!("{}.{PROJECT_EXTENSION}", safe_name(name)))).ok()?).ok()
 }
 
 fn save_template(s: &mut Session, p: &Value) -> Result<Value> {

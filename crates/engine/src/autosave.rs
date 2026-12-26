@@ -72,7 +72,7 @@ fn is_copy(file: &str) -> bool {
 }
 
 fn read(path: &Path) -> Option<Project> {
-    serde_json::from_slice(&crate::read_file(path).ok()?).ok()
+    Project::from_json(&crate::read_file(path).ok()?).ok()
 }
 
 /// The newest recovery copy that can be read.
@@ -212,6 +212,13 @@ mod tests {
 
         std::fs::write(dir.join("autosave.loopproj"), b"{ damaged").unwrap();
         assert!(recovery().is_none(), "a damaged copy is ignored, not fatal");
+        // A copy a newer LoopCraft left, with an instrument this one does not know, is still offered.
+        let mut newer = serde_json::to_value(Project::default()).unwrap();
+        newer["version"] = json!(loopcraft_project::VERSION + 1);
+        newer["channels"][0]["plugin"]["kind"] = json!("future-synth");
+        newer["tempo"] = json!(95.0);
+        std::fs::write(dir.join("autosave.loopproj"), serde_json::to_vec(&newer).unwrap()).unwrap();
+        assert_eq!(recovery().map(|project| project.tempo), Some(95.0), "the copy of a newer version is offered");
         std::fs::remove_file(dir.join("autosave.loopproj")).unwrap();
         std::fs::remove_file(saved.with_extension("loopproj")).unwrap();
     }

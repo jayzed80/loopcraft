@@ -550,8 +550,14 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
         return crate::package::open_zip(s, p, crate::package::MAX_PACKAGE_BYTES);
     }
     let bytes = crate::read_file(path).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    let project: Project = serde_json::from_slice(&bytes).map_err(|e| Error::Io(format!("{path} is not a LoopCraft project: {e}")))?;
-    let warnings = s.replace_project(project, Some(path.to_string()));
+    let project = Project::from_json(&bytes).map_err(|e| Error::Io(format!("{path} is not a LoopCraft project: {e}")))?;
+    // Saving over a newer file would lose what this version left out of it: it opens untitled, so
+    // a save asks where to.
+    let newer = project.version > loopcraft_project::VERSION;
+    let mut warnings = s.replace_project(project, (!newer).then(|| path.to_string()));
+    if newer {
+        warnings.push("it opens untitled, so that saving does not replace the newer file".into());
+    }
     prefs::remember(s, path);
     Ok(json!({"warnings": warnings}))
 }
@@ -1854,6 +1860,34 @@ fn automation_favorite(s: &mut Session, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A project written by a newer LoopCraft that uses an instrument this version does not know
+    /// still opens (sanitise's "what this one does not know was left out"), rather than not at all.
+    #[test]
+    fn a_newer_project_with_an_unknown_instrument_still_opens() {
+        let mut s = Session::default();
+        s.execute("channel.step", &json!({"channel": 0, "step": 4})).unwrap();
+        let mut doc = serde_json::to_value(&*s.project).unwrap();
+        doc["version"] = json!(loopcraft_project::VERSION + 1);
+        let channels = doc["channels"].as_array_mut().unwrap();
+        let last = channels.len() - 1;
+        channels[last]["plugin"]["kind"] = json!("future-synth");
+        let dir = std::env::temp_dir().join(format!("loopcraft-newer-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("from-a-newer-version.loopproj");
+        std::fs::write(&path, serde_json::to_vec_pretty(&doc).unwrap()).unwrap();
+
+        let mut opened = Session::default();
+        let out = opened.execute("file.open", &json!({"path": path}));
+        std::fs::remove_dir_all(&dir).unwrap();
+        let out = out.unwrap_or_else(|e| panic!("the whole project is refused: {e}"));
+        assert!(out["warnings"].to_string().contains("newer LoopCraft"), "{out}");
+        assert_eq!(opened.project.patterns[0].notes, s.project.patterns[0].notes, "the notes the user wrote are there");
+        assert!(opened.project.channels.len() < s.project.channels.len(), "only the unknown instrument is left out");
+        // Saving does not silently replace the newer file with what is left of it.
+        assert_eq!(opened.path, None);
+        assert!(opened.execute("file.save", &json!({})).is_err(), "a save asks where to");
+    }
 
     /// The playlist's Lengthen and Shorten keys: one command changes every taken clip's length, a
     /// shortening stops at a cell (or at a clip already shorter than one), and the press is one

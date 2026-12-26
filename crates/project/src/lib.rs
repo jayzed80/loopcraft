@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 mod bars;
 mod curve;
 pub mod hosted;
+mod newer;
 pub mod perform;
 mod plugins;
 mod sanitise;

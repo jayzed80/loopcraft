@@ -311,6 +311,12 @@ const HOSTILE: &[(&str, &str, Result<&[&str], ()>)] = &[
     ("a tick past 32 bits", r#"{"clips": [{"track": 0, "start": 99999999999, "len": 96, "source": {"type": "pattern", "index": 0}}]}"#, Err(())),
     ("the same key twice", r#"{"tempo": 100, "tempo": 200}"#, Err(())),
     ("an instrument of a later version", r#"{"channels": [{"id": 1, "plugin": {"kind": "quantum-harp"}}]}"#, Err(())),
+    (
+        "an instrument of a later version in a file of one",
+        r#"{"version": 999, "channels": [{"id": 1, "plugin": {"kind": "quantum-harp"}}, {"id": 2}],
+            "clips": [{"track": 0, "start": 0, "len": 96, "source": {"type": "audio", "channel": 1}}]}"#,
+        Ok(&["newer LoopCraft", "opens untitled"]),
+    ),
     ("a file from before versions", r#"{"tempo": 90, "channels": [{"id": 1, "name": "Old"}]}"#, Ok(&[])),
     ("a later version", r#"{"version": 999, "tempo": 100, "holograms": [{"depth": 3}], "channels": [{"id": 1, "aura": "blue"}]}"#, Ok(&["newer LoopCraft"])),
     (
