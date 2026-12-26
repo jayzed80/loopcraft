@@ -636,19 +636,24 @@ pub fn template(name: &str) -> Option<Project> {
 
 /// The user's template that saving under `name` would replace, as its file is spelled: the file
 /// name is made by [`safe_name`], and one spelled otherwise is the same file where case is ignored.
+/// A file [`templates`] does not list (`Mixing.LOOPPROJ`, say) counts too where it is that file.
 pub fn template_taken(name: &str) -> Option<String> {
     let (name, own) = (safe_name(name), templates());
     // Its own spelling first: a folder that tells case apart can hold both.
-    own.iter().find(|own| **own == name).or_else(|| own.iter().find(|own| own.to_lowercase() == name.to_lowercase())).cloned()
+    own.iter().find(|own| **own == name).or_else(|| own.iter().find(|own| own.to_lowercase() == name.to_lowercase())).cloned().or_else(|| {
+        let there = templates_dir()?.join(format!("{name}.{PROJECT_EXTENSION}")).exists();
+        there.then_some(name)
+    })
 }
 
 fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     let name = safe_name(text(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| Error::BadParam("'name' is required".into()))?);
-    let taken = template_taken(&name);
+    let (taken, replace) = (template_taken(&name), flag(p, "replace")?.unwrap_or(false));
+    let refused = |own: &str| Error::BadParam(format!("you already have a template called '{own}': pass \"replace\": true to replace it"));
     if let Some(own) = &taken
-        && !flag(p, "replace")?.unwrap_or(false)
+        && !replace
     {
-        return Err(Error::BadParam(format!("you already have a template called '{own}': pass \"replace\": true to replace it")));
+        return Err(refused(own));
     }
     // The one replaced keeps its file, and its spelling.
     let replaced = taken.is_some();
@@ -662,7 +667,13 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     let mut project = (*s.project).clone();
     s.with_renderer(|r| r.hosts()).store(&mut project);
     // Atomic: a failed save never truncates the template that was there.
-    craft_atomic::atomic_write(&file, &serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?).map_err(io)?;
+    let bytes = serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?;
+    if replace {
+        craft_atomic::atomic_write(&file, &bytes).map_err(io)?;
+    } else {
+        // Not asked to replace: it never writes over a file, not even one that came just now.
+        craft_atomic::write_new(&file, &bytes).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { refused(&name) } else { io(e) })?;
+    }
     Ok(json!({"template": name, "replaced": replaced}))
 }
 
@@ -1120,6 +1131,53 @@ mod tests {
         s.execute("view.arrange", &json!({})).unwrap();
         assert!(s.view.mixer && s.view.playlist && s.view.floating == crate::views::Floating::default());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `Mixing.LOOPPROJ` is not listed, but is the file `Mixing.loopproj` names where case is
+    /// ignored: it is refused there, and left alone where it is another file.
+    #[test]
+    fn a_template_file_with_its_extension_in_capitals_is_not_written_over() {
+        let mut s = Session::default();
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let capitals = dir.join(format!("Capitals.{}", PROJECT_EXTENSION.to_uppercase()));
+        std::fs::write(&capitals, b"mine").unwrap();
+        let same_file = dir.join(format!("Capitals.{PROJECT_EXTENSION}")).exists();
+        let saved = s.execute("file.saveAsTemplate", &json!({"name": "Capitals"}));
+        assert_eq!(saved.is_err(), same_file, "{saved:?}");
+        assert_eq!(std::fs::read(&capitals).unwrap(), b"mine");
+        for name in templates().into_iter().filter(|name| name == "Capitals") {
+            std::fs::remove_file(dir.join(format!("{name}.{PROJECT_EXTENSION}"))).unwrap();
+        }
+        let _ = std::fs::remove_file(&capitals);
+    }
+
+    /// A file the folder's listing does not show is not written over either.
+    #[cfg(unix)]
+    #[test]
+    fn a_template_file_that_is_not_listed_is_refused_unless_replace_is_given() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut s = Session::default();
+        let dir = templates_dir().unwrap();
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(format!("Unlisted.{PROJECT_EXTENSION}"));
+        std::fs::write(&file, b"mine").unwrap();
+        // The folder can be written to but not listed.
+        let mode = std::fs::metadata(&dir).unwrap().permissions();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let (listed, taken) = (templates(), template_taken("Unlisted"));
+        let refused = s.execute("file.saveAsTemplate", &json!({"name": "Unlisted"}));
+        let kept = std::fs::read(&file).unwrap();
+        let replaced = s.execute("file.saveAsTemplate", &json!({"name": "Unlisted", "replace": true}));
+        std::fs::set_permissions(&dir, mode).unwrap();
+        let _ = std::fs::remove_file(&file);
+        if !listed.is_empty() {
+            return; // Run as root: the folder lists all the same.
+        }
+        assert_eq!(taken.as_deref(), Some("Unlisted"));
+        assert!(matches!(refused, Err(Error::BadParam(_))), "{refused:?}");
+        assert_eq!(kept, b"mine");
+        assert_eq!(replaced.unwrap()["replaced"], true);
     }
 
     #[test]

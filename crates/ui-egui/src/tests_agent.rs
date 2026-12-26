@@ -897,6 +897,13 @@ fn the_template_replace_asks_about_is_the_one_named_and_the_project_is_the_one_a
     rig.click("confirm.replace");
     assert_eq!((bounce::templates(), tempo("a_b")), (vec!["a_b".to_string()], Some(140.0)), "{}", rig.app().status);
     assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
+
+    // The only one went while it asked: Replace makes no new one.
+    ask(&mut rig, "a_b");
+    std::fs::remove_file(&other).unwrap();
+    rig.click("confirm.replace");
+    assert!(bounce::templates().is_empty(), "{:?}: {}", bounce::templates(), rig.app().status);
+    assert!(rig.app().status.contains("not saved"), "{}", rig.app().status);
     let _ = std::fs::remove_dir_all(dir);
 }
 
