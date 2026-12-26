@@ -52,9 +52,14 @@ const NEAR: f64 = 1.007_246;
 /// waveform, one column a point.
 pub(crate) fn peak_columns(buf: &AudioBuffer, columns: usize) -> Vec<(f32, f32)> {
     let samples = buf.channels.first().map_or(&[][..], Vec::as_slice);
-    let per = (samples.len() / columns.max(1)).max(1);
+    if samples.is_empty() {
+        return Vec::new();
+    }
+    let columns = columns.max(1);
+    // The columns share the whole sample out: of one with fewer samples than columns, each shows the sample it lies on.
+    let edge = |i: usize| (i as u64 * samples.len() as u64 / columns as u64) as usize;
     let column = |chunk: &[f32]| chunk.iter().fold((0.0f32, 0.0f32), |(lo, hi), s| (lo.min(*s), hi.max(*s)));
-    samples.chunks(per).take(columns.max(1)).map(column).collect()
+    (0..columns).map(|i| column(samples.get(edge(i)..edge(i + 1).max(edge(i) + 1)).unwrap_or_default())).collect()
 }
 
 /// The [`peak_columns`] of the sample the project names `name` (`buf`, at the session's `revision` of it), kept in the
@@ -77,16 +82,26 @@ pub(crate) fn waveform_from(cx: &ContentPainterCx<'_>, rect: Rect, peaks: &[(f32
 }
 
 /// Paints across `rect` what a player that does not go straight through a sample plays of it, whose [`waveform_from`]
-/// has `peaks`: `at` says where in the sample (0 to 1) it is so many points from the left edge, or that it is silent
-/// there. Only what the painter's clip shows is asked for.
-pub(crate) fn waveform_along(cx: &ContentPainterCx<'_>, rect: Rect, peaks: &[(f32, f32)], at: impl Fn(f32) -> Option<f32>) {
+/// has `peaks`: `at` says where in the sample (0 to 1) it is so many points from the left edge, and at what level (two
+/// places where it crosses from one to the other), or that it is silent there. Only what the painter's clip shows is
+/// asked for.
+pub(crate) fn waveform_along(cx: &ContentPainterCx<'_>, rect: Rect, peaks: &[(f32, f32)], at: impl Fn(f32) -> Option<[(f32, f32); 2]>) {
     let seen = cx.painter.clip_rect().x_range().intersection(rect.x_range());
     let (from, to) = ((seen.min - rect.left()).floor() as usize, (seen.max - rect.left()).ceil() as usize);
     let line = column(cx, rect);
-    cx.painter.extend((from..to).filter_map(|x| {
-        let peak = peaks.get((at(x as f32 + 0.5)? * peaks.len() as f32) as usize)?;
-        Some(line(rect.left() + x as f32, *peak))
-    }));
+    cx.painter.extend((from..to).filter_map(|x| Some(line(rect.left() + x as f32, heard_peak(peaks, at(x as f32 + 0.5)?)?))));
+}
+
+/// The lowest and highest level of the two places of a sample `heard` together (each where it is, 0 to 1, and at what
+/// level), of which `peaks` are the columns; `None` for no sample.
+pub(crate) fn heard_peak(peaks: &[(f32, f32)], heard: [(f32, f32); 2]) -> Option<(f32, f32)> {
+    let last = peaks.len().checked_sub(1)?;
+    let mut sum = (0.0, 0.0);
+    for (at, level) in heard {
+        let (low, high) = peaks.get(((at * peaks.len() as f32) as usize).min(last))?;
+        sum = (sum.0 + low * level, sum.1 + high * level);
+    }
+    Some(sum)
 }
 
 /// One column of a waveform across `rect`: its x and its lowest and highest level.

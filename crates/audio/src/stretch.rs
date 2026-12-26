@@ -86,9 +86,18 @@ impl Recipe {
                 loopcraft_dsp::warp(source, len, self.quality, |frame| bend.from + bend.tick_at(frame / rate) * bend.per_tick)
             }
         };
-        // Read `pitch` times as fast: that is the resampling, done by the voice as it plays.
-        audio.sample_rate = (f64::from(audio.sample_rate) * self.pitch).round() as u32;
+        audio.sample_rate = self.rate(source);
         audio
+    }
+
+    /// The rate the copy is read at, `pitch` times as fast: that is the resampling, done by the voice as it plays.
+    fn rate(&self, source: &AudioBuffer) -> u32 {
+        (f64::from(source.sample_rate) * self.pitch).round() as u32
+    }
+
+    /// The frames of the copy along no tempo curve, and its rate.
+    fn size(&self, source: &AudioBuffer) -> (usize, u32) {
+        (loopcraft_dsp::stretched_frames(source.frames(), self.time * self.pitch), self.rate(source))
     }
 }
 
@@ -268,6 +277,14 @@ impl Stretched {
         let loop_crossfade = f64::from(p.get(sampler::CROSSFADE)) / 1000.0 * copy_rate / long;
         // The voice's own pitch speeds the reading up from the seek: the sampler's shift where its stretch is off, its tune, the channel's.
         Reading { loop_crossfade, seek, play: seek * voice, bend: None, into: 0.0 }
+    }
+
+    /// The frames and the frames a second of what a clip with the stretch and pitch of `audio`
+    /// plays of `source`, the sample of `p`, at the stored `tempo`: those of the copy
+    /// [`Stretched::build`] makes for it, or of `source` itself where it plays that.
+    pub fn copy_size(p: &Plugin, audio: &AudioProps, tempo: f32, source: &AudioBuffer) -> (usize, u32) {
+        let tempo = sane_tempo(tempo);
+        own(p, audio, tempo).or_else(|| factors(p, tempo)).map_or((source.frames(), source.sample_rate), |recipe| recipe.size(source))
     }
 
     /// Whether these are exactly the copies `project` plays: nothing to make and nothing to drop.

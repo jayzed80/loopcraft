@@ -47,8 +47,18 @@ struct Kept {
 
 /// `input` made `ratio` times as long at the same pitch.
 pub fn stretch(input: &AudioBuffer, ratio: f64, quality: Quality) -> AudioBuffer {
-    let ratio = if ratio.is_finite() { ratio.clamp(1.0 / MAX_RATIO, MAX_RATIO) } else { 1.0 };
-    warp(input, (input.frames() as f64 * ratio).round() as usize, quality, |write| write / ratio)
+    let ratio = held(ratio);
+    warp(input, stretched_frames(input.frames(), ratio), quality, |write| write / ratio)
+}
+
+/// How many frames [`stretch`] makes of `frames` at `ratio`.
+pub fn stretched_frames(frames: usize, ratio: f64) -> usize {
+    ((frames as f64 * held(ratio)).round() as usize).min(MAX_FRAMES)
+}
+
+/// A ratio in the range [`stretch`] works in.
+fn held(ratio: f64) -> f64 {
+    if ratio.is_finite() { ratio.clamp(1.0 / MAX_RATIO, MAX_RATIO) } else { 1.0 }
 }
 
 /// `input` `semitones` higher (or lower) and as long: stretched by the pitch factor, then read that

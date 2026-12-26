@@ -22,7 +22,7 @@ use craft::ui::style::DataColor;
 use egui::{Pos2, Rect, Ui, pos2, vec2};
 use loopcraft_dsp::AudioBuffer;
 use loopcraft_engine::views::Tool;
-use loopcraft_project::{CLIP_GAIN_DB, Clip, ClipSource, FadeCurve, PPQ, Project, sampler};
+use loopcraft_project::{AudioProps, CLIP_GAIN_DB, Clip, ClipSource, FadeCurve, PPQ, Project, sampler};
 use serde_json::{Value, json};
 
 use super::{ClipDrag, ClipMenuAt};
@@ -258,7 +258,7 @@ impl ClipLaneData<'_> {
                 && let Some(peaks) = sample.peaks(cx.painter.ctx(), self.project, inner.width())
             {
                 if let Some(looping) = looping {
-                    plots::waveform_along(cx, picture, &peaks, |x| looping.at(f64::from(x / ppt)).map(|part| part as f32));
+                    plots::waveform_along(cx, picture, &peaks, |x| looping.at(f64::from(x / ppt)));
                 } else {
                     let played = Rect::from_x_y_ranges(picture.left()..=picture.left() + shown * ppt, picture.y_range());
                     cx.clipped(played, |cx| plots::waveform_from(cx, inner, &peaks, mirrored));
@@ -704,6 +704,9 @@ fn handle(app: &mut LoopcraftApp, clip: usize, edit: &EditEvent<ClipHandleEdit>)
         // What the clip has now, after the steps before this one.
         let Some(audio) = app.session.project.clips.get(clip).map(|c| c.audio) else { return };
         let mut params = json!({"clip": clip});
+        if let Some(drag) = drag {
+            params["drag"] = json!(drag);
+        }
         match step {
             ClipHandleEdit::GainDrag { origin, points, .. } if points.is_finite() => {
                 // Keep the press value even when the line is pinned to the top or bottom of the clip.
@@ -723,16 +726,19 @@ fn handle(app: &mut LoopcraftApp, clip: usize, edit: &EditEvent<ClipHandleEdit>)
                 // The handle of a fade out that reaches silence past the clip's end stands where the
                 // fade begins: moved, it leaves that end where it is. (With none of the fade in
                 // the clip, before or after, the fade is a new one, and ends at the clip's end.)
+                // It is the fade the drag found: taken to the clip's end and back, it is that one again.
+                let began = app.session.gesture_base("playlist.clipProps", &params).and_then(|p| p.clips.get(clip)).map_or(audio, |c| c.audio);
+                let inside = |audio: &AudioProps| audio.fade_out.saturating_sub(audio.fade_out_past);
                 let (param, now, past) = match edge {
                     ClipEdge::In => ("fade_in", audio.fade_in, 0),
-                    _ => ("fade_out", audio.fade_out.saturating_sub(audio.fade_out_past), audio.fade_out_past),
+                    _ => ("fade_out", inside(&audio), if inside(&began) > 0 { began.fade_out_past } else { 0 }),
                 };
                 let length = grid::app_tick(length).round().clamp(0.0, u32::MAX as f32) as u32;
                 if length == now {
                     continue;
                 }
                 params[param] = json!(length);
-                if past > 0 && now > 0 && length > 0 {
+                if past > 0 && length > 0 {
                     params[param] = json!(length.saturating_add(past));
                     params["fade_out_past"] = json!(past);
                 }
@@ -746,9 +752,6 @@ fn handle(app: &mut LoopcraftApp, clip: usize, edit: &EditEvent<ClipHandleEdit>)
                 params[param] = json!(shape);
             }
             _ => continue,
-        }
-        if let Some(drag) = drag {
-            params["drag"] = json!(drag);
         }
         app.clip_command("playlist.clipProps", params);
     }
@@ -1099,9 +1102,11 @@ impl Looping {
         reached.then_some(Self { top, rate, from, to, cross: round.cross * ticks, bounce: round.bounce, region: (lo, hi), ticks, reversing })
     }
 
-    /// Where in the sample (0 to 1) the clip is `tick` ticks after its start; `None` once it is
-    /// silent: a loop that goes on above where the clip started ends it there, as it does the voice.
-    fn at(&self, tick: f64) -> Option<f64> {
+    /// Where in the sample (0 to 1) the clip is `tick` ticks after its start, and at what level it
+    /// plays that: two places while the ends of the loop cross over, as the voice mixes them.
+    /// `None` once it is silent: a loop that goes on above where the clip started ends it there,
+    /// as it does the voice.
+    fn at(&self, tick: f64) -> Option<[(f32, f32); 2]> {
         let back = self.top - tick * self.rate;
         let over = self.from - back;
         let at = if over <= 0.0 {
@@ -1120,8 +1125,14 @@ impl Looping {
             }
             top - over % (top - self.from)
         };
-        let at = if self.reversing { self.region.1 - at } else { self.region.0 + at };
-        Some((at / self.ticks).clamp(0.0, 1.0))
+        let part = |at: f64| {
+            let at = if self.reversing { self.region.1 - at } else { self.region.0 + at };
+            (at / self.ticks).clamp(0.0, 1.0) as f32
+        };
+        // How far into the crossfade it is: there the other end of the loop comes up at equal power.
+        let into = self.from + self.cross - at;
+        let (up, down) = if self.cross > 0.0 && into > 0.0 { ((into / self.cross).min(1.0) * std::f64::consts::FRAC_PI_2).sin_cos() } else { (0.0, 1.0) };
+        Some([(part(at), down as f32), (part(self.to - into), up as f32)])
     }
 }
 
@@ -1179,14 +1190,12 @@ mod reversed_tests {
             let looping = Looping::of(&s.project, clip, plugin, buf, sample_ticks(&s.project, clip, buf)).expect("it comes to the loop");
             let out = loopcraft_audio::render_offline(s.project.clone(), s.bank(), 9600, loopcraft_audio::PlayMode::Song, 0.0);
             let played = |tick: f64| f64::from(out.channels[0].get((tick * 100.0) as usize).copied().unwrap_or_default());
-            let level = |tick: f64| looping.at(tick).map(|part| 0.1 + 0.4 * part);
+            let level = |tick: f64| looping.at(tick).map(|heard| heard.iter().map(|(part, gain)| f64::from(gain * (0.1 + 0.4 * part))).sum::<f64>());
             let scale = played(20.0) / level(20.0).unwrap();
-            // Away from where it starts over (there the voice smooths the step), or crosses over.
+            // Away from where it starts over (there the voice smooths the step).
             let smooth = |tick: f64| {
                 let near = [-1.0, 0.0, 1.0].map(|by| level(tick + by).unwrap_or_default());
-                let above = looping.at(tick).map(|part| part * looping.ticks - looping.region.0 - looping.from);
-                let crossing = looping.cross > 0.0 && above.is_some_and(|above| above < looping.cross + 1.0);
-                !crossing && near.iter().all(|x| (x - near[1]).abs() < 0.02)
+                near.iter().all(|x| (x - near[1]).abs() < 0.02)
             };
             let ticks: Vec<f64> = (4..570).map(f64::from).filter(|tick| smooth(*tick)).collect();
             assert!(ticks.len() > 300, "{set:?}: {}", ticks.len());
@@ -1195,6 +1204,58 @@ mod reversed_tests {
                 assert!((played(tick) - drawn).abs() < 0.01 * scale, "{set:?} at {tick}: plays {}, drawn {drawn}", played(tick));
             }
         }
+    }
+
+    #[test]
+    fn both_sides_of_a_loop_crossfade_are_drawn_as_they_are_heard() {
+        use sampler::{CROSSFADE, LOOP, LOOP_END, LOOP_START, REVERSE};
+        let inner = [(LOOP, 1.0), (LOOP_START, 0.25), (LOOP_END, 0.75), (CROSSFADE, 200.0)];
+        for reverse in [0.0, 1.0] {
+            let mut s = looped(&[&inner[..], &[(REVERSE, reverse)]].concat(), json!({}));
+            let render = |s: &Session| loopcraft_audio::render_offline(s.project.clone(), s.bank(), 9600, loopcraft_audio::PlayMode::Song, 0.0);
+            let looping = |s: &Session| {
+                let clip = &s.project.clips[0];
+                let plugin = &s.project.channels.iter().find(|c| clip.source == ClipSource::Audio { channel: c.id }).unwrap().plugin;
+                let buf = s.sample("ramp").unwrap();
+                Looping::of(&s.project, clip, plugin, buf, sample_ticks(&s.project, clip, buf)).expect("it comes to the loop")
+            };
+            let start = looping(&s).at(20.0).unwrap()[0].0;
+            let scale = render(&s).channels[0][2000] / (0.1 + 0.4 * start);
+            // Sound only in the end of the loop that comes up under the other: past the first pass it is heard in the crossfade alone.
+            let around = if reverse > 0.0 { 0.3 } else { 0.7 };
+            let sound = (0..19_200).map(|i| if (i as f32 / 19_200.0 - around).abs() < 0.02 { 0.5 } else { 0.0 }).collect();
+            s.add_sample("ramp", AudioBuffer { sample_rate: 9600, channels: vec![sound] });
+            let (looping, out) = (looping(&s), render(&s));
+            let peaks = crate::plots::peak_columns(s.sample("ramp").unwrap(), 1920);
+            let drawn = |tick: f32| crate::plots::heard_peak(&peaks, looping.at(f64::from(tick))?).map(|(_, high)| high * scale);
+            let mut loud = 0;
+            for tick in 200..570 {
+                let near = [-1.0, 0.0, 1.0].map(|by| drawn(tick as f32 + by).unwrap_or_default());
+                if near.iter().any(|x| (x - near[1]).abs() > 0.1 * scale) {
+                    continue; // The edge of the sound.
+                }
+                let played = out.channels[0][tick * 100];
+                assert!((played - near[1]).abs() < 0.03 * scale, "reverse {reverse} at {tick}: plays {played}, drawn {}", near[1]);
+                loud += usize::from(near[1] > 0.1 * scale);
+            }
+            assert!(loud > 5, "reverse {reverse}: the sound comes up on later passes: {loud}");
+        }
+    }
+
+    #[test]
+    fn the_columns_of_a_short_sample_reach_its_end() {
+        // Sound in the last quarter of 1,000 frames alone, at a width that is no divisor of them.
+        let sound = (0..1000).map(|i| if i >= 750 { 0.5 } else { 0.0 }).collect();
+        let buf = AudioBuffer { sample_rate: 9600, channels: vec![sound] };
+        for columns in [600, 999, 1000, 1700] {
+            let peaks = crate::plots::peak_columns(&buf, columns);
+            assert_eq!(peaks.len(), columns);
+            for (i, (_, high)) in peaks.iter().enumerate() {
+                let at = i as f32 / columns as f32;
+                assert!((*high > 0.0) == (at >= 0.75) || (at - 0.75).abs() < 0.003, "column {i} of {columns}: {high}");
+            }
+        }
+        assert!(crate::plots::peak_columns(&AudioBuffer { sample_rate: 9600, channels: vec![Vec::new()] }, 10).is_empty());
     }
 
     #[test]
@@ -1259,6 +1320,7 @@ mod reversed_tests {
         let before = rig.app().session.project.clips[part].clone();
         let per_tick = rig.rect(&format!("playlist.clip.{part}")).width() / before.len as f32;
         let handle = rig.rect(&format!("playlist.clip.{part}.fadeOut")).center();
+        let right = rig.rect(&format!("playlist.clip.{part}")).right();
         // Out and back: the clip is as it was.
         rig.send("ui.pointer_down", json!({"x": handle.x, "y": handle.y}));
         for by in [30.0, 0.0] {
@@ -1267,9 +1329,20 @@ mod reversed_tests {
             let further = audio.fade_out - audio.fade_out_past - 48;
             assert!((further > 10) == (by > 0.0) && further < 60 && audio.fade_out_past == past, "moved {by}: {audio:?}");
         }
-        rig.send("ui.pointer_up", json!({"x": handle.x, "y": handle.y}));
-        assert_eq!(rig.app().session.project.clips[part].audio, before.audio);
+        // To the clip's end, where no fade is left, and back in the same drag: the fade it found.
+        rig.send("ui.move", json!({"x": handle.x + 60.0 * per_tick, "y": handle.y}));
+        let audio = rig.app().session.project.clips[part].audio;
+        assert_eq!((audio.fade_out, audio.fade_out_past), (0, 0));
+        // (Past the lane's edge the playlist scrolls along: back is as far from the clip's end as before.)
+        let back = handle.x + rig.rect(&format!("playlist.clip.{part}")).right() - right;
+        rig.send("ui.move", json!({"x": back, "y": handle.y}));
+        rig.send("ui.pointer_up", json!({"x": back, "y": handle.y}));
+        // (It scrolls by a part of a tick too, so the length can come back a tick off.)
+        let audio = rig.app().session.project.clips[part].audio;
+        assert!(audio.fade_out.abs_diff(before.audio.fade_out) <= 1, "{audio:?}");
+        assert_eq!(loopcraft_project::AudioProps { fade_out: before.audio.fade_out, ..audio }, before.audio);
         // Taken off the end, no fade is left.
+        let handle = rig.rect(&format!("playlist.clip.{part}.fadeOut")).center();
         rig.drag(handle, handle + egui::vec2(200.0 * per_tick, 0.0));
         let audio = rig.app().session.project.clips[part].audio;
         assert_eq!((audio.fade_out, audio.fade_out_past), (0, 0));

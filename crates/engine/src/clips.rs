@@ -283,25 +283,17 @@ pub struct Round {
 pub fn sampler_loop(project: &loopcraft_project::Project, clip: &Clip, buf: &AudioBuffer) -> Option<Round> {
     let ClipSource::Audio { channel } = clip.source else { return None };
     let p = &project.channels.iter().find(|c| c.id == channel)?.plugin;
-    let copy = copy_of(project, clip, p);
-    // A copy has a whole number of frames.
-    let frames = (buf.frames() as f64 * copy.made).round();
+    // As the voice is given it: a frame more or less can make a loop long enough to play.
+    let (frames, rate) = Stretched::copy_size(p, &clip.audio, project.tempo, buf);
+    let frames = frames as f64;
     let (a, b, bounce) = loopcraft_audio::loop_of(p, frames)?;
-    let cross = if bounce { 0.0 } else { loopcraft_audio::crossfade(p, (a, b), f64::from(buf.sample_rate) * copy.pitch) };
+    let cross = if bounce { 0.0 } else { loopcraft_audio::crossfade(p, (a, b), f64::from(rate)) };
     Some(Round { from: a / frames, to: b / frames, cross: cross / frames, bounce })
 }
 
-/// The stretched copy of its sample a clip plays (the sample itself: 1 all through).
-struct Copied {
-    /// How many times as long it plays, over the clip's own stretch.
-    time: f64,
-    /// How many times as many frames it has.
-    made: f64,
-    /// How many times as many of them it plays a second.
-    pitch: f64,
-}
-
-fn copy_of(project: &loopcraft_project::Project, clip: &Clip, p: &loopcraft_project::Plugin) -> Copied {
+/// How many times as long the stretched copy of its sample a clip plays is, over the clip's own
+/// stretch (the sample itself: 1).
+fn copy_time(project: &loopcraft_project::Project, clip: &Clip, p: &loopcraft_project::Plugin) -> f64 {
     let stretching = p.get(sampler::STRETCH) >= 0.5;
     // That copy is as long as the sample's beats at the song's tempo.
     let (own, tempo) = (f64::from(p.get(sampler::TEMPO)), f64::from(project.tempo));
@@ -319,12 +311,9 @@ fn copy_of(project: &loopcraft_project::Project, clip: &Clip, p: &loopcraft_proj
         false => (time * pitch, pitch),
     };
     if !((stretching || clip.audio.stretched()) && asked.is_finite() && pitch.is_finite() && asked > 0.0) {
-        return Copied { time, made: 1.0, pitch: 1.0 };
+        return time;
     }
-    let made = asked.clamp(1.0 / MAX_RATIO, MAX_RATIO);
-    // (One resampled and repitched as well has that speed in its copy's rate.)
-    let read = if own && clip.audio.resample && clip.audio.pitch() != 1.0 { pitch / length } else { pitch };
-    Copied { time: time * made / asked, made, pitch: read }
+    time * asked.clamp(1.0 / MAX_RATIO, MAX_RATIO) / asked
 }
 
 /// How the sampler of an audio clip's channel in `project` plays its sample: [`Session::sampler_pace`].
@@ -339,7 +328,7 @@ pub fn sampler_pace(project: &loopcraft_project::Project, clip: &Clip) -> (f64, 
             let semis = f64::from(f32::from(root as u8) - root + c.pitch + p.get(sampler::TUNE) / 100.0 + shift);
             // How far off its pitch DETUNE puts it is the same each time it plays.
             let drawn = if p.kind == PluginKind::Sampler { loopcraft_audio::clip_scatter(p).0 } else { 1.0 };
-            (if semis.is_finite() { (semis / 12.0).exp2() * drawn } else { 1.0 }, copy_of(project, clip, p).time)
+            (if semis.is_finite() { (semis / 12.0).exp2() * drawn } else { 1.0 }, copy_time(project, clip, p))
         }),
         _ => (1.0, 1.0),
     }
@@ -907,6 +896,33 @@ mod tests {
         let audio = s.clip_audio(&clip).unwrap();
         assert_eq!(loopcraft_dsp::stretch(audio.buf, 0.5, loopcraft_dsp::Quality::Tonal).frames(), 4801);
         assert!(sampler_loop(&s.project, &clip, audio.buf).is_some(), "the voice plays this loop");
+    }
+
+    #[test]
+    fn a_loop_is_measured_in_the_frames_the_sampler_pitch_gives_the_copy() {
+        // A semitone up, 9,611 frames make 10,182.5 of them: the copy has 10,183, and there the loop has two.
+        let (mut s, i) = session((0..9611).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        let tempo = s.project.tempo;
+        let plugin = &mut s.edit().channels[i].plugin;
+        for (param, value) in [
+            (sampler::STRETCH, 1.0),
+            (sampler::TEMPO, tempo),
+            (sampler::PITCH, 1.0),
+            (sampler::LOOP, 1.0),
+            (sampler::LOOP_START, 0.0),
+            (sampler::LOOP_END, 0.000_196_405_79),
+        ] {
+            assert!(plugin.set(param, value));
+        }
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 960}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true}));
+        let clip = s.project.clips[0].clone();
+        let audio = s.clip_audio(&clip).unwrap();
+        assert_eq!(Stretched::copy_size(&s.project.channels[i].plugin, &clip.audio, tempo, audio.buf).0, 10_183);
+        assert!(sampler_loop(&s.project, &clip, audio.buf).is_some(), "the voice plays this loop");
+        // Cut past its first pass, in the loop.
+        assert!(s.execute("playlist.sliceClip", &json!({"clip": 0, "tick": 768})).is_err());
+        assert_eq!(s.project.clips, [clip], "the clip stays whole");
     }
 
     #[test]
