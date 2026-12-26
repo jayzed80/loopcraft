@@ -173,7 +173,8 @@ pub fn sampler_loop(project: &loopcraft_project::Project, clip: &Clip, buf: &Aud
     let ClipSource::Audio { channel } = clip.source else { return None };
     let p = &project.channels.iter().find(|c| c.id == channel)?.plugin;
     let copy = copy_of(project, clip, p);
-    let frames = buf.frames() as f64 * copy.made;
+    // A copy has a whole number of frames.
+    let frames = (buf.frames() as f64 * copy.made).round();
     let (a, b, bounce) = loopcraft_audio::loop_of(p, frames)?;
     let cross = if bounce { 0.0 } else { loopcraft_audio::crossfade(p, (a, b), f64::from(buf.sample_rate) * copy.pitch) };
     Some(Round { from: a / frames, to: b / frames, cross: cross / frames, bounce })
@@ -754,6 +755,20 @@ mod tests {
                 assert!(off < 0.02, "a loop to {end}: {off} off");
             }
         }
+    }
+
+    #[test]
+    fn a_loop_is_measured_in_the_whole_frames_of_the_copy_the_clip_plays() {
+        // Half of 9,601 frames is a copy of 4,801: a loop of 2.0001 frames there, 1.9999 in 4,800.5.
+        let (mut s, i) = session((0..RATE as usize + 1).map(|i| (i as f32 * 0.02).sin() * 0.5).collect());
+        let plugin = &mut s.edit().channels[i].plugin;
+        assert!(plugin.set(sampler::LOOP, 1.0) && plugin.set(sampler::LOOP_START, 0.0) && plugin.set(sampler::LOOP_END, 0.000_416_6));
+        run(&mut s, "playlist.addClip", json!({"audio": i, "track": 0, "start": 0, "len": 288}));
+        run(&mut s, "playlist.clipProps", json!({"clip": 0, "reversed": true, "stretch": 0.5}));
+        let clip = s.project.clips[0].clone();
+        let audio = s.clip_audio(&clip).unwrap();
+        assert_eq!(loopcraft_dsp::stretch(audio.buf, 0.5, loopcraft_dsp::Quality::Tonal).frames(), 4801);
+        assert!(sampler_loop(&s.project, &clip, audio.buf).is_some(), "the voice plays this loop");
     }
 
     #[test]
