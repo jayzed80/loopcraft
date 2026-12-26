@@ -146,7 +146,8 @@ impl Session {
             None => self.copy.insert(claim(&dir).map_err(io)?).clone(),
         };
         let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-        crate::hosting::store_states(self);
+        // (Save says which plugin's state is too large to keep: a copy made on a timer does not.)
+        let _ = crate::hosting::store_states(self);
         let json = serde_json::to_vec(&*self.project).map_err(|e| Error::Io(e.to_string()))?;
         craft_atomic::atomic_write(&path, &json).map_err(io)?;
         self.autosaved = Some(self.revision);

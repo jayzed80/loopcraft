@@ -248,16 +248,26 @@ fn add_installed(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Writes the state each loaded copy has now into the project, so that what is written to disk
-/// is what is heard. No undo step: the plugins' own editors changed it, not a command.
-pub(crate) fn store_states(s: &mut Session) {
+/// is what is heard. No undo step: the plugins' own editors changed it, not a command. Answers the
+/// uids of the plugins whose state is too large to keep ([`too_large_warnings`]).
+pub(crate) fn store_states(s: &mut Session) -> Vec<u64> {
     if s.project.hosted().next().is_none() {
-        return;
+        return Vec::new();
     }
     let hosts = s.with_renderer(|r| r.hosts());
     let mut project = (*s.project).clone();
-    if hosts.store(&mut project) > 0 {
+    let (changed, too_large) = hosts.store_or_name(&mut project);
+    if changed > 0 {
         s.project = Arc::new(project);
     }
+    too_large
+}
+
+/// A warning for each plugin of `project` among `too_large`, whose state is more than a project
+/// keeps: `kept` (the file, the package) has the one the project held before.
+pub(crate) fn too_large_warnings(project: &loopcraft_project::Project, too_large: &[u64], kept: &str) -> Vec<String> {
+    let named = project.hosted().filter(|h| too_large.contains(&h.uid));
+    named.map(|h| format!("{}: its settings are too large to keep (the {kept} has the ones it was last saved with)", h.name)).collect()
 }
 
 #[cfg(test)]

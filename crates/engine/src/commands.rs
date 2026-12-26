@@ -571,17 +571,19 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
     if std::path::Path::new(&path).extension().is_none() {
         path = format!("{path}.{PROJECT_EXTENSION}");
     }
-    let json = project_bytes(s)?;
+    let (json, warnings) = project_bytes(s)?;
     // The file this save replaces is kept as a backup first.
     let out = crate::workspace::back_up(&path);
     // Atomic: a failed save never truncates the previous file.
     craft_atomic::atomic_write(std::path::Path::new(&path), &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    Ok(finish_save(s, path, out))
+    Ok(crate::with_warnings(finish_save(s, path, out), warnings))
 }
 
-fn project_bytes(s: &mut Session) -> Result<Vec<u8>> {
-    crate::hosting::store_states(s);
-    serde_json::to_vec_pretty(&*s.project).map_err(|e| Error::Io(e.to_string()))
+/// The open project as it is saved, with a warning for each plugin whose state it could not keep.
+fn project_bytes(s: &mut Session) -> Result<(Vec<u8>, Vec<String>)> {
+    let too_large = crate::hosting::store_states(s);
+    let json = serde_json::to_vec_pretty(&*s.project).map_err(|e| Error::Io(e.to_string()))?;
+    Ok((json, crate::hosting::too_large_warnings(&s.project, &too_large, "file")))
 }
 
 fn finish_save(s: &mut Session, path: String, mut out: Value) -> Value {
@@ -1362,11 +1364,14 @@ fn file_save_new_version(s: &mut Session, _: &Value) -> Result<Value> {
         _ => (stem, 1),
     };
     // A new version takes the next free number and never writes over another version.
-    let json = project_bytes(s)?;
+    let (json, warnings) = project_bytes(s)?;
     for n in (version..u32::MAX).map(|n| n + 1) {
         let next = path.with_file_name(format!("{base}_{n}.{ext}"));
         match craft_atomic::write_new(&next, &json) {
-            Ok(()) => return Ok(finish_save(s, next.to_string_lossy().into_owned(), json!({"backup": null}))),
+            Ok(()) => {
+                let out = finish_save(s, next.to_string_lossy().into_owned(), json!({"backup": null}));
+                return Ok(crate::with_warnings(out, warnings));
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(Error::Io(format!("{}: {e}", next.display()))),
         }

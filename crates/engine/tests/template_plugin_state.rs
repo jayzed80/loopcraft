@@ -62,7 +62,8 @@ fn the_template_and_the_package_keep_an_installed_plugins_state_as_save_does() {
     let (history, project) = (s.history(), s.project.clone());
     assert!(!history.0.is_empty() && !history.1.is_empty() && s.dirty);
 
-    s.execute("file.saveAsTemplate", &json!({"name": "With a plugin"})).unwrap();
+    let template = s.execute("file.saveAsTemplate", &json!({"name": "With a plugin"})).unwrap();
+    assert_eq!(template.get("warnings"), None);
     let package = root.join("package.zip");
     let exported = s.execute("file.exportZip", &json!({"path": package.to_str().unwrap()})).unwrap();
     assert_eq!(exported["warnings"], json!([]));
@@ -75,17 +76,24 @@ fn the_template_and_the_package_keep_an_installed_plugins_state_as_save_does() {
     let saved = root.join("saved.loopcraft");
     s.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
     let on_disk: Project = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
-    // A state too large to keep: the package says so, and has the one the project kept.
+    // A state too large to keep: each file says so, and has the one the project kept.
     LARGE.store(true, Ordering::SeqCst);
     let large = root.join("large.zip");
     let exported = s.execute("file.exportZip", &json!({"path": large.to_str().unwrap()})).unwrap();
+    let again = s.execute("file.save", &json!({})).unwrap();
+    let version = s.execute("file.saveNewVersion", &json!({})).unwrap();
+    let template = s.execute("file.saveAsTemplate", &json!({"name": "Too large"})).unwrap();
+    let resaved: Project = serde_json::from_slice(&std::fs::read(&saved).unwrap()).unwrap();
     let mut reopened = Session::default();
     LARGE.store(false, Ordering::SeqCst);
     reopened.execute("file.openZip", &json!({"path": large.to_str().unwrap()})).unwrap();
     let _ = std::fs::remove_dir_all(&root);
 
-    let warnings = exported["warnings"].as_array().unwrap();
-    assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().starts_with("Synth: its settings are too large"), "{warnings:?}");
+    for answer in [exported, again, version, template] {
+        let warnings = answer["warnings"].as_array().unwrap_or_else(|| panic!("no warning: {answer}"));
+        assert!(warnings.len() == 1 && warnings[0].as_str().unwrap().starts_with("Synth: its settings are too large"), "{warnings:?}");
+    }
+    assert_eq!(kept(&resaved), kept(&on_disk), "Save keeps the settings it had");
     assert_eq!(kept(&reopened.project), kept(&on_disk), "the settings it was last saved with");
     assert_eq!(kept(&on_disk), Some(b"tweaked".to_vec()), "Save keeps what is heard");
     assert_eq!(kept(&fresh.project), kept(&on_disk), "the template keeps what is heard, as Save does");

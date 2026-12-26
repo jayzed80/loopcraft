@@ -476,9 +476,7 @@ fn export_zip(s: &mut Session, p: &Value, limit: u64) -> Result<Value> {
     // original path → packaged name: a sample several channels share is packed once.
     let mut packed = std::collections::HashMap::<String, String>::new();
     // A plugin whose state is more than a project keeps goes with the one it kept last.
-    let too_large = project.hosted().filter(|h| too_large.contains(&h.uid));
-    let mut warnings: Vec<String> =
-        too_large.map(|h| format!("{}: its settings are too large to keep (the package has the ones it was last saved with)", h.name)).collect();
+    let mut warnings = crate::hosting::too_large_warnings(&project, &too_large, "package");
     for sample in samplers(&mut project) {
         if let Some(name) = packed.get(sample.as_str()) {
             sample.clone_from(name);
