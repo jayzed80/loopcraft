@@ -394,7 +394,13 @@ impl Hosts {
     /// copy of another plugin the entry's uid named before (still playing until the new one loads)
     /// leaves the entry as it is.
     pub fn store(&self, project: &mut Project) -> usize {
-        let mut changed = 0;
+        self.store_or_name(project).0
+    }
+
+    /// [`Hosts::store`], which also answers the uids of the copies whose state is more than a
+    /// project keeps ([`loopcraft_project::hosted::MAX_STATE`]): their entries stay as they are.
+    pub fn store_or_name(&self, project: &mut Project) -> (usize, Vec<u64>) {
+        let (mut changed, mut too_large) = (0, Vec::new());
         for entry in project.hosted_mut() {
             let Some((_, shared)) = self.live.get(&entry.uid).filter(|(was, _)| was.is(entry)) else { continue };
             let Some(state) = lock(shared).save() else { continue };
@@ -403,9 +409,10 @@ impl Hosts {
                 changed += usize::from(entry.state != before);
             } else {
                 entry.state = before;
+                too_large.push(entry.uid);
             }
         }
-        changed
+        (changed, too_large)
     }
 }
 

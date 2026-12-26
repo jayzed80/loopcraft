@@ -58,7 +58,8 @@ impl Hosted {
 
     /// Keeps `bytes` as the saved state; `false`, and nothing changed, past [`MAX_STATE`].
     pub fn set_state(&mut self, bytes: &[u8]) -> bool {
-        if bytes.len() / 3 * 4 > MAX_STATE {
+        // Base64 pads the last group: the size it has as text is what the reader holds it to.
+        if bytes.len().div_ceil(3) * 4 > MAX_STATE {
             return false;
         }
         self.state = encode(bytes);
@@ -241,7 +242,13 @@ mod tests {
         let mut h = Hosted::default();
         assert!(h.set_state(&[1, 2, 3]));
         assert_eq!(h.state_bytes(), vec![1, 2, 3]);
-        assert!(!h.set_state(&vec![0; MAX_STATE]));
-        assert_eq!(h.state_bytes(), vec![1, 2, 3]);
+        // The first size whose text, padded, is past the cap, and one far past it.
+        let most = MAX_STATE / 4 * 3;
+        for len in [most + 1, most + 2, MAX_STATE] {
+            assert!(!h.set_state(&vec![0; len]), "{len} bytes");
+            assert_eq!(h.state_bytes(), vec![1, 2, 3]);
+        }
+        assert!(h.set_state(&vec![0; most]));
+        assert_eq!(h.state.len(), MAX_STATE);
     }
 }
