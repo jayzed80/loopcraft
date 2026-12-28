@@ -632,6 +632,9 @@ fn ripple(s: &mut Session, from: Tick, to: Tick, gap: Tick, whole: bool) -> Resu
     let reversed = split_reversed(s, across, &[from, to])?;
     let mut made = Vec::new();
     let sounds: Vec<Sound> = s.project.clips.iter().map(|clip| s.sound(clip)).collect();
+    // The signature the bars after the range are in, when a change inside the range goes with it.
+    let signature = |m: &Marker| m.kind == MarkerKind::Signature;
+    let after = s.project.markers.iter().any(|m| signature(m) && (from..to).contains(&m.tick)).then(|| *s.project.bars().at(to));
     let project = s.edit();
     // (What is pushed past the end of time stops there.)
     let land = |at: Tick| at.saturating_sub(to).saturating_add(from).saturating_add(gap).min(MAX_TICK);
@@ -671,6 +674,13 @@ fn ripple(s: &mut Session, from: Tick, to: Tick, gap: Tick, whole: bool) -> Resu
     project.markers.iter_mut().filter(|m| m.tick >= to).for_each(|m| m.tick = land(m.tick));
     // A jump goes where what it went to went, and from what is gone to where it was.
     project.markers.iter_mut().filter(|m| m.kind == MarkerKind::Jump && m.to >= from).for_each(|m| m.to = if m.to >= to { land(m.to) } else { from });
+    // They stay in it where they now start.
+    if let Some(after) = after {
+        let now = *project.bars().at(from);
+        if (now.beats, now.unit) != (after.beats, after.unit) {
+            project.markers.push(Marker::signature(from, after.beats, after.unit));
+        }
+    }
     // A change of time signature that the move took off its bar line goes on to the next.
     project.settle_signatures();
     Ok((split, made))
@@ -2226,6 +2236,37 @@ mod tests {
         assert_eq!((fades(&s, 1), marks(&s)), ((0, 48), vec![576]));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.project, before, "one undo step each");
+    }
+
+    #[test]
+    fn taking_out_time_with_a_signature_change_keeps_the_signature_of_the_bars_after_it() {
+        // 4/4 bars, 3/4 from tick 768 and 4/4 again four 3/4 bars on.
+        let fresh = || {
+            let mut s = Session::default();
+            run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+            run(&mut s, "marker.signature", json!({"tick": 768 + 4 * 288, "numerator": 4, "denominator": 4}));
+            s
+        };
+        let meters = |s: &Session| s.project.markers.iter().map(|m| (m.tick, m.numerator, m.denominator)).collect::<Vec<_>>();
+        // A 4/4 bar and the first 3/4 bar go: the three 3/4 bars after them close up onto tick 384.
+        for (id, p) in [
+            ("playlist.deleteTime", json!({"start": 384, "end": 1056})),
+            ("playlist.cutTime", json!({"start": 384, "end": 1056})),
+            ("playlist.deleteSpace", json!({"tick": 384, "len": 672})),
+        ] {
+            let mut s = fresh();
+            let before = s.project.clone();
+            run(&mut s, id, p);
+            let bars = s.project.bars();
+            let at = |tick| (bars.at(tick).beats, bars.at(tick).unit);
+            assert_eq!((at(384), at(384 + 3 * 288)), ((3, 4), (4, 4)), "{id}: {:?}", meters(&s));
+            run(&mut s, "edit.undo", json!({}));
+            assert_eq!(s.project, before, "{id}: one undo step");
+        }
+        // A range that only takes out bars of one signature adds no change.
+        let mut s = fresh();
+        run(&mut s, "playlist.deleteTime", json!({"start": 1056, "end": 1344}));
+        assert_eq!(meters(&s), [(768, 3, 4), (1632, 4, 4)]);
     }
 
     #[test]
