@@ -1032,6 +1032,7 @@ impl Session {
             from_base = true;
         }
         autoedit::leaving(self, id, params);
+        perform::leaving(self, id, params);
         let result = (cmd.run)(self, params);
         if result.is_err() {
             // What it let go of comes back as it was.

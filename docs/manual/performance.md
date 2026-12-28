@@ -50,7 +50,9 @@ the project.
 mode) to end the take. Everything you played is written into the playlist where it played, on the
 track it played on: one clip for every time round, the last one cut where you stopped. The whole take
 is one undo step. Because the performance runs after the end of the song, the take lands after it:
-move it where you want it, or keep the song and the jam side by side.
+move it where you want it, or keep the song and the jam side by side. Switching to another
+[arrangement](playlist.md#arrangements) during a take writes what you played so far into the
+arrangement you played it in, and the take goes on in the one you switched to.
 
 ## With the keyboard
 

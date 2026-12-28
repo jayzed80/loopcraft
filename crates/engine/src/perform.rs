@@ -276,6 +276,22 @@ fn prepare(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(out)
 }
 
+/// Runs before every command: one that puts another arrangement in the playlist writes what the
+/// take being recorded played so far into the arrangement it was played in, in the command's own
+/// step, and the take goes on from there in the arrangement shown next. (A launched clip names
+/// its clip by its place in the playlist, which is another arrangement's after the switch.)
+pub(crate) fn leaving(s: &mut Session, id: &str, p: &Value) {
+    if s.perform.take.is_some() && crate::arrangements::switches(s, id, p) {
+        end_take(s);
+        let fresh = Vec::with_capacity(MAX_PASSES);
+        let at = s.with_renderer(|r| {
+            r.take(true, fresh);
+            r.pos_ticks()
+        });
+        s.perform.take = Some(at);
+    }
+}
+
 /// Ends the take being recorded, if one is: what was performed since it began is written into
 /// the playlist. Answers how many clips that made.
 fn end_take(s: &mut Session) -> usize {
@@ -511,6 +527,34 @@ mod tests {
         // Leaving performance mode stops the lanes and the transport.
         run(&mut s, "perform.toggle", json!({"on": false}));
         assert!(!s.perform.on && lanes(&s).iter().all(|l| *l == Lane::default()) && !s.with_renderer(|r| r.playing));
+    }
+
+    #[test]
+    fn a_take_is_written_into_the_arrangement_it_was_played_in_when_another_is_shown() {
+        let mut s = session();
+        run(&mut s, "arrangement.add", json!({"name": "B"}));
+        run(&mut s, "playlist.addClip", json!({"track": 5, "start": 0, "len": BAR, "pattern": 1}));
+        run(&mut s, "arrangement.select", json!({"arrangement": 0}));
+        run(&mut s, "tools.performanceMode", json!({}));
+        let (home, clips) = (2 * BAR, s.project.clips.len());
+        run(&mut s, "perform.record", json!({"on": true}));
+        run(&mut s, "perform.launch", json!({"clip": 0}));
+        play(&s, BAR + BAR / 2);
+        // Showing B: what was played in A so far is written into A, in the switch's own step.
+        run(&mut s, "arrangement.select", json!({"arrangement": 1}));
+        assert!(s.perform.take.is_some(), "the take goes on in the arrangement shown now");
+        assert_eq!(s.project.clips.len(), 1, "B is as it was");
+        play(&s, BAR);
+        assert_eq!(run(&mut s, "perform.record", json!({"on": false}))["written"], json!(0), "nothing was played in B");
+        run(&mut s, "arrangement.select", json!({"arrangement": 0}));
+        let took: Vec<(usize, u32)> = s.project.clips[clips..].iter().map(|c| (c.track, c.start - home)).collect();
+        assert_eq!(took.len(), 2, "A once and a half: {took:?}");
+        assert_eq!(took[0], (0, 0));
+        assert_eq!(took[1], (0, BAR));
+        // Undoing the switch takes back what it wrote with it.
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((s.project.arrangement, s.project.clips.len()), (0, clips));
     }
 
     #[test]
