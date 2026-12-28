@@ -1027,6 +1027,28 @@ pub(crate) fn free_track(project: &Project) -> usize {
     heard().find(empty).or_else(|| heard().next()).or_else(|| open().find(empty)).or_else(|| open().next()).unwrap_or(0)
 }
 
+/// How many ticks from song tick `start` it takes `secs` of audio to play out: at the project
+/// tempo, and under a tempo automation clip at the tempo of its curve from there on.
+fn audio_ticks(project: &Project, start: u32, secs: f64) -> u32 {
+    let flat = (secs / ticks_to_secs(project, 1)).ceil().clamp(0.0, f64::from(MAX_TICK)) as u32;
+    let from = loopcraft_audio::song_secs(project, f64::from(start));
+    let along = |ticks: u32| loopcraft_audio::song_secs(project, f64::from(start.saturating_add(ticks))) - from;
+    // Where the song plays at the project tempo, as many as that tempo gives.
+    if (along(flat) - ticks_to_secs(project, flat)).abs() < 1e-9 {
+        return flat;
+    }
+    // Else the fewest ticks the audio fits in, along the curve.
+    let (mut short, mut long) = (0, MAX_TICK.saturating_sub(start));
+    if along(long) < secs {
+        return long;
+    }
+    while long - short > 1 {
+        let mid = short + (long - short) / 2;
+        if along(mid) + 1e-9 >= secs { long = mid } else { short = mid }
+    }
+    long
+}
+
 pub(crate) fn playlist_add_clip(s: &mut Session, p: &Value) -> Result<Value> {
     let track = index(p, "track", 0)?;
     if track >= s.project.tracks.len() {
@@ -1049,7 +1071,7 @@ pub(crate) fn playlist_add_clip(s: &mut Session, p: &Value) -> Result<Value> {
         let i = index(p, "audio", 0)?;
         let ch = s.project.channels.get(i).filter(|c| c.plugin.kind == PluginKind::Sampler).ok_or_else(|| Error::NotFound(format!("sampler channel {i}")))?;
         let secs = s.sample(&ch.plugin.sample).map_or(0.0, |b| b.frames() as f64 / f64::from(b.sample_rate.max(1)));
-        let ticks = (secs / ticks_to_secs(&s.project, 1)).ceil() as u32;
+        let ticks = audio_ticks(&s.project, start, secs);
         (ClipSource::Audio { channel: ch.id }, if ticks == 0 { bar } else { ticks })
     } else {
         let i = index(p, "pattern", s.pattern)?;

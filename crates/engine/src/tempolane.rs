@@ -170,4 +170,32 @@ mod tests {
         let out = run(&mut s, "playlist.tempoChange", json!({"tick": 0, "bpm": 75}));
         assert_eq!((s.project.clips.last().map(|clip| clip.track), out["bpm"].as_f64().map(f64::round)), (Some(1), Some(75.0)), "{out}");
     }
+
+    #[test]
+    fn an_audio_clip_placed_under_the_tempo_curve_lasts_as_long_as_its_sound() {
+        use loopcraft_project::{Channel, Plugin, PluginKind};
+        const RATE: u32 = 8000;
+        // A second of sound, at a project tempo of 130 under a curve that holds twice that.
+        let mut s = Session::default();
+        s.add_sample("second.wav", loopcraft_dsp::AudioBuffer { sample_rate: RATE, channels: vec![vec![0.5; RATE as usize]] });
+        let plugin = Plugin { sample: "second.wav".into(), ..Plugin::new(PluginKind::Sampler) };
+        let channel = s.edit().add_channel(Channel { plugin, ..Channel::default() }).unwrap();
+        run(&mut s, "playlist.tempoChange", json!({"tick": 0, "bpm": 260}));
+        let level = s.project.automation[0].points.iter().map(|point| point.value).fold(0.0, f32::max);
+        s.edit().automation[0].points.iter_mut().for_each(|point| point.value = level);
+        assert_eq!(tempo_at(&s.project, 600.0).round(), 260.0);
+        // Wherever it starts, the clip lasts the second the curve plays its sound in, and not a tick more.
+        let secs = |s: &Session, tick: Tick| loopcraft_audio::song_secs(&s.project, f64::from(tick));
+        for start in [0, 96] {
+            let out = run(&mut s, "playlist.addClip", json!({"audio": channel, "track": 2, "start": start}));
+            let (from, end) = s.project.clips.get(out["clip"].as_u64().unwrap() as usize).map(|clip| (clip.start, clip.end())).unwrap();
+            let lasts = |end: Tick| secs(&s, end) - secs(&s, from);
+            assert!(lasts(end) >= 1.0 - 1e-9 && lasts(end - 1) < 1.0, "the clip lasts {} s", lasts(end));
+        }
+        // So the whole of the sound is heard, up to its last moment.
+        let audio =
+            loopcraft_audio::render_span(s.project.clone(), s.bank(), RATE, loopcraft_audio::PlayMode::Song, Some((0, s.project.clips[1].end())), 0.0).0;
+        let end = &audio.channels[0][RATE as usize * 9 / 10..RATE as usize * 98 / 100];
+        assert!(end.iter().all(|x| x.abs() > 0.1), "the end of the sound is cut off");
+    }
 }
