@@ -640,10 +640,14 @@ fn adopt(dst: &mut Insert, src: Insert) {
     dst.effects = src
         .effects
         .into_iter()
+        // An instrument is no effect: an opened project drops it from a mixer track too.
+        .filter(|fx| !fx.plugin.kind.is_generator())
         .take(MAX_EFFECTS)
         .map(|fx| {
             let link = fx.link.clone().filter(|_| fx.plugin.kind.controller().is_some());
             let mut fx = EffectSlot { mix: within(fx.mix, 0.0, 1.0, 1.0), link, ..fx };
+            fx.plugin.params.truncate(fx.plugin.kind.params().len());
+            fx.plugin.params = (0..fx.plugin.params.len()).map(|i| fx.plugin.get(i)).collect();
             fx.renew();
             if let Some(hosted) = &mut fx.plugin.hosted {
                 hosted.uid = 0;
@@ -699,13 +703,17 @@ fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(not_a_state("it lists no effects".into()));
     }
     let state: Insert = serde_json::from_value(json).map_err(|e| not_a_state(e.to_string()))?;
-    let effects = state.effects.len().min(MAX_EFFECTS);
+    let instruments = state.effects.iter().filter(|fx| fx.plugin.kind.is_generator()).count();
+    let effects = (state.effects.len() - instruments).min(MAX_EFFECTS);
     let at = index(p, "insert", s.insert)?;
     // What named the effects the track had goes with them; the links of the effects it gets name
     // places in the mixer as they are once it has them.
     reslot(s, at, |_| None);
     adopt(insert_mut(s, p)?, state);
     let mut warnings = unlink_unknown(s, at);
+    if instruments > 0 {
+        warnings.push(format!("{instruments} instrument(s) in the file's effect slots were left out: a mixer track holds only effects"));
+    }
     // The files its effects play (a reverb's impulse response) are read, or reported.
     let given: Vec<_> = s.project.mixer.get(at).map_or(Vec::new(), |insert| insert.effects.iter().map(|slot| slot.plugin.clone()).collect());
     warnings.extend(s.load_impulses(&given));
@@ -1258,6 +1266,15 @@ mod tests {
         run(&mut s, "mixer.loadState", json!({"path": wild.to_str().unwrap()}));
         let ins = &s.project.mixer[6];
         assert_eq!((ins.volume, ins.pan, ins.name.len(), ins.effects.len(), ins.effects[0].mix, ins.sends.len()), (2.0, -1.0, 64, MAX_EFFECTS, 1.0, 0));
+        // An instrument is no effect, as a project that is opened has it; a parameter is held to its range.
+        let odd = dir.join("odd.loopmix");
+        std::fs::write(&odd, r#"{"effects": [{"plugin": {"kind": "triple-osc"}}, {"plugin": {"kind": "reverb", "params": [50, -3, 9, 9]}}]}"#).unwrap();
+        let loaded = run(&mut s, "mixer.loadState", json!({"path": odd.to_str().unwrap()}));
+        let kept: Vec<_> = s.project.mixer[6].effects.iter().map(|fx| fx.plugin.clone()).collect();
+        assert!(kept.len() == 1 && kept[0].kind == PluginKind::Reverb, "{kept:?}");
+        let ranges = PluginKind::Reverb.params().iter().map(|d| d.min..=d.max);
+        assert!(kept[0].params.len() == 4 && kept[0].params.iter().zip(ranges).all(|(v, range)| range.contains(v)), "{kept:?}");
+        assert_eq!((loaded["effects"].as_u64(), loaded["warnings"].as_array().map(Vec::len)), (Some(1), Some(1)), "{loaded}");
         let before = s.project.clone();
         for (name, text) in [("project.loopmix", r#"{"tempo": 120, "mixer": []}"#), ("list.loopmix", "[1, 2]"), ("torn.loopmix", r#"{"effects": [{"plu"#)] {
             std::fs::write(dir.join(name), text).unwrap();
