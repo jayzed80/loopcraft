@@ -297,7 +297,13 @@ fn bounce(s: &mut Session, p: &Value, id: &'static str, label: String, chosen: &
         crate::package::check_length(s, seconds + f64::from(tail(p)), sample_rate)?;
         let mut project = (*s.project).clone();
         // Only the chosen clips sound; automation plays on as it does in the song.
-        project.clips.retain(|clip| !sounds(clip) || chosen.contains(clip));
+        // (Only as many of identical stacked clips as were chosen.)
+        let keep = matched(&project.clips, chosen);
+        let mut at = 0;
+        project.clips.retain(|clip| {
+            at += 1;
+            !sounds(clip) || keep.as_ref().map_or_else(|| chosen.contains(clip), |keep| keep.contains(&(at - 1)))
+        });
         for (i, insert) in project.mixer.iter_mut().enumerate() {
             if i == 0 || !effects {
                 insert.effects.clear();
@@ -326,9 +332,18 @@ fn place(s: &mut Session, p: &Value, audio: loopcraft_dsp::AudioBuffer, name: &s
 
 /// Where each of `chosen` is in the playlist now; `None` when one is no longer what and where it was.
 fn places(s: &Session, chosen: &[Clip]) -> Option<Vec<usize>> {
-    let mut places = chosen.iter().map(|clip| s.project.clips.iter().position(|now| now == clip)).collect::<Option<Vec<usize>>>()?;
+    matched(&s.project.clips, chosen)
+}
+
+/// Where each of `chosen` is in `clips`, sorted: a clip of its own for each, so of two identical
+/// clips stacked on a track, choosing one finds one and choosing both finds both.
+fn matched(clips: &[Clip], chosen: &[Clip]) -> Option<Vec<usize>> {
+    let mut places: Vec<usize> = Vec::with_capacity(chosen.len());
+    for clip in chosen {
+        let at = clips.iter().enumerate().position(|(at, now)| now == clip && !places.contains(&at))?;
+        places.push(at);
+    }
     places.sort_unstable();
-    places.dedup();
     Some(places)
 }
 
@@ -1707,5 +1722,37 @@ mod tests {
         std::fs::remove_file(dir.join(format!("Live_Take.{PROJECT_EXTENSION}"))).unwrap();
         assert_eq!(opened("Live.Take"), Some(101.0), "and alone");
         assert_eq!((opened("Live_Take"), opened("../Live.Take")), (None, None), "only a file the folder lists");
+    }
+
+    /// Two identical clips stacked on a track are two clips: a freeze hides both behind its audio,
+    /// and a consolidate renders and replaces just the ones chosen, so the song sounds as before.
+    #[test]
+    fn identical_stacked_clips_freeze_and_consolidate_one_for_one() {
+        let (mut s, dir) = saved_session("stacked-twins");
+        s.execute("channel.step", &json!({"channel": 0, "step": 0})).unwrap();
+        for _ in 0..2 {
+            s.execute("playlist.addClip", &json!({"track": 0, "start": 0})).unwrap();
+        }
+        assert_eq!(s.project.clips[0], s.project.clips[1]);
+        let before = s.project.clone();
+        let energy = |s: &Session| played(s).iter().map(|v| v * v).sum::<f32>();
+        let heard = energy(&s);
+        let same = |now: f32| (now - heard).abs() < heard * 0.01;
+
+        assert_eq!(s.execute("playlist.freezeTrack", &json!({"track": 0, "tail": 0})).unwrap()["frozen"], 2);
+        assert!(s.project.clips[..2].iter().all(|c| c.muted && c.audio.frozen != 0), "both twins are behind the render");
+        assert!(same(energy(&s)), "the frozen track sounds as it did: {heard} then {}", energy(&s));
+        assert_eq!(s.execute("playlist.unfreezeTrack", &json!({"track": 0})).unwrap()["restored"], 2);
+        assert_eq!(s.project, before);
+
+        for (clips, replaced) in [(json!([1]), 1), (json!([0, 1]), 2)] {
+            let out = s.execute("playlist.consolidate", &json!({"clips": clips, "tail": 0})).unwrap();
+            assert_eq!(out["replaced"], replaced, "{clips}");
+            assert_eq!(s.project.clips.len(), 3 - replaced, "{clips}");
+            assert!(same(energy(&s)), "consolidating {clips} keeps the sound: {heard} then {}", energy(&s));
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(s.project, before);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
