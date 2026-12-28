@@ -35,6 +35,10 @@ Save writes in place or first asks where.
 opened or saved instead of a new one (off unless you switch it on; a project given on the command
 line still wins).
 
+Opening a project (Revert and Recent too) reads its samples as they are on disk then, so a sample
+you replaced or edited in another program since plays as it is now; loading a file into a Sampler
+or a pad again does the same. A sample whose file has gone keeps playing what was read of it.
+
 Audio that LoopCraft itself makes for a project (recorded takes, rendered patterns, audio edits)
 goes into a `recordings` folder beside the project file. Until the project has been saved once, it
 goes into the user data folder instead, so save early.

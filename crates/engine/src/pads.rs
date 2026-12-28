@@ -100,6 +100,8 @@ pub(crate) fn load(s: &mut Session, p: &Value) -> Result<Value> {
     if !plugin.set_pad(pad, &path) {
         return Err(Error::BadParam("that path is too long to be a file's".into()));
     }
+    // A file read before is read again: it may have been replaced since.
+    s.reread_files(std::iter::once(&path));
     Ok(json!({"pad": pad, "warnings": s.load_samples()}))
 }
 

@@ -576,6 +576,45 @@ fn versions_revert_metronome_and_view() {
 }
 
 #[test]
+fn a_sample_file_replaced_on_disk_plays_as_it_is_now_after_open_revert_or_load() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-replaced-sample-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tone = |amp: f32| {
+        let audio = loopcraft_dsp::AudioBuffer { sample_rate: 22050, channels: vec![(0..4000).map(|i| (i as f32 * 0.06).sin() * amp).collect()] };
+        loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Pcm16)
+    };
+    let (wav, song) = (dir.join("kick.wav"), dir.join("song.loopproj"));
+    let (wav, song) = (wav.to_str().unwrap(), song.to_str().unwrap());
+    let heard = |s: &Session| s.sample(wav).map_or(0.0, |audio| audio.channels[0].iter().fold(0.0f32, |m, x| m.max(x.abs())));
+    std::fs::write(wav, tone(0.8)).unwrap();
+    let mut s = Session::default();
+    let added = run(&mut s, "channel.add", json!({"kind": "sampler", "sample": wav}));
+    let pads = run(&mut s, "channel.add", json!({"kind": "drum-pads"}));
+    run(&mut s, "channel.sample", json!({"channel": pads["channel"], "path": wav}));
+    run(&mut s, "file.saveAs", json!({"path": song}));
+    assert!(heard(&s) > 0.7);
+    // Each way of reading the song or the sample again plays the file that is there now.
+    for (amp, id, params) in [
+        (0.1, "file.open", json!({"path": song})),
+        (0.4, "file.revert", json!({})),
+        (0.3, "channel.sample", json!({"channel": added["channel"], "path": wav})),
+        (0.2, "channel.sample", json!({"channel": pads["channel"], "path": wav, "pad": 0})),
+    ] {
+        std::fs::write(wav, tone(amp)).unwrap();
+        let revision = s.sample_revision(wav);
+        run(&mut s, id, params);
+        assert!((heard(&s) - amp).abs() < 0.01, "{id} plays {} where the file now holds {amp}", heard(&s));
+        assert!(s.sample_revision(wav) > revision, "{id} redraws the new audio");
+    }
+    // A file that has gone since keeps playing from memory, as before.
+    std::fs::remove_file(wav).unwrap();
+    run(&mut s, "file.revert", json!({}));
+    assert!((heard(&s) - 0.2).abs() < 0.01);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn half_speed_plays_slower_but_never_while_audio_is_captured() {
     let mut s = Session::default();
     assert_eq!(run(&mut s, "transport.halfSpeed", json!({}))["on"], true);

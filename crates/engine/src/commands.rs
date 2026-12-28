@@ -554,6 +554,8 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     // Saving over a newer file would lose what this version left out of it: it opens untitled, so
     // a save asks where to.
     let newer = project.version > loopcraft_project::VERSION || project.read_in_part.is_some();
+    // Its samples are read as they are now, not as an earlier open in this session found them.
+    s.reread_files(project.plugins().flat_map(Plugin::files));
     let mut warnings = s.replace_project(project, (!newer).then(|| path.to_string()));
     if newer {
         warnings.push("it opens untitled, so that saving does not replace the newer file".into());
@@ -835,6 +837,9 @@ fn channel_sample(s: &mut Session, p: &Value) -> Result<Value> {
     if !ch.plugin.kind.takes_sample() {
         return Err(Error::BadParam(format!("channel '{}' does not play a sample", ch.name)));
     }
+    // Loading a file read before reads it again: it may have been replaced since.
+    s.reread_files(std::iter::once(&path));
+    let ch = channel_mut(s, p)?;
     // (Another file plays as it comes: what part of the last one played is not this one's.)
     (ch.plugin.sample, ch.plugin.part) = (path, None);
     Ok(json!({"warnings": s.load_samples()}))

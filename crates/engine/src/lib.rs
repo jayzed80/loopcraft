@@ -841,6 +841,15 @@ impl Session {
         }
     }
 
+    /// [`Session::forget_files`] for those of `files` that are on disk, so the next load reads
+    /// them as they are now: one written over since it was read (a sample replaced, or edited in
+    /// another program) must not play the audio read then. One that has gone keeps playing what
+    /// was read of it.
+    pub(crate) fn reread_files<'a>(&mut self, files: impl Iterator<Item = &'a String>) {
+        let on_disk: Vec<String> = files.filter(|path| std::path::Path::new(path).is_file()).cloned().collect();
+        self.forget_files(&on_disk);
+    }
+
     pub fn soundfont(&self, name: &str) -> Option<&Arc<SoundFont>> {
         self.bank.fonts.get(name)
     }
