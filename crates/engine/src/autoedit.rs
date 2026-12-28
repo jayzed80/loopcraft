@@ -1134,10 +1134,18 @@ pub(crate) fn follow(s: &mut Session, id: &str, p: &Value, before: &Arc<Project>
     }
     if before.automation.len() != s.project.automation.len() {
         let (project, state) = (&s.project, &mut s.view.automation);
+        let deleted = p.get("automation").and_then(crate::commands::whole).filter(|_| id == "automation.remove");
         for shown in [&mut state.clip, &mut state.props] {
             // (A clip the project did not have before is one the command made and opened itself.)
             *shown = shown.and_then(|i| match before.automation.get(i) {
-                Some(clip) => project.automation.iter().position(|now| now == clip),
+                Some(_) if deleted == Some(i) => None,
+                Some(_) if deleted.is_some_and(|gone| gone < i) => Some(i - 1),
+                Some(_) if deleted.is_some() => Some(i),
+                Some(clip) => {
+                    // Clips stay in order, so of several alike it is still the same one along.
+                    let alike = before.automation[..i].iter().filter(|other| *other == clip).count();
+                    project.automation.iter().enumerate().filter(|(_, now)| *now == clip).nth(alike).map(|(at, _)| at)
+                }
                 None => Some(i).filter(|i| *i < project.automation.len()),
             });
         }
@@ -2206,6 +2214,58 @@ mod tests {
         run(&mut s, "automation.edit", json!({"automation": 0}));
         run(&mut s, "file.new", json!({}));
         assert_eq!(s.view.automation.clip, None);
+    }
+
+    /// A tempo clip, `alike` clips made on one control (the same until one is drawn in) and a
+    /// tempo clip, with the editor and the properties on clip `open`.
+    fn alike_clips(alike: usize, open: usize) -> Session {
+        let mut s = Session::default();
+        run(&mut s, "automation.add", json!({"target": {"type": "tempo"}}));
+        for _ in 0..alike {
+            run(&mut s, "automation.add", json!({"target": {"type": "channel-volume", "channel": 1}}));
+        }
+        run(&mut s, "automation.add", json!({"target": {"type": "tempo"}}));
+        assert!(s.project.automation[1..=alike].iter().all(|clip| *clip == s.project.automation[1]));
+        run(&mut s, "automation.edit", json!({"automation": open}));
+        run(&mut s, "automation.props", json!({"automation": open}));
+        s
+    }
+
+    fn shown(s: &Session) -> (Option<usize>, Option<usize>) {
+        (s.view.automation.clip, s.view.automation.props)
+    }
+
+    #[test]
+    fn the_editor_stays_on_its_own_clip_of_several_alike_when_another_goes() {
+        let mut s = alike_clips(2, 2);
+        // A clip after it goes: it stays where it is.
+        run(&mut s, "automation.remove", json!({"automation": 3}));
+        assert_eq!(shown(&s), (Some(2), Some(2)));
+        // A clip before it goes: it moves up one, not onto the clip like it.
+        run(&mut s, "automation.remove", json!({"automation": 0}));
+        assert_eq!(shown(&s), (Some(1), Some(1)));
+        // The deleted clip comes back before it: it moves down again.
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(shown(&s), (Some(2), Some(2)));
+        // So a drawing in the editor lands in the clip that was opened.
+        run(&mut s, "automation.draw", json!({"points": [[0, 0.1], [96, 0.9]]}));
+        assert!(s.project.automation[2].points.iter().any(|point| point.value == 0.9));
+        assert!(s.project.automation[1].points.iter().all(|point| point.value != 0.9));
+    }
+
+    #[test]
+    fn the_editor_keeps_its_clip_when_one_just_like_it_is_deleted_and_closes_when_its_own_is() {
+        // The middle one of three alike, and the first of them goes.
+        let mut s = alike_clips(3, 2);
+        run(&mut s, "automation.remove", json!({"automation": 1}));
+        assert_eq!(shown(&s), (Some(1), Some(1)));
+        // The last of them goes.
+        run(&mut s, "automation.remove", json!({"automation": 2}));
+        assert_eq!(shown(&s), (Some(1), Some(1)));
+        // Its own goes, with one like it still there: that one was not opened.
+        let mut s = alike_clips(2, 1);
+        run(&mut s, "automation.remove", json!({"automation": 1}));
+        assert_eq!(shown(&s), (None, None));
     }
 
     #[test]
