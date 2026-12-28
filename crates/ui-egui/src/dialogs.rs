@@ -5,7 +5,7 @@
 //! they gave, the file pick to send and the pick answered. Each result is taken once from the host and
 //! each pick answer once from the file service, so a second pass in the same frame applies nothing again.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use craft::host::{PickRequest, Picked};
@@ -139,8 +139,9 @@ pub(crate) struct Pending {
     after_save: Option<(String, Value)>,
     /// The command that closes the project renders still run for.
     jobs: Option<(String, Value)>,
-    /// The save (`preset.save` or `file.saveAsTemplate`) and its parameters while the user is asked
-    /// whether to replace their preset or template of that name, with the project open then and,
+    /// The save (`preset.save`, `file.saveAsTemplate`, or one to a file named in a save dialog) and
+    /// its parameters while the user is asked whether to replace their preset, template or file of
+    /// that name, with the project open then and,
     /// for a template, the file asked about, extension and all.
     replace: Option<(&'static str, Value, std::sync::Arc<loopcraft_project::Project>, Option<String>)>,
     /// The command the open prompt runs with the typed `name`.
@@ -444,7 +445,7 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
                 if command == "file.saveAsTemplate" {
                     set_param(&mut params, "replace", json!(true));
                 }
-                drop(app.exec(command, params));
+                run_save(app, command, params);
             }
             _ => {}
         }
@@ -459,15 +460,18 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
     }
 }
 
-/// Asks before `command` (`preset.save` or `file.saveAsTemplate`) with `params` replaces a preset
-/// or a template the user has, named `name` as it is spelled (and kept in `file`, for a template).
+/// Asks before `command` with `params` replaces a preset or a template the user has (`preset.save`,
+/// `file.saveAsTemplate`), named `name` as it is spelled (and kept in `file`, for a template), or
+/// the file called `name` that a save to a name picked in a save dialog writes ([`save_to`]).
 fn ask_replace(app: &mut LoopcraftApp, command: &'static str, mut params: Value, name: String, file: Option<String>) {
-    let (text, title) = if command == "file.saveAsTemplate" {
-        // Replace replaces the template named here, as it is spelled, and no other.
-        set_param(&mut params, "name", json!(name));
-        (format!("You already have a template called \"{name}\"."), "Replace template?")
-    } else {
-        (format!("You already have a preset called \"{name}\"."), "Replace preset?")
+    let (text, title) = match command {
+        "file.saveAsTemplate" => {
+            // Replace replaces the template named here, as it is spelled, and no other.
+            set_param(&mut params, "name", json!(name));
+            (format!("You already have a template called \"{name}\"."), "Replace template?")
+        }
+        "preset.save" => (format!("You already have a preset called \"{name}\"."), "Replace preset?"),
+        _ => (format!("There is already a file called \"{name}\" there."), "Replace file?"),
     };
     let prompt = StandardPrompt::custom(text)
         .title(title)
@@ -545,7 +549,8 @@ fn answer_pick(app: &mut LoopcraftApp, ui: &Ui) {
             run_then(app, then, path);
         }
     }
-    let waiting = app.pick.is_some() || app.pending.ask.is_some();
+    // (A save asked about replacing a file goes on once answered Replace, and not after Cancel.)
+    let waiting = app.pick.is_some() || app.pending.ask.is_some() || app.pending.replace.is_some();
     if !app.session.dirty {
         if let Some((id, params)) = app.pending.after_save.take() {
             after_saved(app, &id, params);
@@ -567,10 +572,65 @@ fn after_saved(app: &mut LoopcraftApp, id: &str, params: Value) {
     }
 }
 
+/// The extension of the file that command `id` writes to a path picked in a save dialog.
+fn saved_extension(id: &str) -> Option<&'static str> {
+    match id {
+        "file.save" | "file.saveAs" => Some(PROJECT_EXTENSION),
+        "file.exportZip" => Some("zip"),
+        "mixer.saveState" => Some(MIXER_STATE_EXTENSION),
+        "channel.saveState" => Some(CHANNEL_STATE_EXTENSION),
+        _ => None,
+    }
+}
+
+/// The file a name picked in a save dialog is written to: the name with `.extension` added, unless
+/// it ends in that or in another extension of the same type in `also`, in any case. A dot in the
+/// name ("My Song v1.2") is part of the name, and so is another type's extension ("song.mp3" in a
+/// WAV export, which is written as "song.mp3.wav"), so the file is what the dialog chose.
+pub(crate) fn with_extension(path: &Path, extension: &str, also: &[&str]) -> PathBuf {
+    let ours = |ext: &str| ext.eq_ignore_ascii_case(extension) || also.iter().any(|other| ext.eq_ignore_ascii_case(other));
+    if path.extension().and_then(|ext| ext.to_str()).is_some_and(ours) {
+        return path.to_path_buf();
+    }
+    let mut name = path.as_os_str().to_owned();
+    name.push(".");
+    name.push(extension);
+    PathBuf::from(name)
+}
+
+/// Runs `command` with `params`, which writes to `file`: the name picked as `picked` with its
+/// extension added. The host's dialog asked about replacing `picked` only, so when `file` is
+/// another name, of a file there is already, and not the open project's own, the user is asked
+/// first; Cancel writes nothing.
+pub(crate) fn save_to(app: &mut LoopcraftApp, command: &'static str, params: Value, picked: &Path, file: &Path) {
+    let own = app.session.path.as_deref().is_some_and(|own| Path::new(own) == file);
+    if file != picked && file.symlink_metadata().is_ok() && !own {
+        let name = file.file_name().unwrap_or(file.as_os_str()).to_string_lossy().into_owned();
+        ask_replace(app, command, params, name, None);
+    } else {
+        run_save(app, command, params);
+    }
+}
+
+/// Runs a save the user named the file of; an export that ran closes its dialog, and one refused
+/// leaves it open.
+fn run_save(app: &mut LoopcraftApp, command: &'static str, params: Value) {
+    if app.exec(command, params).is_some() && command == "file.export" {
+        app.session.view.export = None;
+    }
+}
+
 /// Runs what waited for `path`.
 fn run_then(app: &mut LoopcraftApp, then: Then, path: PathBuf) {
     let text = path.to_string_lossy().into_owned();
     match then {
+        // A file named in a save dialog is written with its type's extension, asked about first
+        // when that names another file there is already.
+        Then::Run(id, mut params, _) if let Some(extension) = saved_extension(id) => {
+            let file = with_extension(&path, extension, &[]);
+            set_param(&mut params, "path", json!(file.to_string_lossy()));
+            save_to(app, id, params, &path, &file);
+        }
         Then::Run(id, mut params, confirmed) => {
             set_param(&mut params, "path", json!(text));
             // `invoke_with` takes this word once, for this call only.

@@ -1269,7 +1269,8 @@ fn journey_18_a_hostile_user_in_the_new_windows_with_the_keyboard_too() {
         tag
     };
     type Open = Box<dyn Fn(&mut Rig)>;
-    let rendered = dir.join("rendered");
+    // Named as the host's dialog names a file it has asked about replacing: a later pass exports over it unasked.
+    let rendered = dir.join("rendered.wav");
     let rounds: Vec<(&str, Open, &[&str])> = vec![
         (
             "drum pads",

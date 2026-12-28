@@ -20,7 +20,7 @@ use egui::Ui;
 use loopcraft_engine::package::{Channels, Format, Range, RenderOptions, Split, Tail};
 use serde_json::json;
 
-use crate::dialogs::Then;
+use crate::dialogs::{self, Then};
 use crate::widgets;
 use crate::{FileDialog, LoopcraftApp};
 
@@ -66,39 +66,37 @@ fn dialog_of(options: &RenderOptions) -> FileDialog {
     }
 }
 
-/// Completes the suffix of the picked `path` and runs the export. The dialog stays open on refusal.
-/// The piano roll's score runs `file.exportMidi` on the channel it shows.
-pub(crate) fn finish(app: &mut LoopcraftApp, pending: Pending, mut path: PathBuf) {
+/// Gives the picked `path` its format's extension and runs the export, asking first when that
+/// names another file there is already. The dialog stays open on refusal. The piano roll's score
+/// runs `file.exportMidi` on the channel it shows.
+pub(crate) fn finish(app: &mut LoopcraftApp, pending: Pending, path: PathBuf) {
     let (dialog, format) = match pending {
         Pending::Options { dialog, options } => (dialog, options.format),
         Pending::Score => (FileDialog::ExportMidi, Format::Midi),
     };
-    // A name typed without an extension gets the format's, as a saved project gets its own: not
-    // every host's file dialog adds it.
-    if dialog != FileDialog::ExportFolder && path.extension().is_none() {
-        path.set_extension(match format {
-            Format::Wav => "wav",
-            Format::Flac => "flac",
-            Format::Mp3 => "mp3",
-            Format::Ogg => "ogg",
-            Format::Midi => "mid",
-        });
-    }
+    // Not every host's file dialog adds the extension, and a dot in a name ("Mix v1.2") is not
+    // one. The engine takes `.midi` for a MIDI file as well as `.mid`.
+    let file = match (dialog, format) {
+        (FileDialog::ExportFolder, _) => path.clone(),
+        (_, Format::Wav) => dialogs::with_extension(&path, "wav", &[]),
+        (_, Format::Flac) => dialogs::with_extension(&path, "flac", &[]),
+        (_, Format::Mp3) => dialogs::with_extension(&path, "mp3", &[]),
+        (_, Format::Ogg) => dialogs::with_extension(&path, "ogg", &[]),
+        (_, Format::Midi) => dialogs::with_extension(&path, "mid", &["midi"]),
+    };
     let Pending::Options { options, .. } = pending else {
-        app.exec("file.exportMidi", json!({"path": path.to_string_lossy(), "what": "channel"}));
-        return;
+        let params = json!({"path": file.to_string_lossy(), "what": "channel"});
+        return dialogs::save_to(app, "file.exportMidi", params, &path, &file);
     };
     let mut params = json!(options);
     // A MIDI file is one file, whatever the Files row was left on for sound.
     if options.format == Format::Midi {
         params["split"] = json!(Split::Single);
     }
-    params["path"] = json!(path.to_string_lossy());
+    params["path"] = json!(file.to_string_lossy());
     // (A MIDI file is written at once: there is nothing to render.)
     params["background"] = json!(options.format != Format::Midi);
-    if app.exec("file.export", params).is_some() {
-        app.session.view.export = None;
-    }
+    dialogs::save_to(app, "file.export", params, &path, &file);
 }
 
 /// The piano roll's Tools ▸ Export score as MIDI…: asks where to write the displayed score.

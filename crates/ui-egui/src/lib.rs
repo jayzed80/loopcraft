@@ -4546,6 +4546,104 @@ mod tests {
     }
 
     #[test]
+    fn a_project_named_with_a_dot_in_the_save_dialog_is_still_a_project_file() {
+        use crate::tests_journeys::{answer, chord, start};
+        let (mut rig, dir) = start("dotted save", |_| {});
+        rig.click("rack.0.step0");
+        // "My Song v1.2" has no project extension: the dot is part of the name.
+        answer(&rig, &dir.join("My Song v1.2"));
+        chord(&mut rig, "ctrl", "S");
+        let saved = dir.join("My Song v1.2.loopproj");
+        assert!(saved.is_file() && rig.app().session.path.as_deref() == saved.to_str(), "{:?}: {}", rig.app().session.path, rig.app().status);
+        // Save as, typed with the extension in another case, is not given a second one.
+        answer(&rig, &dir.join("Mix.LOOPPROJ"));
+        rig.click("menu.file");
+        rig.click("menu.file.saveAs");
+        assert!(rig.app().session.path.as_deref().is_some_and(|path| path.ends_with("Mix.LOOPPROJ")), "{:?}", rig.app().session.path);
+        // And a new version of the dotted name keeps its name whole.
+        answer(&rig, &dir.join("Take 2.final"));
+        rig.click("menu.file");
+        rig.click("menu.file.saveAs");
+        rig.run("file.saveNewVersion", json!({}));
+        let version = dir.join("Take 2.final_2.loopproj");
+        assert!(version.is_file() && rig.app().session.path.as_deref() == version.to_str(), "{:?}", rig.app().session.path);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_save_dialog_asks_before_the_extension_it_adds_names_a_file_there_is_already() {
+        use crate::tests_journeys::{answer, chord, start};
+        let (mut rig, dir) = start("save replaces", |_| {});
+        let (dotted, plain) = (dir.join("My Song v1.2.loopproj"), dir.join("Other.loopproj"));
+        std::fs::write(&dotted, "theirs").unwrap();
+        std::fs::write(&plain, "theirs").unwrap();
+        rig.click("rack.0.step0");
+        // The host asked about "My Song v1.2" only: the file the save would write is asked about.
+        answer(&rig, &dir.join("My Song v1.2"));
+        chord(&mut rig, "ctrl", "S");
+        assert!(rig.has("confirm.replace") && rig.has("confirm.cancel"), "{}", rig.app().status);
+        rig.click("confirm.cancel");
+        let session = &rig.app().session;
+        assert!(std::fs::read_to_string(&dotted).unwrap() == "theirs" && session.path.is_none() && session.dirty, "Cancel writes nothing");
+        // A save the unsaved question asked for is not followed by what waited for it after Cancel.
+        let worked = rig.app().session.project.clone();
+        rig.click("menu.file");
+        rig.click("menu.file.new");
+        answer(&rig, &dir.join("Other"));
+        rig.click("confirm.save");
+        assert!(rig.has("confirm.replace"), "a name without a dot is asked about too: {}", rig.app().status);
+        rig.click("confirm.cancel");
+        let session = &rig.app().session;
+        assert!(std::fs::read_to_string(&plain).unwrap() == "theirs" && session.dirty && *session.project == *worked, "nothing went on");
+        // Replace writes the project there, and what waited for the save goes on.
+        rig.click("menu.file");
+        rig.click("menu.file.new");
+        answer(&rig, &dir.join("Other"));
+        rig.click("confirm.save");
+        rig.click("confirm.replace");
+        assert!(std::fs::read_to_string(&plain).unwrap().contains("channels"), "{}", rig.app().status);
+        assert!(!rig.app().session.dirty && rig.app().session.path.is_none(), "File > New went on: {:?}", rig.app().session.path);
+        // Saving again to the project's own file, named without its extension, asks nothing.
+        rig.run("file.open", json!({"path": plain.to_str().unwrap()}));
+        rig.click("rack.0.step1");
+        answer(&rig, &dir.join("Other"));
+        rig.click("menu.file");
+        rig.click("menu.file.saveAs");
+        assert!(!rig.has("confirm.replace") && !rig.app().session.dirty, "{}", rig.app().status);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn an_export_named_with_a_dot_gets_its_format_extension_and_asks_before_replacing() {
+        use crate::tests_journeys::{answer, start};
+        let (mut rig, dir) = start("dotted export", |_| {});
+        rig.click("rack.0.step0");
+        let export = |rig: &mut crate::rig::Rig, name: &str| {
+            answer(rig, &dir.join(name));
+            for id in ["menu.file", "menu.file.sub.export", "menu.file.exportMidi", "export.go"] {
+                rig.click(id);
+            }
+        };
+        export(&mut rig, "Mix v1.2");
+        let file = dir.join("Mix v1.2.mid");
+        assert!(file.is_file() && rig.app().session.view.export.is_none(), "{}", rig.app().status);
+        // The format's other extension, in any case, is kept as it is.
+        export(&mut rig, "Score.MIDI");
+        assert!(dir.join("Score.MIDI").is_file() && !dir.join("Score.MIDI.mid").exists(), "{}", rig.app().status);
+        // The same name again: asked, and Cancel leaves the file and the dialog as they were.
+        std::fs::write(&file, "theirs").unwrap();
+        export(&mut rig, "Mix v1.2");
+        assert!(rig.has("confirm.replace"), "{}", rig.app().status);
+        rig.click("confirm.cancel");
+        assert!(std::fs::read_to_string(&file).unwrap() == "theirs" && rig.app().session.view.export.is_some());
+        answer(&rig, &dir.join("Mix v1.2"));
+        rig.click("export.go");
+        rig.click("confirm.replace");
+        assert!(std::fs::read(&file).unwrap().starts_with(b"MThd") && rig.app().session.view.export.is_none(), "{}", rig.app().status);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_package_opens_by_ctrl_o_and_every_way_in_asks_about_unsaved_work_first() {
         use crate::tests_journeys::{answer, chord, listen, project, rms, start, write_tone};
         let (mut rig, dir) = start("open package", |_| {});
