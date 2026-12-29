@@ -338,6 +338,31 @@ fn undo_and_redo_keep_the_rack_selection_on_its_channels() {
 }
 
 #[test]
+fn undo_and_redo_keep_the_selected_pattern_on_its_pattern() {
+    // Patterns moved or deleted around the one in the rack: stepping back and forth leaves that
+    // one in the rack (and playing, in pattern mode), wherever its place is now.
+    for (id, params) in [
+        ("pattern.remove", json!({"pattern": 0})),
+        ("pattern.moveUp", json!({})),
+        ("pattern.move", json!({"to": 0})),
+        ("pattern.insert", json!({"pattern": 0})),
+        ("pattern.remove", json!({"pattern": 3})),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "file.openDemo", json!({}));
+        run(&mut s, "pattern.select", json!({"pattern": 3}));
+        let name = s.project.patterns[3].name.clone();
+        let shown = |s: &Session| s.project.patterns[s.pattern].name.clone();
+        run(&mut s, id, params);
+        let after = shown(&s);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(shown(&s), name, "undo of {id}");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(shown(&s), after, "redo of {id}");
+    }
+}
+
+#[test]
 fn removing_channels_and_patterns_keeps_references_valid() {
     let mut s = Session::default();
     run(&mut s, "channel.step", json!({"channel": 1, "step": 0}));
