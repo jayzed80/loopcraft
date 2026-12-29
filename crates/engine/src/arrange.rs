@@ -2269,6 +2269,10 @@ mod tests {
         let mut s = fresh();
         run(&mut s, "playlist.deleteTime", json!({"start": 1056, "end": 1344}));
         assert_eq!(meters(&s), [(768, 3, 4), (1632, 4, 4)]);
+        // A change on the range's end is the one the bars after it start with: it moves with them.
+        let mut s = fresh();
+        run(&mut s, "playlist.deleteTime", json!({"start": 384, "end": 768 + 4 * 288}));
+        assert_eq!(meters(&s), [(384, 4, 4)]);
         // With nothing after the range there are no bars to keep in it; a clip there is enough.
         for (clip, left) in [(false, vec![]), (true, vec![(768, 3, 4)])] {
             let mut s = Session::default();
