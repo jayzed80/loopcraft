@@ -1190,6 +1190,25 @@ fn a_band_released_after_keyboard_deletion_leaves_surviving_notes_unselected() {
     assert!(h.state().piano.selected.is_empty());
 }
 
+#[test]
+fn shortening_a_selection_leaves_its_notes_shorter_than_a_cell_as_they_are() {
+    let mut h = harness();
+    for (start, len, key) in [(0, 6, 60), (24, 6, 62), (96, 96, 64)] {
+        h.state_mut().exec("note.add", json!({"start": start, "key": key, "len": len}));
+    }
+    h.run_steps(2);
+    h.state_mut().piano.selected = vec![0, 1, 2];
+    h.run_steps(2);
+    let steps = h.state().session.history().0.len();
+    let (from, to) = (cell(&h, 191.0, 64), cell(&h, 143.0, 64));
+    drag_in(&mut h, from, to, 6);
+    assert_eq!(notes(&h), [(0, 6, 60), (24, 6, 62), (96, 48, 64)], "the short notes do not grow");
+    assert_eq!(h.state().session.history().0.len(), steps + 1);
+    let (from, to) = (cell(&h, 143.0, 64), cell(&h, 167.0, 64));
+    drag_in(&mut h, from, to, 6);
+    assert_eq!(notes(&h), [(0, 30, 60), (24, 30, 62), (96, 72, 64)], "a lengthening adds as much to every note");
+}
+
 fn phrase(h: &mut Harness<'_, LoopcraftApp>) -> Pos2 {
     for (start, len, key) in PHRASE {
         h.state_mut().exec("note.add", json!({"start": start, "key": key, "len": len}));
