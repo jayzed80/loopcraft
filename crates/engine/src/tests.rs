@@ -214,6 +214,34 @@ fn mixer_tracks_selected_together_move_as_one_until_they_are_renumbered() {
 }
 
 #[test]
+fn the_selected_mixer_track_stays_on_its_track_through_undo_and_redo() {
+    let mut s = Session::default();
+    for i in 1..=6 {
+        run(&mut s, "mixer.set", json!({"insert": i, "name": format!("T{i}")}));
+    }
+    let shown = |s: &Session| s.project.mixer[s.insert].name.clone();
+    // Each edit with the track selected before it, and the one the user had selected after it.
+    for (selected, id, params) in [
+        (3, "mixer.moveInsert", json!({"insert": 3, "to": 5})),
+        (3, "mixer.moveInsert", json!({"insert": 1, "to": 5})),
+        (4, "mixer.removeInsert", json!({"insert": 2})),
+        (4, "mixer.removeInsert", json!({"insert": 4})),
+        (5, "mixer.addInsert", json!({"after": 1})),
+        (5, "script.run", json!({"text": "mixer.moveInsert {\"insert\": 5, \"to\": 1}"})),
+    ] {
+        run(&mut s, "mixer.select", json!({"insert": selected}));
+        let before = shown(&s);
+        run(&mut s, id, params.clone());
+        let after = shown(&s);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(shown(&s), before, "{id} {params} undone");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(shown(&s), after, "{id} {params} redone");
+        run(&mut s, "edit.undo", json!({}));
+    }
+}
+
+#[test]
 fn mixer_tracks_moved_together_are_heard_together() {
     // The same tone on tracks 1, 2 and 3, held through the pattern.
     let mut s = Session::default();

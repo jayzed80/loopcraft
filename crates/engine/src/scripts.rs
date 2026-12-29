@@ -551,7 +551,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         (s.undo, s.last_drag) = (undo, None);
         if changed {
             // Its undo or redo disarms if it put tracks elsewhere.
-            s.undo.push((before, LABEL, s.track_edits != track_edits, pattern_ids));
+            let shown = before.mixer.get(selected.2).map(|t| t.instance);
+            s.undo.push((before, LABEL, s.track_edits != track_edits, pattern_ids, shown));
             if s.undo.len() > UNDO_LIMIT {
                 s.undo.remove(0);
             }
