@@ -35,6 +35,9 @@ struct Saved {
     params: BTreeMap<String, f32>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     sample: String,
+    /// Sampler: the region of `sample` it plays (a take's inputs), as [`Plugin::part`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    part: Option<(u16, u16)>,
     /// The pads' files of a Drum Pads kit.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     samples: Vec<String>,
@@ -156,7 +159,8 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let path = file(kind, name)?;
     let params = kind.params().iter().enumerate().map(|(i, d)| (d.id.to_string(), plugin.get(i))).collect();
     let pads = if kind == PluginKind::DrumPads { plugin.samples.clone() } else { Vec::new() };
-    let saved = Saved { kind, params, sample: if kind.takes_sample() { plugin.sample.clone() } else { String::new() }, samples: pads };
+    let (sample, part) = if kind.takes_sample() { (plugin.sample.clone(), plugin.part) } else { (String::new(), None) };
+    let saved = Saved { kind, params, sample, part, samples: pads };
     let json = serde_json::to_vec_pretty(&saved).map_err(|e| Error::Io(e.to_string()))?;
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(io(&path))?;
@@ -197,7 +201,9 @@ fn rename(_: &mut Session, p: &Value) -> Result<Value> {
 /// Points `plugin` at the files `saved` names. A preset that names none leaves the ones that are loaded.
 fn take_files(plugin: &mut Plugin, saved: &Saved) {
     if !saved.sample.is_empty() {
+        // The file plays as the preset's did: never through the region of the one it replaces.
         plugin.sample.clone_from(&saved.sample);
+        plugin.part = saved.part;
     }
     if saved.samples.iter().any(|path| !path.is_empty()) {
         plugin.samples.clear();
@@ -340,5 +346,52 @@ mod tests {
         run(&mut s, "preset.apply", json!({"name": "my kit"})).unwrap();
         assert_eq!(kit(&s), (vec!["kick.wav".to_string(), String::new(), String::new(), String::new(), "hat.wav".into()], 3.0));
         run(&mut s, "preset.delete", json!({"kind": "drum-pads", "name": "My Kit"})).unwrap();
+    }
+
+    /// A take recorded from some inputs of a multi-input capture plays a region of its file: the
+    /// sampler's `part`. A preset keeps it with the file, and a preset's file never plays through
+    /// the region of the file it replaces.
+    #[test]
+    fn a_sampler_preset_keeps_the_take_region_with_its_file() {
+        let mut s = Session::default();
+        let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+        let dir = folder().unwrap().join("sampler");
+        let _ = std::fs::remove_dir_all(&dir);
+        changed();
+        let plays = |s: &Session, channel: usize| {
+            let plugin = &s.project.channels[channel].plugin;
+            (plugin.sample.clone(), plugin.part)
+        };
+        // A take of input 3 of a four-input capture, and a sampler that plays a stereo kick.
+        run(&mut s, "channel.add", json!({"kind": "sampler", "sample": "capture.wav", "name": "Take"}));
+        let take = s.channel;
+        s.edit().channels[take].plugin.part = Some((2, 1));
+        run(&mut s, "channel.add", json!({"kind": "sampler", "sample": "kick.wav", "name": "Kick"}));
+        let kick = s.channel;
+        run(&mut s, "preset.save", json!({"channel": kick, "name": "My Kick"}));
+        run(&mut s, "preset.save", json!({"channel": take, "name": "My Take"}));
+
+        // The kick's preset on the take: the whole kick plays, not its third channel (which it has not).
+        run(&mut s, "preset.apply", json!({"channel": take, "name": "my kick"}));
+        assert_eq!(plays(&s, take), ("kick.wav".to_string(), None));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(plays(&s, take), ("capture.wav".to_string(), Some((2, 1))));
+
+        // The take's preset plays the take's input, on another channel and on a new one.
+        run(&mut s, "preset.apply", json!({"channel": kick, "name": "My Take"}));
+        assert_eq!(plays(&s, kick), ("capture.wav".to_string(), Some((2, 1))));
+        run(&mut s, "channel.add", json!({"kind": "sampler", "preset": "My Take"}));
+        assert_eq!(plays(&s, s.channel), ("capture.wav".to_string(), Some((2, 1))));
+        // A file given with the preset is that file, played as it comes.
+        run(&mut s, "channel.add", json!({"kind": "sampler", "preset": "My Take", "sample": "snare.wav"}));
+        assert_eq!(plays(&s, s.channel), ("snare.wav".to_string(), None));
+
+        // A factory preset, which names no file, leaves the file and its region.
+        let factory = presets::of(PluginKind::Sampler).next().unwrap().name;
+        run(&mut s, "preset.apply", json!({"channel": take, "name": factory}));
+        assert_eq!(plays(&s, take), ("capture.wav".to_string(), Some((2, 1))));
+        for name in ["My Kick", "My Take"] {
+            run(&mut s, "preset.delete", json!({"kind": "sampler", "name": name}));
+        }
     }
 }
