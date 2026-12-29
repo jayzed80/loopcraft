@@ -249,6 +249,12 @@ fn the_selected_mixer_track_stays_on_its_track_through_undo_and_redo() {
     assert_eq!(shown(&s), "T6");
     run(&mut s, "edit.redo", json!({}));
     assert_eq!(shown(&s), "T6");
+    // So does one that took the selected track away, once the user has selected another.
+    run(&mut s, "mixer.removeInsert", json!({"insert": six}));
+    run(&mut s, "mixer.select", json!({"insert": 1}));
+    let chosen = shown(&s);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(shown(&s), chosen);
     // Trimming unused tracks takes the selected one away; undo brings it back selected.
     let last = s.project.mixer.len() - 1;
     run(&mut s, "mixer.set", json!({"insert": last, "name": "Last"}));
@@ -417,6 +423,16 @@ fn undo_and_redo_keep_the_selected_pattern_on_its_pattern() {
         run(&mut s, id, json!({}));
         assert_eq!(s.project.patterns[s.pattern].name, name, "{id}");
     }
+    // The selected pattern deleted and another one selected: undoing the deletion leaves that one selected.
+    let mut s = Session::default();
+    run(&mut s, "file.openDemo", json!({}));
+    run(&mut s, "pattern.select", json!({"pattern": 3}));
+    run(&mut s, "pattern.remove", json!({"pattern": 3}));
+    run(&mut s, "pattern.select", json!({"pattern": 0}));
+    let chosen = s.project.patterns[s.pattern].name.clone();
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.project.patterns[s.pattern].name, chosen);
+    assert_eq!(s.pattern, 0);
 }
 
 #[test]

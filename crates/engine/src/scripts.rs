@@ -551,9 +551,9 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         (s.undo, s.last_drag) = (undo, None);
         if changed {
             // Its undo or redo disarms if it put tracks elsewhere.
-            let shown = pattern_ids.get(selected.0).copied();
-            let shown_track = before.mixer.get(selected.2).map(|t| t.instance);
-            s.undo.push((before, LABEL, s.track_edits != track_edits, pattern_ids, shown, shown_track));
+            let had = crate::Selected { pattern: pattern_ids.get(selected.0).copied(), track: before.mixer.get(selected.2).map(|t| t.instance) };
+            let chosen = s.selected();
+            s.undo.push((before, LABEL, s.track_edits != track_edits, pattern_ids, had, chosen));
             if s.undo.len() > UNDO_LIMIT {
                 s.undo.remove(0);
             }

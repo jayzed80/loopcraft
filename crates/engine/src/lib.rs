@@ -426,8 +426,17 @@ fn shown_in_panels(a: &Project, b: &Project) -> (bool, bool) {
 }
 
 /// A project to step back or forth to: its label, whether it puts tracks elsewhere, the ids of its
-/// patterns, the id of the one selected with it and the instance of the mixer track selected with it.
-type HistoryStep = (Arc<Project>, &'static str, bool, Arc<Vec<u64>>, Option<u64>, Option<u64>);
+/// patterns, what was selected with it, and what was selected once the step away from it was made.
+type HistoryStep = (Arc<Project>, &'static str, bool, Arc<Vec<u64>>, Selected, Selected);
+
+/// The selected pattern (the rack's, and the one pattern mode plays) by its id and the selected mixer
+/// track (whose fader, effects and sends the mixer shows) by its instance: the session keeps both as
+/// places in a list, which an undo or redo can move.
+#[derive(Clone, Copy)]
+struct Selected {
+    pattern: Option<u64>,
+    track: Option<u64>,
+}
 
 pub struct Session {
     /// Checked at dispatch so that a script cannot bypass its caller's restrictions.
@@ -886,20 +895,24 @@ impl Session {
         }
     }
 
+    /// What is selected now, by identity. An index past the end of its list means the last of it, as [`Session::sync`] has it.
+    fn selected(&mut self) -> Selected {
+        patterns::identify_appended(self);
+        let pattern = self.pattern_ids.get(self.pattern).or(self.pattern_ids.last()).copied();
+        Selected { pattern, track: self.project.mixer.get(self.insert).or(self.project.mixer.last()).map(|t| t.instance) }
+    }
+
     pub(crate) fn step_history(&mut self, back: bool) -> bool {
         let from = if back { &mut self.undo } else { &mut self.redo };
-        let Some((mut p, label, moves_tracks, ids, selected, selected_track)) = from.pop() else { return false };
+        let Some((mut p, label, moves_tracks, ids, had, chosen)) = from.pop() else { return false };
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
-        // The selected pattern (the rack's, and the one pattern mode plays) is an index too: it stays
-        // on its pattern. Only a pattern the step brings back takes the selection it had.
-        patterns::identify_appended(self);
-        let shown = self.pattern_ids.get(self.pattern).copied();
-        let back_again = selected.filter(|id| !self.pattern_ids.contains(id));
-        // So is the selected mixer track (whose fader, effects and sends the mixer shows).
-        let shown_track = self.project.mixer.get(self.insert).map(|t| t.instance);
-        let track_back_again = selected_track.filter(|id| !self.project.mixer.iter().any(|t| t.instance == *id));
+        // The selected pattern and mixer track stay on theirs too. One the step brings back takes the
+        // selection it had, unless the user has selected another since.
+        let shown = self.selected();
+        let pattern_back = had.pattern.filter(|id| shown.pattern == chosen.pattern && !self.pattern_ids.contains(id));
+        let track_back = had.track.filter(|id| shown.track == chosen.track && !self.project.mixer.iter().any(|t| t.instance == *id));
         // The armed track is an index too, but a step that put tracks elsewhere does not say
         // where: a take must not land on a track that was not armed. Stepping over it puts tracks
         // elsewhere again, which a command that undoes or redoes it is told by the count.
@@ -912,12 +925,14 @@ impl Session {
         hosting::let_go(self, &left, Some(&mut was), &p);
         hosting::carry_states(&self.project, &mut p);
         self.project = p;
-        let to = if back { &mut self.redo } else { &mut self.undo };
-        to.push((was, label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids), shown, shown_track));
+        let ids = std::mem::replace(&mut self.pattern_ids, ids);
         let place = |id: u64| self.pattern_ids.iter().position(|&now| now == id);
-        self.pattern = back_again.or(shown).and_then(place).or_else(|| selected.and_then(place)).unwrap_or(self.pattern);
+        self.pattern = pattern_back.or(shown.pattern).and_then(place).or_else(|| had.pattern.and_then(place)).unwrap_or(self.pattern);
         let place = |id: u64| self.project.mixer.iter().position(|t| t.instance == id);
-        self.insert = track_back_again.or(shown_track).and_then(place).or_else(|| selected_track.and_then(place)).unwrap_or(self.insert);
+        self.insert = track_back.or(shown.track).and_then(place).or_else(|| had.track.and_then(place)).unwrap_or(self.insert);
+        let now = self.selected();
+        let to = if back { &mut self.redo } else { &mut self.undo };
+        to.push((was, label, moves_tracks, ids, shown, now));
         self.last_drag = None;
         self.scripts.stepped = self.scripts.stepped.wrapping_add(1);
         // The step may hold any number of mixer track moves (a script's), and tracks alike look the
@@ -1114,9 +1129,9 @@ impl Session {
                     if drag.is_some() && drag.as_deref() == self.live.take_key() {
                         self.live.take_began(&before);
                     }
-                    let shown = pattern_ids.get(selected.0).copied();
-                    let shown_track = before.mixer.get(selected.2).map(|t| t.instance);
-                    self.undo.push((before, cmd.label, self.track_edits != track_edits, pattern_ids, shown, shown_track));
+                    let had = Selected { pattern: pattern_ids.get(selected.0).copied(), track: before.mixer.get(selected.2).map(|t| t.instance) };
+                    let chosen = self.selected();
+                    self.undo.push((before, cmd.label, self.track_edits != track_edits, pattern_ids, had, chosen));
                     if self.undo.len() > UNDO_LIMIT {
                         self.undo.remove(0);
                     }
