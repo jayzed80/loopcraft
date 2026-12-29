@@ -360,6 +360,18 @@ fn undo_and_redo_keep_the_selected_pattern_on_its_pattern() {
         run(&mut s, "edit.redo", json!({}));
         assert_eq!(shown(&s), after, "redo of {id}");
     }
+    // An edit made with another pattern selected does not take the selection back to it.
+    let mut s = Session::default();
+    run(&mut s, "file.openDemo", json!({}));
+    run(&mut s, "pattern.select", json!({"pattern": 3}));
+    run(&mut s, "transport.tempo", json!({"bpm": 90}));
+    run(&mut s, "pattern.moveUp", json!({}));
+    run(&mut s, "pattern.select", json!({"pattern": 0}));
+    let name = s.project.patterns[0].name.clone();
+    for id in ["edit.undo", "edit.undo", "edit.redo", "edit.redo"] {
+        run(&mut s, id, json!({}));
+        assert_eq!(s.project.patterns[s.pattern].name, name, "{id}");
+    }
 }
 
 #[test]

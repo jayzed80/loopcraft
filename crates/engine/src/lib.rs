@@ -892,10 +892,11 @@ impl Session {
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
-        // The selected pattern (the rack's, and the one pattern mode plays) is an index too: it goes
-        // back to the pattern selected with the project the step brings back, else stays on its own.
+        // The selected pattern (the rack's, and the one pattern mode plays) is an index too: it stays
+        // on its pattern. Only a pattern the step brings back takes the selection it had.
         patterns::identify_appended(self);
         let shown = self.pattern_ids.get(self.pattern).copied();
+        let back_again = selected.filter(|id| !self.pattern_ids.contains(id));
         // The armed track is an index too, but a step that put tracks elsewhere does not say
         // where: a take must not land on a track that was not armed. Stepping over it puts tracks
         // elsewhere again, which a command that undoes or redoes it is told by the count.
@@ -911,7 +912,7 @@ impl Session {
         let to = if back { &mut self.redo } else { &mut self.undo };
         to.push((was, label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids), shown));
         let place = |id: u64| self.pattern_ids.iter().position(|&now| now == id);
-        self.pattern = selected.and_then(place).or_else(|| shown.and_then(place)).unwrap_or(self.pattern);
+        self.pattern = back_again.or(shown).and_then(place).or_else(|| selected.and_then(place)).unwrap_or(self.pattern);
         self.last_drag = None;
         self.scripts.stepped = self.scripts.stepped.wrapping_add(1);
         // The step may hold any number of mixer track moves (a script's), and tracks alike look the
