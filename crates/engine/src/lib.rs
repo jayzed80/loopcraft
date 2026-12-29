@@ -426,8 +426,8 @@ fn shown_in_panels(a: &Project, b: &Project) -> (bool, bool) {
 }
 
 /// A project to step back or forth to: its label, whether it puts tracks elsewhere, the ids of its
-/// patterns and the id of the one selected with it.
-type HistoryStep = (Arc<Project>, &'static str, bool, Arc<Vec<u64>>, Option<u64>);
+/// patterns, the id of the one selected with it and the instance of the mixer track selected with it.
+type HistoryStep = (Arc<Project>, &'static str, bool, Arc<Vec<u64>>, Option<u64>, Option<u64>);
 
 pub struct Session {
     /// Checked at dispatch so that a script cannot bypass its caller's restrictions.
@@ -888,7 +888,7 @@ impl Session {
 
     pub(crate) fn step_history(&mut self, back: bool) -> bool {
         let from = if back { &mut self.undo } else { &mut self.redo };
-        let Some((mut p, label, moves_tracks, ids, selected)) = from.pop() else { return false };
+        let Some((mut p, label, moves_tracks, ids, selected, selected_track)) = from.pop() else { return false };
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
@@ -897,6 +897,9 @@ impl Session {
         patterns::identify_appended(self);
         let shown = self.pattern_ids.get(self.pattern).copied();
         let back_again = selected.filter(|id| !self.pattern_ids.contains(id));
+        // So is the selected mixer track (whose fader, effects and sends the mixer shows).
+        let shown_track = self.project.mixer.get(self.insert).map(|t| t.instance);
+        let track_back_again = selected_track.filter(|id| !self.project.mixer.iter().any(|t| t.instance == *id));
         // The armed track is an index too, but a step that put tracks elsewhere does not say
         // where: a take must not land on a track that was not armed. Stepping over it puts tracks
         // elsewhere again, which a command that undoes or redoes it is told by the count.
@@ -910,9 +913,11 @@ impl Session {
         hosting::carry_states(&self.project, &mut p);
         self.project = p;
         let to = if back { &mut self.redo } else { &mut self.undo };
-        to.push((was, label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids), shown));
+        to.push((was, label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids), shown, shown_track));
         let place = |id: u64| self.pattern_ids.iter().position(|&now| now == id);
         self.pattern = back_again.or(shown).and_then(place).or_else(|| selected.and_then(place)).unwrap_or(self.pattern);
+        let place = |id: u64| self.project.mixer.iter().position(|t| t.instance == id);
+        self.insert = track_back_again.or(shown_track).and_then(place).or_else(|| selected_track.and_then(place)).unwrap_or(self.insert);
         self.last_drag = None;
         self.scripts.stepped = self.scripts.stepped.wrapping_add(1);
         // The step may hold any number of mixer track moves (a script's), and tracks alike look the
@@ -1110,7 +1115,8 @@ impl Session {
                         self.live.take_began(&before);
                     }
                     let shown = pattern_ids.get(selected.0).copied();
-                    self.undo.push((before, cmd.label, self.track_edits != track_edits, pattern_ids, shown));
+                    let shown_track = before.mixer.get(selected.2).map(|t| t.instance);
+                    self.undo.push((before, cmd.label, self.track_edits != track_edits, pattern_ids, shown, shown_track));
                     if self.undo.len() > UNDO_LIMIT {
                         self.undo.remove(0);
                     }
@@ -1123,7 +1129,7 @@ impl Session {
                         hosting::let_go(self, &before, Some(&mut began.0), &now);
                         self.undo.push(began);
                     }
-                    if self.undo.last().is_some_and(|(began, _, _, ids, _)| same_project(began, &self.project) && ids == &self.pattern_ids) {
+                    if self.undo.last().is_some_and(|(began, _, _, ids, ..)| same_project(began, &self.project) && ids == &self.pattern_ids) {
                         // The gesture is back where it began: its step would undo nothing. What it
                         // does next starts a step again.
                         self.undo.pop();
