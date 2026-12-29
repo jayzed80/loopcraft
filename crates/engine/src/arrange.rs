@@ -632,9 +632,11 @@ fn ripple(s: &mut Session, from: Tick, to: Tick, gap: Tick, whole: bool) -> Resu
     let reversed = split_reversed(s, across, &[from, to])?;
     let mut made = Vec::new();
     let sounds: Vec<Sound> = s.project.clips.iter().map(|clip| s.sound(clip)).collect();
-    // The signature the bars after the range are in, when a change inside the range goes with it.
-    let signature = |m: &Marker| m.kind == MarkerKind::Signature;
-    let after = s.project.markers.iter().any(|m| signature(m) && (from..to).contains(&m.tick)).then(|| *s.project.bars().at(to));
+    // The signature the bars after the range are in, when a change inside the range goes with it
+    // and the song goes on after it.
+    let changes = s.project.markers.iter().any(|m| m.kind == MarkerKind::Signature && (from..to).contains(&m.tick));
+    let goes_on = s.project.clips.iter().any(|c| c.end() > to) || s.project.markers.iter().any(|m| m.tick >= to);
+    let after = (changes && goes_on).then(|| *s.project.bars().at(to));
     let project = s.edit();
     // (What is pushed past the end of time stops there.)
     let land = |at: Tick| at.saturating_sub(to).saturating_add(from).saturating_add(gap).min(MAX_TICK);
@@ -2267,6 +2269,16 @@ mod tests {
         let mut s = fresh();
         run(&mut s, "playlist.deleteTime", json!({"start": 1056, "end": 1344}));
         assert_eq!(meters(&s), [(768, 3, 4), (1632, 4, 4)]);
+        // With nothing after the range there are no bars to keep in it; a clip there is enough.
+        for (clip, left) in [(false, vec![]), (true, vec![(768, 3, 4)])] {
+            let mut s = Session::default();
+            run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+            if clip {
+                run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1344, "pattern": 0}));
+            }
+            run(&mut s, "playlist.deleteTime", json!({"start": 768, "end": 1344}));
+            assert_eq!(meters(&s), left, "a clip after it: {clip}");
+        }
     }
 
     #[test]
