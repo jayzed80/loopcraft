@@ -118,12 +118,13 @@ impl Stretch {
 }
 /// How much longer a resize makes the notes `held` (by index) when it makes note `index` end at
 /// the tick `end`, and the length each gets: they all change by as much as it does, and none is
-/// shorter than `shortest` (a grid cell) or longer than [`MAX_TICK`], as `note.edit` has it.
+/// shorter than `shortest` (a grid cell; a note already shorter keeps its length) or longer than
+/// [`MAX_TICK`], as `note.edit` has it.
 fn resized(held: &[(usize, Note)], index: usize, end: u32, shortest: u32) -> (i64, Vec<(usize, u32)>) {
     let Some((_, grabbed)) = held.iter().find(|(j, _)| *j == index) else { return (0, Vec::new()) };
-    let fit = |len: i64| len.clamp(i64::from(shortest.max(1)), i64::from(MAX_TICK)) as u32;
-    let delta = i64::from(fit(i64::from(end) - i64::from(grabbed.start))) - i64::from(grabbed.len);
-    (delta, held.iter().map(|(j, n)| (*j, fit(i64::from(n.len) + delta))).collect())
+    let fit = |n: &Note, len: i64| len.clamp(i64::from(shortest.min(n.len).max(1)), i64::from(MAX_TICK)) as u32;
+    let delta = i64::from(fit(grabbed, i64::from(end) - i64::from(grabbed.start))) - i64::from(grabbed.len);
+    (delta, held.iter().map(|(j, n)| (*j, fit(n, i64::from(n.len) + delta))).collect())
 }
 
 /// Commits the resize that makes note `index` of the notes `held` (by index, in `channel`) end

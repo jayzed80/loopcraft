@@ -744,6 +744,13 @@ fn editing_several_notes_at_once() {
     assert!(notes(&s)[0].2 == 12 && notes(&s)[1].2 == 12, "a floor, not nothing");
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
+    // A note already shorter than the floor keeps its length when the group shortens, and grows
+    // by the delta like the rest when it lengthens.
+    run(&mut s, "note.edit", json!({"indexes": [0, 3], "dlen": -4, "shortest": 24}));
+    assert_eq!((notes(&s)[0].2, notes(&s)[3].2), (20, 20), "a shortening never lengthens a note");
+    run(&mut s, "note.edit", json!({"indexes": [0, 3], "dlen": 2, "shortest": 24}));
+    assert_eq!((notes(&s)[0].2, notes(&s)[3].2), (22, 22));
+    run(&mut s, "edit.undo", json!({}));
 
     assert_eq!(run(&mut s, "note.duplicate", json!({"indexes": [1, 2]}))["indexes"], json!([4, 5]));
     assert_eq!(notes(&s)[4..], [(72, 74, 24), (96, 76, 24)], "the copy starts where the original span ends");
