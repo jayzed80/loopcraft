@@ -390,7 +390,7 @@ fn apply(app: &mut LoopcraftApp, acts: Vec<Act>) {
                 app.ask("Rename mixer track", &name, "mixer.set", json!({"insert": i}));
             }
             Act::Renumber => renumbered(app),
-            Act::Pick(dialog, command, params) => app.pick(dialog, Then::Run(command, params, false)),
+            Act::Pick(dialog, command, params) => app.pick(dialog, Then::Run(command, params, None)),
             Act::Open(insert, slot) => app.open_plugin(PluginTarget::Effect(insert, slot)),
             Act::SavePreset(here) => app.ask("Save preset", "", "preset.save", here),
         }
@@ -1158,6 +1158,15 @@ fn effects(ui: &mut Ui, desk: &Desk<'_>, width: LeastWidth, search: &mut String)
     .show(ui, |ui, _| {
         // Keep the layout key inside the header menu's edge without shortening the fader rails.
         widgets::built_apart(|| Row::new().fill_width().gap(Gap::Tight).pad(Pad::Control).pad_edges(PadEdges::Inline)).show(ui, |ui, _| {
+            let chain = Switch::new(Bind::given(!ins.bypass))
+                .look(SwitchLook::Lamp)
+                .label("Track effects")
+                .tooltip("Switch this track's whole effect chain on or off")
+                .automation_key("mixer.chain")
+                .show(ui);
+            if let Some(on) = chain.events.landed() {
+                desk.exec("mixer.set", json!({"insert": insert, "bypass": !on}));
+            }
             Text::new(format!("Mixer – {}", name_of(desk.project, insert))).role(TypeRole::Label).elide(Elide::End).show(ui);
             let add = IconButton::new(IconSpec::svg(IconId::new("plus")))
                 .variant(Variant::look(Emphasis::Outline, Tone::Neutral))
@@ -1351,7 +1360,7 @@ fn slot_menu(ui: &mut Ui, desk: &Desk<'_>, list: &Response, s: usize, effects: &
                 }
             }
             // The user's own, under the factory ones (renamed and deleted in the effect's window).
-            let own = userpresets::of(fx.plugin.kind);
+            let own = widgets::listed_once(ui, &format!("{menu}.{}", fx.plugin.kind.id()), || userpresets::of(fx.plugin.kind, desk.session.viewer()));
             if !own.is_empty() {
                 Divider::horizontal().show(ui);
             }
@@ -2031,6 +2040,19 @@ mod tests {
             assert!(rig.rect("mixer.scroll").x_range().contains(rig.rect(&fader).center().x));
         }
         assert_eq!(rig.app().session.insert, 1, "navigating the mixer leaves the selected insert alone");
+    }
+
+    #[test]
+    fn the_rack_switch_follows_the_selected_track() {
+        let mut rig = rig();
+        rig.click("mixer.2.select");
+        rig.click("mixer.chain");
+        assert!(rig.app().session.project.mixer[2].bypass);
+        rig.click("mixer.1.select");
+        assert!(!rig.app().session.project.mixer[1].bypass);
+        rig.click("mixer.2.select");
+        rig.click("mixer.chain");
+        assert!(!rig.app().session.project.mixer[2].bypass);
     }
 
     #[test]

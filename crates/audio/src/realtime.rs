@@ -271,7 +271,8 @@ impl Live {
         self.driven.clear();
         for (insert, slot, _, (base, amount), _) in controllers(stored) {
             let level = fx.get(insert).and_then(|chain| chain.level(slot));
-            let live = self.project.mixer.get(insert).and_then(|live| live.effects.get(slot)).filter(|live| live.enabled);
+            // A controller on a bypassed chain drives nothing, as one switched off.
+            let live = self.project.mixer.get(insert).filter(|live| !live.bypass).and_then(|live| live.effects.get(slot)).filter(|live| live.enabled);
             let value = level.zip(live).map(|(level, live)| live.plugin.get(base) + live.plugin.get(amount) * level).filter(|value| value.is_finite());
             if self.driven.len() < self.driven.capacity() {
                 self.driven.push(value);
@@ -604,7 +605,8 @@ impl Renderer {
             let on = |track: usize, clip: usize| self.project.clips.get(clip).is_some_and(|c| c.track == track);
             for (track, (new, old)) in lanes.iter_mut().zip(&self.perform.lanes).enumerate() {
                 let playing = old.playing.filter(|play| on(track, play.clip));
-                *new = Lane { playing, queued: old.queued.filter(|queued| queued.clip.is_none_or(|clip| on(track, clip))) };
+                *new = Lane { playing, ..Lane::default() };
+                new.wait_for(old.waits().filter(|queued| queued.clip.is_none_or(|clip| on(track, clip))));
             }
             std::mem::swap(&mut self.perform.lanes, lanes);
         }

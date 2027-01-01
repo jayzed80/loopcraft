@@ -140,8 +140,9 @@ fn keep(list: &mut Vec<String>, path: &str, on: bool) {
     }
 }
 
-fn add_folder(_: &mut Session, p: &Value) -> Result<Value> {
+fn add_folder(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
+    s.may_read(path)?;
     if !Path::new(path).is_dir() {
         return Err(Error::NotFound(format!("folder {path}")));
     }
@@ -165,7 +166,7 @@ fn automation_row(item: &str) -> bool {
 
 const AUTOMATION_ROW: &str = "browser.automation";
 
-fn favorite(_: &mut Session, p: &Value) -> Result<Value> {
+fn favorite(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(item) = text(p, "item").filter(|item| !item.is_empty()) {
         if automation_row(item) {
             return Err(Error::BadParam(format!("{item} is an automation clip: star it with automation.favorite, which keeps the star in the project")));
@@ -177,6 +178,9 @@ fn favorite(_: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
     let marked = favorites().iter().any(|f| f == path);
     let on = flag(p, "on")?.unwrap_or(!marked);
+    if on {
+        s.may_read(path)?;
+    }
     // A favourite that has since gone missing can still be taken off the list.
     if on && !Path::new(path).is_file() {
         return Err(Error::NotFound(format!("file {path}")));
@@ -211,6 +215,7 @@ fn tag(_: &mut Session, p: &Value) -> Result<Value> {
 fn find(s: &mut Session, p: &Value) -> Result<Value> {
     s.view.browser = true;
     s.view.tools.find = Some(text(p, "query").unwrap_or("").to_string());
+    s.find_grants = s.grants().cloned();
     Ok(Value::Null)
 }
 
@@ -241,10 +246,11 @@ pub fn kind_of(path: &Path) -> &'static str {
 }
 
 /// One entry of a folder: whether it is a folder itself, its name, full path and kind. Hidden
-/// entries and files LoopCraft can do nothing with stay out of the way.
-fn usable(entry: &std::fs::DirEntry) -> Option<(bool, String, String, &'static str)> {
+/// entries, those the command may not read and files LoopCraft can do nothing with stay out of the way.
+fn usable(s: &Session, entry: &std::fs::DirEntry) -> Option<(bool, String, String, &'static str)> {
     let name = entry.file_name().to_string_lossy().into_owned();
     let full = entry.path();
+    s.may_read(&full).ok()?;
     let dir = full.is_dir();
     let kind = if dir { "folder" } else { kind_of(&full) };
     (!name.starts_with('.') && kind != "other").then(|| (dir, name, full.to_string_lossy().into_owned(), kind))
@@ -254,21 +260,25 @@ fn describe((_, name, path, kind): (bool, String, String, &'static str)) -> Valu
     json!({"name": name, "path": path, "kind": kind})
 }
 
-fn list(_: &mut Session, p: &Value) -> Result<Value> {
+fn list(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
-    let mut entries: Vec<_> = std::fs::read_dir(path).map_err(|e| Error::Io(format!("{path}: {e}")))?.flatten().filter_map(|e| usable(&e)).collect();
+    s.may_read(path)?;
+    let mut entries: Vec<_> = std::fs::read_dir(path).map_err(|e| Error::Io(format!("{path}: {e}")))?.flatten().filter_map(|e| usable(s, &e)).collect();
     entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.to_lowercase().cmp(&b.1.to_lowercase())));
     let truncated = entries.len() > MAX_ENTRIES;
     entries.truncate(MAX_ENTRIES);
     Ok(json!({"entries": entries.into_iter().map(describe).collect::<Vec<_>>(), "truncated": truncated}))
 }
 
-/// Up to `limit` files under the added folders whose name contains `query` (lower case), nearest
+/// Up to `limit` files under the added folders that may be read whose name contains `query` (lower case), nearest
 /// the top first, and whether the walk stopped before it had seen everything.
-fn find_files(query: &str, limit: usize) -> (Vec<Value>, bool) {
+fn find_files(s: &Session, query: &str, limit: usize) -> (Vec<Value>, bool) {
     let mut queue: VecDeque<(PathBuf, usize)> = folders().into_iter().map(|f| (PathBuf::from(f), 0)).collect();
     let (mut found, mut budget, mut seen) = (Vec::new(), MAX_WALK, HashSet::new());
     while let Some((dir, depth)) = queue.pop_front() {
+        if s.may_read(&dir).is_err() {
+            continue;
+        }
         // A folder added twice, inside another added one or reached again by a link is read once.
         if !seen.insert(std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())) {
             continue;
@@ -280,7 +290,7 @@ fn find_files(query: &str, limit: usize) -> (Vec<Value>, bool) {
                 return (found, true);
             }
             budget -= 1;
-            match usable(&entry) {
+            match usable(s, &entry) {
                 Some((true, ..)) if depth < MAX_DEPTH => queue.push_back((entry.path(), depth + 1)),
                 Some(file) if !file.0 && file.1.to_lowercase().contains(query) => found.push(describe(file)),
                 _ => {}
@@ -311,7 +321,7 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
             )
             .chain(presets::FACTORY.iter().filter(|pr| hit(pr.name)).map(|pr| named(pr.name, "preset", "plugin", json!(pr.kind.id()))))
             .collect();
-    let (files, cut) = find_files(&query, limit.saturating_sub(matches.len()));
+    let (files, cut) = find_files(s, &query, limit.saturating_sub(matches.len()));
     let truncated = cut || matches.len() > limit;
     matches.extend(files);
     matches.truncate(limit);
@@ -320,9 +330,10 @@ fn search(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
+    s.may_read(path)?;
     s.with_renderer(|r| r.preview(None));
     if kind_of(Path::new(path)) == "midi" {
-        let (audio, info) = crate::midiio::preview(path)?;
+        let (audio, info) = crate::midiio::preview(s, path)?;
         s.with_renderer(|r| r.preview(Some(std::sync::Arc::new(audio))));
         return Ok(info);
     }

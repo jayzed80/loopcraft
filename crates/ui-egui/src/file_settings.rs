@@ -19,11 +19,12 @@ use craft::ui::patterns::form_dialogs::{PathAction, PathRow, PathRowLook};
 use craft::ui::runtime::env::with_env;
 use craft::ui::style::SurfaceKind;
 use craft::ui::text::{NumberField, NumberLook};
+use craft_mcp::roots::Roots;
 use egui::Ui;
 use loopcraft_engine::{self as engine, library, workspace::Backup};
 use serde_json::{Value, json};
 
-use crate::dialogs::Then;
+use crate::dialogs::{Then, Waiting};
 use crate::{FileDialog, LoopcraftApp};
 
 /// The recovery intervals on offer, in seconds.
@@ -34,8 +35,12 @@ const EVERY: [u32; 6] = [5, 15, 30, 60, 120, 300];
 #[derive(Default)]
 pub(crate) struct State {
     /// When the list was read; `None` before the first read.
-    read: Option<f64>,
+    read: Option<(f64, Option<Roots>)>,
     list: Arc<Vec<Backup>>,
+    /// Their folder is not for the viewer to see.
+    refused: bool,
+    /// The chooser for the backup folder that is up.
+    choosing: Option<Waiting<()>>,
 }
 
 /// Rows keyed by position.
@@ -59,14 +64,20 @@ struct Asks {
     commands: Vec<(&'static str, Value)>,
     reveal: Option<PathBuf>,
     add_folder: bool,
+    /// The chooser for the backup folder came up, or was answered.
+    choosing: bool,
+    chosen: Option<String>,
     restore: Option<String>,
 }
 
-/// The backup files, read again when the list is a second old.
+/// The backup files that the viewer may see, read again when the list is a second old.
 fn backups(app: &mut LoopcraftApp) -> Arc<Vec<Backup>> {
-    if app.file_settings.read.is_none_or(|read| app.now - read >= 1.0) {
-        app.file_settings.list = Arc::new(engine::workspace::backups());
-        app.file_settings.read = Some(app.now);
+    let viewer = app.session.viewer();
+    if app.file_settings.read.as_ref().is_none_or(|(at, of)| app.now - at >= 1.0 || of.as_ref() != viewer) {
+        let (list, viewer) = (engine::workspace::backups_for(viewer), viewer.cloned());
+        app.file_settings.refused = list.is_err();
+        app.file_settings.list = Arc::new(list.unwrap_or_default());
+        app.file_settings.read = Some((app.now, viewer));
     }
     app.file_settings.list.clone()
 }
@@ -177,9 +188,7 @@ pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
                 .browse_tooltip("Keep the backups in another folder")
                 .automation_key("files.backup")
                 .show(ui);
-            if let Some(path) = row.picked {
-                ask.commands.push(("options.set", json!({"backup_folder": path})));
-            }
+            (ask.choosing, ask.chosen) = (row.browsing.is_some(), row.picked);
             match row.action {
                 Some(PathAction::Open) => ask.reveal = backup.clone(),
                 Some(PathAction::Reset) => ask.commands.push(("options.set", json!({"backup_folder": ""}))),
@@ -250,8 +259,13 @@ pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
         // The backups under their caption, in a well of their own.
         Text::new("Backups, newest first").show(ui);
         {
+            let none = if app.file_settings.refused {
+                "Not listed: an agent that may not read them uses the app. Click to see them."
+            } else {
+                "None yet: each save keeps the version it replaces."
+            };
             let out = List::<usize>::new("Backups")
-                .empty("None yet: each save keeps the version it replaces.")
+                .empty(none)
                 .natural_height(true)
                 .surface(SurfaceKind::Well)
                 .pad(Pad::Control)
@@ -275,6 +289,14 @@ pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
         }
     });
 
+    if ask.choosing {
+        app.file_settings.choosing = Some(Waiting::new(app, ()));
+    }
+    if let Some(folder) = ask.chosen
+        && let Some(waiting) = app.file_settings.choosing.take()
+    {
+        waiting.run(app, |app, ()| _ = app.exec("options.set", json!({"backup_folder": folder})));
+    }
     for (id, params) in ask.commands {
         app.exec(id, params);
     }
@@ -282,7 +304,7 @@ pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
         app.exec("browser.removeFolder", json!({"path": path}));
     }
     if ask.add_folder {
-        app.pick(FileDialog::ExportFolder, Then::Run("browser.addFolder", json!({}), false));
+        app.pick(FileDialog::ExportFolder, Then::Run("browser.addFolder", json!({}), None));
     }
     if let Some(name) = ask.restore {
         app.invoke_with("file.restoreBackup", json!({"name": name}));

@@ -70,8 +70,8 @@ Work down the list.
 ## After a crash
 
 While a project has unsaved changes, LoopCraft keeps a recovery copy and refreshes it every fifteen
-seconds (set under **Options ▸ General settings**). If the app did not close cleanly, the next start
-asks **Recover your work?** with **Recover** and **Discard**. Recovered work opens as an unsaved
+seconds (set under **Options ▸ General settings**). If the app closed without asking about them, the next
+start asks **Recover your work?** with **Recover** and **Discard**. Recovered work opens as an unsaved
 project: save it. Escape decides nothing: the copy stays, and the next start asks again.
 
 Each save also keeps the version it replaced as a backup. **Options ▸ File settings** lists them,
@@ -126,11 +126,12 @@ reports it too.
 |---|---|
 | `prefs.json` | Settings, shortcuts, theme |
 | `library.json` | The browser's folders and favourites |
-| `autosave.loopproj` | The recovery copy, present while there is unsaved work or work left to recover (`autosave-2.loopproj` and so on when there are several) |
+| `autosave-….loopproj` | A recovery copy, with a random name, present while there is unsaved work or work left to recover (`autosave.loopproj` or `autosave-2.loopproj`, for example, when an earlier LoopCraft wrote it; once offered, its work moves to a random name and an empty file stays) |
 | `backups` | Earlier saves of each project (the folder can be changed in File settings) |
 | `templates` | Your templates |
 | `presets` | [Your presets](instruments.md#your-own-presets), a folder per plugin |
 | `recordings` | Takes, rendered patterns and audio edits of projects that were never saved |
+| `… edit 1.wav` and so on | Audio edits that were not applied yet when LoopCraft closed without asking |
 
 Beside each saved project file: a `recordings` folder with that project's takes, rendered patterns
 and audio edits.

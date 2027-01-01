@@ -57,7 +57,7 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     let demo = name.map_or(DEMOS.first(), find).ok_or_else(|| {
         Error::NotFound(format!("demo song '{}' (there are: {})", name.unwrap_or_default(), DEMOS.iter().map(|d| d.title).collect::<Vec<_>>().join(", ")))
     })?;
-    s.replace_project((demo.build)(), None);
+    s.replace_project((demo.build)(), None)?;
     s.song_mode = true;
     (s.channel, s.insert) = demo.focus;
     Ok(Value::Null)

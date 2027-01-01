@@ -58,6 +58,9 @@ The rack at the right belongs to the selected track and starts with ten slots. O
 new empty slot appears under the last effect, up to 25. When the slots run past the foot of the
 mixer, scroll the rack with the wheel or the bar at its right.
 
+The **light** beside the rack title switches the whole effect chain off and on. Each effect keeps
+its own switch, mix and settings while you compare the dry and processed track.
+
 ![The list of effects that opens from an empty slot, with a search field at its top](images/mixer-add-effect.png)
 
 - Click an **empty slot** for the list of effects. Type in the search field to narrow it, then click

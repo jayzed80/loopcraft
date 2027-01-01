@@ -19,7 +19,7 @@ pub mod open_files;
 pub mod scan;
 pub mod vst3;
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use loopcraft_audio::hosted::{self, Loader, Plugin};
@@ -35,6 +35,14 @@ impl Loader for Host {
         match entry.format {
             Format::Clap => clap::load(Path::new(&entry.path), &entry.id, state, rate, max_block),
             Format::Vst3 => vst3::load(Path::new(&entry.path), &entry.id, state, rate, max_block),
+        }
+    }
+
+    fn file(&self, entry: &Hosted) -> PathBuf {
+        let path = Path::new(&entry.path);
+        match entry.format {
+            Format::Clap => clap::module_file(path),
+            Format::Vst3 => vst3::module_file(path),
         }
     }
 }

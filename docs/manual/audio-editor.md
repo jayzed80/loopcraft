@@ -83,9 +83,11 @@ through them; <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>C</kbd> and <kbd>V</kbd> cut, c
 <kbd>Shift</kbd>+<kbd>C</kbd> sends the selection to the playlist.
 **Revert** drops them all.
 
-**Apply** (or closing the editor, or opening it on another sample) writes them, under the envelope,
+**Apply** (or closing the editor, opening it on another sample, or choosing **Save** when you leave the
+project) writes them, under the envelope,
 as one new WAV named after the sample with "edit 1", "edit 2" and so on, into a `recordings` folder
-beside the project (in the user data folder for a project never saved), and points the channel at
+beside the project (in the user data folder for a project never saved, or when LoopCraft closes without
+asking), and points the channel at
 it. That is one step of the project's undo, which points the channel back at the file before. An
 edit that moves sound in time puts the Sampler's start, end and loop back to the whole file.
 

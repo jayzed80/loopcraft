@@ -20,7 +20,7 @@ pub use bars::{Bars, Section};
 pub use curve::{AutoPoint, AutomationClip, CurveMode, DEFAULT_STEPS, LFO_BEAT_RANGE, LFO_BEATS, LFO_HZ_RANGE, Lfo, LfoShape, MAX_STEPS, simplify};
 pub use hosted::{Format, Hosted};
 pub use plugins::{
-    ParamDesc, Plugin, PluginKind, additive, analyser, auto_pan, bass_line, convolution, drum, drum_machine, drum_pads, envelope_controller, formant,
+    LEFT_OUT, ParamDesc, Plugin, PluginKind, additive, analyser, auto_pan, bass_line, convolution, drum, drum_machine, drum_pads, envelope_controller, formant,
     freq_shifter, granular, imager, lofi, loudness, maximizer, multiband, osc3, parametric_eq, peak_controller, piano, pitch_shifter, sampler, shaper, slicer,
     soundfont, strings, stutter, tone_gen, tuner, vocoder, wavetable,
 };
@@ -842,17 +842,47 @@ impl Project {
             let row = (number >= 1.0).then(|| now.get(number as usize - 1)).flatten()?;
             Some(row.map_or(0.0, |at| (at + 1) as f32))
         };
+        self.follow_channel_numbers(ev::CHANNEL, follow, |clip, scale| Self::follow_curve(clip, scale, follow));
+    }
+
+    /// Follow the ascending original rack rows being removed. Each step contains the
+    /// ascending rows removed for one ID, relative to the rack after the earlier steps.
+    pub fn follow_removed_channels<'a>(&mut self, rows: &[usize], steps: impl Iterator<Item = &'a [usize]> + Clone) {
+        let original_len = self.channels.len() + rows.len();
+        let follow = |number| Self::after_channel_delete(number, original_len, rows);
+        self.follow_channel_numbers(envelope_controller::CHANNEL, follow, |clip, scale| {
+            // The range may widen at each deletion. Replay those remaps on the curve alone.
+            let mut len = original_len;
+            for removed in steps.clone() {
+                Self::follow_curve(clip, scale, |number| Self::after_channel_delete(number, len, removed));
+                len -= removed.len();
+            }
+        });
+    }
+
+    fn after_channel_delete(number: f32, len: usize, rows: &[usize]) -> Option<f32> {
+        let row = number.round() as usize;
+        if row == 0 || row > len {
+            return None;
+        }
+        Some(match rows.binary_search(&(row - 1)) {
+            Ok(_) => 0.0,
+            Err(before) => (row - before) as f32,
+        })
+    }
+
+    fn follow_channel_numbers(&mut self, channel: usize, follow: impl Fn(f32) -> Option<f32>, mut remap: impl FnMut(&mut AutomationClip, Scale)) {
         let plugins = self.mixer.iter_mut().flat_map(|insert| &mut insert.effects).map(|slot| &mut slot.plugin);
         for plugin in plugins.filter(|plugin| plugin.kind == PluginKind::EnvelopeController) {
-            if let Some(moved) = follow(plugin.get(ev::CHANNEL)) {
-                plugin.set(ev::CHANNEL, moved);
+            if let Some(moved) = follow(plugin.get(channel)) {
+                plugin.set(channel, moved);
             }
         }
         // The points of an automation clip of the number follow their channels the same way
         // (an LFO on it, or a controller linked to it, goes by the rack's rows).
         let chosen = |target: &Target| match *target {
             Target::EffectParam { insert, slot, param } => {
-                param == ev::CHANNEL && self.slot(insert, slot).is_some_and(|slot| slot.plugin.kind == PluginKind::EnvelopeController)
+                param == channel && self.slot(insert, slot).is_some_and(|slot| slot.plugin.kind == PluginKind::EnvelopeController)
             }
             _ => false,
         };
@@ -861,23 +891,27 @@ impl Project {
             let Some(clip) = self.automation.get(i) else { continue };
             let Some(scale) = self.automation_scale(&clip.target) else { continue };
             let Some(clip) = self.automation.get_mut(i) else { continue };
-            let range = clip.output_range();
-            let moved_level = |level| follow(scale.units(level)).map_or(level, |row| scale.level(row));
-            if range.min == range.max {
-                clip.min = moved_level(range.min);
-                clip.max = clip.min;
-                continue;
-            }
-            // A channel can move outside the clip's range. Widen it just enough for the
-            // new point levels, keeping the direction of an inverted clip.
-            let levels = clip.points.iter().map(|point| moved_level(range.units(point.value))).collect::<Vec<_>>();
-            let (lo, hi) = levels.iter().fold((range.min.min(range.max), range.min.max(range.max)), |(lo, hi), &v| (lo.min(v), hi.max(v)));
-            (clip.min, clip.max) = if range.min < range.max { (lo, hi) } else { (hi, lo) };
-            let updated = clip.output_range();
-            for (point, moved) in clip.points.iter_mut().zip(levels) {
-                if updated.units(point.value) != moved {
-                    point.value = updated.level(moved);
-                }
+            remap(clip, scale);
+        }
+    }
+
+    fn follow_curve(clip: &mut AutomationClip, scale: Scale, follow: impl Fn(f32) -> Option<f32>) {
+        let range = clip.output_range();
+        let moved_level = |level| follow(scale.units(level)).map_or(level, |row| scale.level(row));
+        if range.min == range.max {
+            clip.min = moved_level(range.min);
+            clip.max = clip.min;
+            return;
+        }
+        // A channel can move outside the clip's range. Widen it just enough for the
+        // new point levels, keeping the direction of an inverted clip.
+        let levels = clip.points.iter().map(|point| moved_level(range.units(point.value))).collect::<Vec<_>>();
+        let (lo, hi) = levels.iter().fold((range.min.min(range.max), range.min.max(range.max)), |(lo, hi), &v| (lo.min(v), hi.max(v)));
+        (clip.min, clip.max) = if range.min < range.max { (lo, hi) } else { (hi, lo) };
+        let updated = clip.output_range();
+        for (point, moved) in clip.points.iter_mut().zip(levels) {
+            if updated.units(point.value) != moved {
+                point.value = updated.level(moved);
             }
         }
     }
@@ -1219,6 +1253,9 @@ pub struct Insert {
     pub muted: bool,
     pub solo: bool,
     pub effects: Vec<EffectSlot>,
+    /// The whole effect chain is left out of the render (the track sounds dry); each slot keeps
+    /// its own [`EffectSlot::enabled`] for when the chain is back.
+    pub bypass: bool,
     /// Whether the insert feeds the master (ignored on the master itself).
     pub to_master: bool,
     pub sends: Vec<Send>,
@@ -1226,7 +1263,7 @@ pub struct Insert {
 
 impl PartialEq for Insert {
     fn eq(&self, other: &Self) -> bool {
-        let Insert { instance: _, name, color, volume, pan, invert, swap, width, muted, solo, effects, to_master, sends } = self;
+        let Insert { instance: _, name, color, volume, pan, invert, swap, width, muted, solo, effects, bypass, to_master, sends } = self;
         (name, color, volume, pan, invert, swap, width, muted, solo, effects, to_master, sends)
             == (
                 &other.name,
@@ -1242,6 +1279,7 @@ impl PartialEq for Insert {
                 &other.to_master,
                 &other.sends,
             )
+            && *bypass == other.bypass
     }
 }
 
@@ -1259,6 +1297,7 @@ impl Default for Insert {
             muted: false,
             solo: false,
             effects: Vec::new(),
+            bypass: false,
             to_master: true,
             sends: Vec::new(),
         }
@@ -1444,8 +1483,12 @@ impl Project {
 
     /// Where the song ends: at its first end marker, else at the end of the last playlist clip.
     pub fn song_len(&self) -> Tick {
-        let ends_at = self.markers.iter().filter(|m| m.kind == MarkerKind::End && m.tick > 0).map(|m| m.tick).min();
-        ends_at.unwrap_or_else(|| self.clips.iter().map(Clip::end).max().unwrap_or(0))
+        self.end_marker().unwrap_or_else(|| self.clips.iter().map(Clip::end).max().unwrap_or(0))
+    }
+
+    /// Where the song's first end marker stops it, if it has one.
+    pub fn end_marker(&self) -> Option<Tick> {
+        self.markers.iter().filter(|m| m.kind == MarkerKind::End && m.tick > 0).map(|m| m.tick).min()
     }
 
     /// The region (start, end) the loop marker ahead of `tick` makes playback go round: from the

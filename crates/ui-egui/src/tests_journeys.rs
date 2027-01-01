@@ -369,7 +369,7 @@ fn journey_3_mixing_routing_effects_presets_sidechain_and_automation() {
     rig.click("mixer.slot0.menu.preset.save");
     rig.text("Dark");
     rig.key("Enter");
-    assert_eq!(userpresets::of(PluginKind::Filter), ["Dark"], "{}", rig.app().status);
+    assert_eq!(userpresets::of(PluginKind::Filter, None), ["Dark"], "{}", rig.app().status);
     rig.click("mixer.5.select");
     rig.click("mixer.slot0");
     rig.click("mixer.slot0.menu.filter");

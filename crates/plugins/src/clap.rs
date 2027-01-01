@@ -158,7 +158,7 @@ impl Drop for Library {
 }
 
 /// The file the system loads for the plugin at `path`: on macOS a bundle's executable.
-fn module_file(path: &Path) -> PathBuf {
+pub(crate) fn module_file(path: &Path) -> PathBuf {
     if cfg!(target_os = "macos") && path.is_dir() {
         let name = path.file_stem().unwrap_or_default();
         return path.join("Contents").join("MacOS").join(name);

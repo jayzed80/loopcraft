@@ -7,6 +7,7 @@
 
 use std::sync::Arc;
 
+use craft::host::target::Backend;
 use craft::keymap::{Binding, Chord, CommandDef, CommandRef, Key, Keymap, ModalRule, Mods, Overrides, Platform, Scope, Scopes};
 use craft::ui::contract::Tracked;
 use craft::ui::runtime::commands::{
@@ -15,6 +16,7 @@ use craft::ui::runtime::commands::{
 };
 use craft::ui::runtime::env::{RootEnv, WindowKey};
 use craft::ui::runtime::frame::FrameInput;
+use craft::ui::runtime::windows::WindowHost;
 use craft::ui::shell::{AppShell, Slot, SlotSize, embed, slots};
 use loopcraft_engine::pianoroll::{InputKeys, InputSource};
 use loopcraft_engine::views::Layout;
@@ -79,6 +81,8 @@ mod tests_agent;
 #[cfg(test)]
 mod tests_extras;
 #[cfg(test)]
+mod tests_grants;
+#[cfg(test)]
 mod tests_journeys;
 #[cfg(test)]
 mod tests_journeys2;
@@ -88,6 +92,7 @@ mod tests_keyboard;
 mod tests_stack;
 pub mod theme;
 mod toolbar;
+mod typing;
 mod welcome;
 mod widgets;
 mod workspace;
@@ -293,6 +298,26 @@ pub(crate) struct Transport {
     pub tick: f64,
 }
 
+/// Where the first pass of `events` ends if they need more than one: after a pointer button, and before a Tab that comes
+/// after other keys, as it moves the focus. The repeats of a held Tab share a pass.
+fn end_of_pass(events: &[egui::Event]) -> Option<usize> {
+    let mut has_keys = false;
+    events.iter().enumerate().find_map(|(at, event)| match event {
+        egui::Event::PointerButton { .. } => Some(at + 1),
+        egui::Event::Key { key: egui::Key::Tab, pressed: true, .. } => has_keys.then_some(at),
+        _ => {
+            has_keys |= matches!(event, egui::Event::Key { .. } | egui::Event::Text(_));
+            None
+        }
+    })
+}
+
+/// Whether `event` is a press, typing, scrolling or what a screen reader does. (A pointer that only moves asks for nothing.)
+fn is_deliberate(event: &egui::Event) -> bool {
+    use egui::Event::{AccessKitActionRequest, Key, MouseWheel, PointerButton, Text, Touch};
+    matches!(event, PointerButton { .. } | Key { .. } | Text(_) | MouseWheel { .. } | Touch { .. } | AccessKitActionRequest(_))
+}
+
 /// The binding a shortcut as the preferences spell it (`Ctrl+Shift+K`, see
 /// [`control::parse_shortcut`]) stands for on `platform`; `None` for no shortcut, or one the
 /// keymap has no key for.
@@ -392,9 +417,14 @@ fn command_tables(defs: Vec<CommandDef>, generation: u64, prefs: &prefs::Prefs, 
     let keymap = Keymap::new(defs.clone(), scopes, platform).with_overrides(shortcut_overrides(prefs, platform));
     // A refused catalog leaves every engine shortcut and menu state out: the hint well says why.
     // Alt+F8 is the browser's key, as in every version of the app: the framework's keyboard
-    // resize of a floating window gives it up (its title-row menu still offers Size).
+    // resize of a floating window gives it up (its title-row menu still offers Size). Shift+Alt+T
+    // adds a time signature change: the framework's Saturation blend mode, which no panel here
+    // offers, gives it up too.
     match AppCatalog::new(defs, generation) {
-        Ok(catalog) => (keymap, Some(catalog.replace_defaults(WindowCommand::Size.id(), Vec::new())), String::new()),
+        Ok(catalog) => {
+            let catalog = catalog.replace_defaults(WindowCommand::Size.id(), Vec::new()).replace_defaults("blendMode.saturation", Vec::new());
+            (keymap, Some(catalog), String::new())
+        }
         Err(error) => (keymap, None, format!("The commands' shortcuts and menu states are not available: {error}")),
     }
 }
@@ -407,6 +437,8 @@ struct HeldKey(u8, HeldChannel, Option<f64>, Option<f32>, MidiSource, u64);
 
 pub struct LoopcraftApp {
     waiting_input: Vec<egui::Event>,
+    /// The events of the last frame, if it ran no pass: they come again before the new ones.
+    unpassed_input: Vec<egui::Event>,
     late_input: bool,
     refresh_clip_hits: bool,
     /// Escape in the part of the input queue shown this frame, before key dispatch.
@@ -463,6 +495,8 @@ pub struct LoopcraftApp {
     sustained: Vec<(u8, HeldChannel, MidiSource)>,
     /// The keys and on-screen note controls down on each channel, and the pitch each sounds.
     keyed: Vec<(HeldChannel, MidiSource, InputKeys)>,
+    /// The typing keyboard's keys that are down.
+    typing: typing::TypingKeys,
     /// Keys held on the rack preview's MIDI channel (see [`rack::midi`]).
     previewed: Vec<rack::Previewed>,
     /// The channel a MIDI keyboard's pitch wheel bent, while it is off its middle, and the MIDI
@@ -515,6 +549,8 @@ pub struct LoopcraftApp {
     rack_stamps: dock::Stamps,
     /// Which player's preset menu was visible, for its button's expanded state.
     pub(crate) soundfont_menu: Option<usize>,
+    /// What is typed into the SoundFont preset menu's search box.
+    pub(crate) soundfont_search: String,
     /// The page each open plugin editor shows.
     pub(crate) plugin_pages: std::collections::HashMap<PluginTarget, usize>,
     /// The pad each drum kit shows (by channel id), and the pad copied (channel id and pad).
@@ -534,7 +570,7 @@ pub struct LoopcraftApp {
     /// The scripts window's prompt.
     pub(crate) script_prompt: scripts::Prompt,
     /// The one pick the host has outstanding, and what its answer runs.
-    pub(crate) pick: Option<(craft::host::PickId, dialogs::Then)>,
+    pub(crate) pick: Option<(craft::host::PickId, dialogs::Waiting<dialogs::Then>)>,
     /// Every hosted dialog of the app.
     pub(crate) dialogs: craft::ui::dialog::DialogHost,
     /// What the open dialogs go on to run, the pick asked for and the chosen exit.
@@ -583,7 +619,7 @@ impl LoopcraftApp {
         let platform = Platform::current();
         let prefs = prefs::stored();
         let mut scripts = scripts::Listed::default();
-        scripts.refresh(false, 0.0);
+        scripts.refresh(&session, false, 0.0);
         let generation = 1;
         let (keymap, catalog, status) = command_tables(catalog_defs(scripts.names(), platform), generation, &prefs, platform);
         let desk = dock::Desk::from_view(&session.view);
@@ -605,6 +641,7 @@ impl LoopcraftApp {
             piano: piano::View::default(),
             playlist: playlist::View::default(),
             waiting_input: Vec::new(),
+            unpassed_input: Vec::new(),
             late_input: false,
             refresh_clip_hits: false,
             gesture_escape: false,
@@ -621,6 +658,7 @@ impl LoopcraftApp {
             pedal: Vec::new(),
             sustained: Vec::new(),
             keyed: Vec::new(),
+            typing: typing::TypingKeys::default(),
             previewed: Vec::new(),
             bent: None,
             wheel: 0.0,
@@ -649,6 +687,7 @@ impl LoopcraftApp {
             rack_stamps: dock::Stamps::default(),
             rack_graph_kind: rack::Graph::default(),
             soundfont_menu: None,
+            soundfont_search: String::new(),
             plugin_pages: Default::default(),
             pad_selected: Default::default(),
             pad_copied: None,
@@ -679,8 +718,8 @@ impl LoopcraftApp {
         self
     }
 
-    /// Offers to recover work left behind by a session that did not end cleanly, and keeps a
-    /// recovery copy of this one. For hosts with a real user (not the snapshot harness).
+    /// Offers to recover work left behind by a session that crashed or was closed without asking, and
+    /// keeps a recovery copy of this one. For hosts with a real user (not the snapshot harness).
     pub fn with_recovery(mut self) -> Self {
         self.recovery = true;
         // Asks only when a recovery copy is there.
@@ -699,7 +738,7 @@ impl LoopcraftApp {
         // The running platform's services: in the browser it answers none and lists no monitors.
         #[cfg(target_arch = "wasm32")]
         let windows: Arc<dyn craft::window::system::WindowSystem> = Arc::new(craft::window::system::SystemWindows);
-        self.install_with(&cc.egui_ctx, windows, system, None)
+        self.install_with(&cc.egui_ctx, windows, system, Backend::default(), None)
     }
 
     /// Install the same window policy the native host used to choose its decorations.
@@ -709,17 +748,18 @@ impl LoopcraftApp {
         mut self,
         cc: &eframe::CreationContext<'_>,
         system: SystemReader,
+        backend: Backend,
         decision: craft::window::policy::Decision,
     ) -> Result<Self, craft::ui::InstallError> {
         self.chrome = matches!(decision.frame, craft::window::policy::Frame::Integrated(_));
-        self.install_with(&cc.egui_ctx, embed::listed_monitors(cc), system, Some(decision))
+        self.install_with(&cc.egui_ctx, embed::listed_monitors(cc), system, backend, Some(decision))
     }
 
     /// The install body on a bare context with no system to follow (the perf rig, the install
     /// test): every machine draws them alike.
     #[cfg(test)]
     pub(crate) fn install_on(self, ctx: &egui::Context, windows: Arc<dyn craft::window::system::WindowSystem>) -> Result<Self, craft::ui::InstallError> {
-        self.install_with(ctx, windows, SystemReader::unwatched(), None)
+        self.install_with(ctx, windows, SystemReader::unwatched(), Backend::default(), None)
     }
 
     /// Runs `embed::install` with the app's spec and fonts on `ctx`, then registers the glyphs
@@ -730,11 +770,13 @@ impl LoopcraftApp {
         ctx: &egui::Context,
         windows: Arc<dyn craft::window::system::WindowSystem>,
         system: SystemReader,
+        backend: Backend,
         decision: Option<craft::window::policy::Decision>,
     ) -> Result<Self, craft::ui::InstallError> {
         // The install waits up to a second for the reader's first answer, so the first frame is
         // drawn in the system's contrast, motion and text scale.
-        let spec = craft::ui::InstallSpec::new(craft::host::target::ShellInfo::current(), windows).app_id(APP_ID).system(system).looks(looks::looks());
+        let shell = craft::host::target::ShellInfo::current().backend(backend);
+        let spec = craft::ui::InstallSpec::new(shell, windows).app_id(APP_ID).system(system).looks(looks::looks());
         let spec = if let Some(decision) = decision { spec.frame(decision) } else { spec };
         // In the browser the page opens links itself.
         #[cfg(not(target_arch = "wasm32"))]
@@ -746,10 +788,21 @@ impl LoopcraftApp {
         Ok(self)
     }
 
+    /// Puts the events that come again, as no pass ran for them, before those that wait. Gives the new ones.
+    fn take_back_unpassed_input(&mut self, mut events: Vec<egui::Event>) -> Vec<egui::Event> {
+        let unpassed = std::mem::take(&mut self.unpassed_input);
+        if !events.starts_with(&unpassed) {
+            return events;
+        }
+        let new = events.split_off(unpassed.len());
+        self.waiting_input.splice(0..0, events);
+        new
+    }
+
     /// Give each pointer press and release its own pass. Craft already defers
     /// events after the first press. Keep that tail here too, so the editors
     /// know while input waits and a release cannot share a pass with the next
-    /// press. Moves and modifier changes stay in their original order.
+    /// press. A Tab after other keys waits too. Moves and modifier changes stay in their original order.
     pub fn pace_input(&mut self, events: Vec<egui::Event>) -> Vec<egui::Event> {
         self.late_input = self.input_waits();
         let mut taken = std::mem::take(&mut self.waiting_input);
@@ -767,8 +820,8 @@ impl LoopcraftApp {
             self.waiting_input = taken.split_off(1);
             return taken;
         }
-        if let Some(button) = taken.iter().position(|e| matches!(e, egui::Event::PointerButton { .. })) {
-            self.waiting_input = taken.split_off(button + 1);
+        if let Some(end) = end_of_pass(&taken) {
+            self.waiting_input = taken.split_off(end);
         } else if let [
             ..,
             egui::Event::MouseWheel {
@@ -800,11 +853,29 @@ impl LoopcraftApp {
         self.late_input || self.input_waits()
     }
 
+    /// The lists are the user's again once they use the app, but not while an agent's input is under way.
+    fn follow_user(&mut self, events: &[egui::Event]) {
+        if self.session.grants().is_none() && events.iter().any(is_deliberate) {
+            self.session.show_to(None);
+        }
+    }
+
+    /// [`Self::follow_user`] in a panel with a window of its own, whose input [`Self::before_input`] does not see.
+    fn follow_user_in(&mut self, ui: &egui::Ui) {
+        if ui.ctx().viewport_id() != egui::ViewportId::ROOT {
+            let events = ui.input(|input| input.events.clone());
+            self.follow_user(&events);
+            self.let_go_for_user(ui.ctx(), &events);
+        }
+    }
+
     /// The one pre-input step: runs the commands the last frame fired, hands the runtime this
     /// frame's root env, command states, bindings and host, then queues the control channel's
     /// input requests. Both the window and the eframe harness use `raw_input_hook` once per
     /// frame. The perf rig drives the context directly and calls this method itself.
     pub fn before_input(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        // (What a client asks for is queued below.)
+        self.follow_user(&raw.events);
         let platform = craft::keymap::egui::platform(ctx);
         embed::before_input(ctx, |output| {
             for fired in output.fired.iter() {
@@ -819,7 +890,7 @@ impl LoopcraftApp {
             // them as it is handed over. The scripts are listed again when they may have changed
             // ([`scripts::Listed::refresh`]), so a script given its first shortcut is a command the
             // keymap knows.
-            if self.scripts.refresh(self.session.view.settings == Some(prefs::Tab::Keyboard), self.now) {
+            if self.scripts.refresh(&self.session, self.session.view.settings == Some(prefs::Tab::Keyboard), self.now) {
                 self.list_commands(&prefs, platform);
             }
             self.keymap.set_overrides(shortcut_overrides(&prefs, platform));
@@ -846,14 +917,19 @@ impl LoopcraftApp {
             if self.session.typing_keyboard {
                 let ctx = ctx.clone();
                 commands = commands.played_keys(PlayedKeys::new(move |key, physical| {
-                    typing_note(key, physical).is_some() && !Key::from_egui(key).is_some_and(|key| binds_scoped(&ctx, &Chord::plain(key)))
+                    typing::typing_note(key, physical).is_some() && !Key::from_egui(key).is_some_and(|key| binds_scoped(&ctx, &Chord::plain(key)))
                 }));
             }
             FrameInput::new(theme::root_env(&prefs, RootEnv::new())).commands(commands).host(self.host.clone())
         });
+        // A hidden window's `logic` finds the last pass's time in the context, not this one.
+        self.now = raw.time.unwrap_or(self.now);
         // Pace native batches before egui receives them. The framework already schedules
         // synthetic control-channel gestures across frames through the window host.
-        raw.events = self.pace_input(std::mem::take(&mut raw.events));
+        let in_sight = self.unpassed_input.is_empty();
+        let new = self.take_back_unpassed_input(std::mem::take(&mut raw.events));
+        self.typing.read(&new, raw.focused, WindowHost::of(ctx).shell().backend == Backend::Wayland, self.now);
+        raw.events = self.pace_input(new);
         // A press queued behind a release belongs to this window's loss of
         // focus too. Let the editors cancel it with this batch, before the
         // next frame can deliver it as a fresh press to a refocused window.
@@ -871,9 +947,12 @@ impl LoopcraftApp {
         self.gesture_escape = raw.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Escape, pressed: true, .. }))
             && !self.dialogs.shows_modal()
             && !craft::ui::runtime::overlay::any_open(ctx, craft::ui::runtime::overlay::OpenFilter::Modal);
-        if self.input_waits() {
+        // Without a pass nothing takes it.
+        if in_sight && self.input_waits() {
             ctx.request_repaint();
         }
+        self.unpassed_input.clone_from(&raw.events);
+        self.let_go_for_user(ctx, &raw.events);
         self.take_control_input(ctx);
     }
 
@@ -925,7 +1004,8 @@ impl LoopcraftApp {
     // The request goes out in `dialogs::show`, through the frame's host (the same `Arc` as
     // `self.host`), which also forgets the pick it replaces: one place sends picks.
     pub(crate) fn pick(&mut self, dialog: FileDialog, then: dialogs::Then) {
-        self.pending.ask_file(dialog, then);
+        let waiting = dialogs::Waiting::new(self, then);
+        self.pending.ask_file(dialog, waiting);
     }
 
     /// For hosts with an audio input: Options ▸ Record audio input captures it into the playlist.
@@ -1016,6 +1096,7 @@ impl LoopcraftApp {
                 }),
                 // Kept it could not be for want of disk: what was recorded stays where it is.
                 Err(loopcraft_engine::Error::Io(e)) if file.frames() > 0 => {
+                    self.session.work_left_out();
                     // (What a full disk cut the take short to is told too.)
                     let trouble = file.trouble().map_or_else(String::new, |trouble| format!("{trouble}. "));
                     Err(format!("{trouble}{e}. The take is kept as it was recorded, in {}", file.keep()))
@@ -1024,6 +1105,7 @@ impl LoopcraftApp {
                 // short for the latency, or over before the punch region): it may be all there is.
                 // Nor one the project was to play as it was recorded: that file stays, said where.
                 Err(e) if (file.cut_short() || file.handed_over()) && file.frames() > 0 => {
+                    self.session.work_left_out();
                     let trouble = file.trouble().map_or_else(String::new, |trouble| format!("{trouble}. "));
                     Err(format!("{trouble}{e}. The take is kept as it was recorded, in {}", file.keep()))
                 }
@@ -1095,7 +1177,11 @@ impl LoopcraftApp {
                     (self.take, self.waited) = (Some(pos), waiting);
                     (self.rec.started, self.rec.lap, self.rec.whole, self.rec.clipped) = (self.now, lap, explicit.is_none(), false);
                 }
-                Err(e) => self.status = format!("Audio recording did not start: {e}. Choose an input under Options > Audio settings"),
+                Err(e) => {
+                    // (Where the take may not be written, another input is no help.)
+                    let help = if self.session.take_file().is_ok() { ". Choose an input under Options > Audio settings" } else { "" };
+                    self.status = format!("Audio recording did not start: {e}{help}");
+                }
             }
         }
     }
@@ -1228,9 +1314,9 @@ impl LoopcraftApp {
             _ => None,
         };
         let pick = dialog.filter(|_| params.get("path").is_none());
-        // The answer to the unsaved question, or a pick's word that the guard passed before it, is
-        // for this call only.
+        // The answer to the unsaved question, also to one before the pick, is for this call only.
         let confirmed = self.pending.take_confirmed();
+        let let_go = confirmed.then(|| self.work());
         // Anything that throws the open project away asks first when there is unsaved work.
         // (Every demo song and starter template has a command of its own under these two ids.)
         let discards = matches!(id, "file.new" | "file.open" | "file.openZip" | "file.revert" | "file.exit" | "file.recent" | "file.restoreBackup")
@@ -1242,11 +1328,11 @@ impl LoopcraftApp {
             dialogs::ask_jobs(self, id, params);
             return;
         }
-        if discards {
-            // A take in progress belongs to the project that is about to go.
-            self.end_take();
+        if discards && !confirmed {
+            self.take_in_work();
         }
-        if discards && self.session.dirty && !confirmed {
+        if discards && self.has_unsaved_work() && !confirmed {
+            self.pending.plugins_asked_at = None;
             dialogs::ask_unsaved(self, id, params);
             return;
         }
@@ -1279,6 +1365,14 @@ impl LoopcraftApp {
             self.ask("Time signature", &signature, "pattern.timeSignature", json!({}));
             return;
         }
+        // A signature change without its signature asks for it, at the song's playhead (the start of the song in pattern mode, as the tempo lane reads).
+        if id == "marker.signature" && params.get("numerator").is_none() && params.get("name").is_none() {
+            let at = if self.session.song_mode { self.transport.tick as loopcraft_project::Tick } else { 0 };
+            let bars = self.session.project.bars();
+            let signature = format!("{}/{}", bars.at(at).beats, bars.at(at).unit);
+            self.ask("Time signature", &signature, "marker.signature", json!({"tick": at}));
+            return;
+        }
         if id == "file.saveAsTemplate" {
             self.ask("Template name", "", "file.saveAsTemplate", json!({}));
             return;
@@ -1301,10 +1395,10 @@ impl LoopcraftApp {
         if matches!(id, "pattern.quickRender" | "playlist.consolidate" | "mixer.renderTracks") {
             params["background"] = json!(true);
         }
-        // The answer runs this again with the path; the questions above were asked before the pick,
-        // so it carries that their guard passed and is not asked twice.
+        // The answer runs this again with the path. What was let go before the pick is not asked
+        // about twice; what changes until the path is there is.
         if let Some((dialog, command)) = pick {
-            self.pick(dialog, dialogs::Then::Run(command, params, discards));
+            self.pick(dialog, dialogs::Then::Run(command, params, let_go.filter(|_| discards)));
             return;
         }
         // A MIDI file is imported in more than one way: its dialog asks how, and runs this again with the answer.
@@ -1344,7 +1438,11 @@ impl LoopcraftApp {
         }
         let result = self.exec(id, params);
         match id {
-            "file.exit" => self.pending.request_exit(),
+            "file.exit" => {
+                // Seen to here: `logic` asks for the exits that come from outside.
+                self.session.view.tools.exit = false;
+                self.pending.request_exit(let_go);
+            }
             "edit.cut" => self.piano.selected.clear(),
             "tools.lastTweaked" => {
                 let label = result.as_ref().and_then(|tweak| tweak["label"].as_str());
@@ -1501,6 +1599,60 @@ impl LoopcraftApp {
         }
         self.record(json!({"to": departure, "from": arrival, "seek": !wrapped}));
         self.write_next_lap(Some(arrival));
+    }
+
+    /// Whether notes were played that are in the project only once the take ends: those still held,
+    /// and those that wait for the next lap.
+    fn notes_to_finish(&self) -> bool {
+        self.session.live.recording_pass() && (!self.next_lap.is_empty() || self.held.iter().any(|HeldKey(_, _, start, ..)| start.is_some()))
+    }
+
+    /// The work there is now, to tell later whether more came.
+    fn work(&self) -> dialogs::Work {
+        dialogs::Work { revision: self.session.revision, edits: self.session.editor_edits() }
+    }
+
+    /// Whether leaving the project would lose anything: its unsaved changes, and edits in the audio
+    /// editor that are not applied yet.
+    fn has_unsaved_work(&self) -> bool {
+        self.session.dirty || self.session.editor_pending()
+    }
+
+    /// Takes into the project the work that is not in it yet. Whatever asks about unsaved work does
+    /// so first. The edits of the audio editor stay where they are until the user answers: applying
+    /// them writes a file.
+    fn take_in_work(&mut self) {
+        self.finish_work_under_way();
+        self.session.take_in_plugin_edits();
+    }
+
+    /// Finishes what the project has only once it ends: takes of audio, of a performance and of
+    /// notes.
+    fn finish_work_under_way(&mut self) {
+        let taking = self.take.is_some();
+        self.end_take();
+        // What it says of the take (where one that was refused is) stays, whatever the rest says.
+        let told = if taking { self.status.clone() } else { String::new() };
+        if self.session.perform.take.is_some() {
+            self.exec("perform.record", json!({"on": false}));
+        }
+        if self.notes_to_finish() {
+            self.end_note_take();
+        }
+        if !told.is_empty() {
+            self.status = told;
+        }
+    }
+
+    /// Ends the take of notes, if one is running, as Stop does: where the renderer is by now, past
+    /// the moves it made since the last frame.
+    fn end_note_take(&mut self) {
+        if self.session.live.recording_pass() {
+            self.exec("transport.stop", json!({}));
+            self.recording_move = self.session.with_renderer(|r| r.take_recording_move());
+            self.recording = false;
+            self.record_pass();
+        }
     }
 
     /// Finish the recorded durations while leaving sounding keys and pedal ownership intact.
@@ -1929,26 +2081,40 @@ impl LoopcraftApp {
     /// The computer keyboard as a two-octave piano for the selected channel: Z S X D C… from C5,
     /// Q 2 W 3 E… from C6 (see [`Self::input_key`]). The keys are where those are on a US keyboard,
     /// whatever the system's layout prints on them, so QWERTZ and AZERTY play the same shape
-    /// ([`typing_note`]). It plays the keys of this pass that no component claimed (a field being
+    /// ([`typing::typing_note`]). It plays the keys of this pass that no component claimed (a field being
     /// typed in and a focused control keep theirs, and so does a shortcut with a modifier; a bare
     /// one gives a piano key up, see [`Self::before_input`]). A frame's key events reach only its
     /// first pass, so a pass run again plays no key twice.
     fn typing_keyboard(&mut self, ctx: &egui::Context) {
-        // A field being typed in keeps its keys.
-        if !self.session.typing_keyboard || ctx.text_edit_focused() {
-            return;
+        self.unpassed_input.clear();
+        let unclaimed = if ctx.text_edit_focused() { Vec::new() } else { craft::ui::runtime::keys::unclaimed_events(ctx) };
+        let on = self.session.typing_keyboard;
+        let changes = ctx.input(|i| {
+            let pass = typing::Pass { events: &i.raw.events, waiting: &self.waiting_input, focused: i.raw.focused };
+            self.typing.play(on, &pass, &unclaimed, self.now)
+        });
+        if self.input_waits() {
+            ctx.request_repaint();
         }
-        let events: Vec<(u8, bool)> = craft::ui::runtime::keys::unclaimed_events(ctx)
-            .into_iter()
-            .filter_map(|e| match e {
-                egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers } if !modifiers.any() => {
-                    Some((typing_note(key, physical_key)?, pressed))
-                }
-                _ => None,
-            })
-            .collect();
-        for (offset, pressed) in events {
-            self.input_key(InputSource::Typing, loopcraft_project::ROOT_KEY + offset, pressed, None);
+        self.play_typed(ctx, changes);
+    }
+
+    /// Ends the typing keyboard's notes in a frame without a pass, which a hidden window gets
+    /// ([`Self::typing_keyboard`] does it in a pass).
+    fn typing_keyboard_without_a_pass(&mut self, ctx: &egui::Context) {
+        // A pass moves the context's time to the frame's.
+        if ctx.input(|i| i.time) < self.now {
+            let changes = self.typing.without_a_pass(self.session.typing_keyboard, self.now);
+            self.play_typed(ctx, changes);
+        }
+    }
+
+    fn play_typed(&mut self, ctx: &egui::Context, changes: Vec<typing::Change>) {
+        for (note, on) in changes {
+            self.input_key(InputSource::Typing, note, on, None);
+        }
+        if let Some(at) = self.typing.next_look() {
+            ctx.request_repaint_after_secs((at - self.now).max(0.0) as f32);
         }
     }
 
@@ -1965,7 +2131,7 @@ impl LoopcraftApp {
     /// What the renderer reported since the last frame: the transport, the record markers and the
     /// meters. Once a frame, from `logic`.
     fn begin_frame(&mut self, ctx: &egui::Context) {
-        self.now = ctx.input(|i| i.time);
+        self.now = self.now.max(ctx.input(|i| i.time));
         self.rec.frame = ctx.cumulative_frame_nr();
         // The spectra are asked for by the analyser editors that are open (`plugin::spectrum`).
         let windows = &self.plugin_windows;
@@ -1975,10 +2141,9 @@ impl LoopcraftApp {
             self.recording_move = r.take_recording_move();
             r.take_record()
         });
-        // The song passed a record marker: recording starts there.
         if record && !self.session.live.armed {
-            // Only arms: a stop marker may have stopped the song since, and it stays stopped.
-            self.exec("transport.record", json!({"on": true, "play": false}));
+            // (Arming answers with nothing to show, and cannot fail.)
+            let _ = self.session.record_at_marker();
         }
         self.load_meter.sample(self.now, self.heard.load.average);
         let playing = self.heard.playing;
@@ -2120,15 +2285,14 @@ impl eframe::App for LoopcraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         self.updates.start_pending_update();
         // The window closed mid-take: the recording is still written to disk.
-        self.end_take();
+        dialogs::end_last_take(self);
+        // Work that was offered and not answered stays, and so does another window's.
+        if self.recovery {
+            dialogs::settle_recovery(self);
+        }
         // Options switched from the toolbar and the menus are remembered too.
         if self.settings.persistent() {
             self.exec("options.set", json!({}));
-        }
-        // A clean exit: whatever was unsaved was let go on purpose. Work that was offered and not
-        // answered was not, nor was another window's.
-        if self.recovery {
-            self.session.clear_autosave();
         }
     }
 
@@ -2151,6 +2315,7 @@ impl eframe::App for LoopcraftApp {
             self.send_program_changes();
             self.record_pass();
             self.keyboards();
+            self.typing_keyboard_without_a_pass(ctx);
             self.midi_output(self.now);
             self.record_audio();
             plugin::follow_windows(self);
@@ -2162,9 +2327,9 @@ impl eframe::App for LoopcraftApp {
             }
             controllers::follow(self);
             // File > Exit run as a command from outside (`invoke` sees to its own): it gets the
-            // question about unsaved changes too.
-            if std::mem::take(&mut self.session.view.tools.exit) {
-                self.invoke("file.exit");
+            // question about unsaved changes too, asked by whoever ran it.
+            if let Some(grants) = self.session.take_exit() {
+                dialogs::Waiting::asked_under(grants, "file.exit").run(self, |app, id| app.invoke(id));
             }
             if self.recovery {
                 dialogs::autosave(self, ctx);
@@ -2241,47 +2406,6 @@ pub(crate) fn painted_grid(out: &egui::FullOutput, grid: egui::Rect) -> Vec<(f32
             _ => None,
         })
         .collect()
-}
-
-/// The semitone above C5 that a key of the typing keyboard plays: `key` is the name the layout
-/// gives it, `physical` its place on a US keyboard (none for a key sent by name, from the control
-/// channel or a test: its name is its place). `None` for a key that plays nothing, and for a
-/// keypad digit that moves the cursor with Num Lock off (it has a digit's place).
-fn typing_note(key: egui::Key, physical: Option<egui::Key>) -> Option<u8> {
-    use egui::Key as K;
-    let moves = [K::ArrowDown, K::ArrowLeft, K::ArrowRight, K::ArrowUp, K::Home, K::End, K::PageUp, K::PageDown, K::Insert, K::Delete];
-    if moves.contains(&key) {
-        return None;
-    }
-    let key = physical.unwrap_or(key);
-    const KEYS: [(K, u8); 25] = [
-        (K::Z, 0),
-        (K::S, 1),
-        (K::X, 2),
-        (K::D, 3),
-        (K::C, 4),
-        (K::V, 5),
-        (K::G, 6),
-        (K::B, 7),
-        (K::H, 8),
-        (K::N, 9),
-        (K::J, 10),
-        (K::M, 11),
-        (K::Q, 12),
-        (K::Num2, 13),
-        (K::W, 14),
-        (K::Num3, 15),
-        (K::E, 16),
-        (K::R, 17),
-        (K::Num5, 18),
-        (K::T, 19),
-        (K::Num6, 20),
-        (K::Y, 21),
-        (K::Num7, 22),
-        (K::U, 23),
-        (K::I, 24),
-    ];
-    KEYS.iter().find(|(k, _)| *k == key).map(|&(_, offset)| offset)
 }
 
 #[cfg(test)]
@@ -2432,18 +2556,18 @@ mod tests {
     fn the_typing_keyboard_maps_the_us_rows_and_ignores_every_other_key() {
         use egui::Key as K;
         let notes: Vec<_> =
-            [K::Z, K::S, K::X, K::M, K::Q, K::Num2, K::W, K::Y, K::Num7, K::U, K::I].into_iter().map(|key| typing_note(key, Some(key))).collect();
+            [K::Z, K::S, K::X, K::M, K::Q, K::Num2, K::W, K::Y, K::Num7, K::U, K::I].into_iter().map(|key| typing::typing_note(key, Some(key))).collect();
         assert_eq!(notes, [0, 1, 2, 11, 12, 13, 14, 21, 22, 23, 24].map(Some));
         for key in [K::A, K::F, K::K, K::L, K::O, K::P, K::Num1, K::Num4, K::Num8, K::Num0, K::Escape, K::Space, K::Enter, K::F1, K::Comma] {
-            assert_eq!((typing_note(key, Some(key)), typing_note(key, None)), (None, None), "{key:?} plays nothing");
+            assert_eq!((typing::typing_note(key, Some(key)), typing::typing_note(key, None)), (None, None), "{key:?} plays nothing");
         }
         // Keypad 2, 3, 6, 7 with Num Lock off move the cursor, though they are where digits are.
         for (key, place) in [(K::ArrowDown, K::Num2), (K::PageDown, K::Num3), (K::ArrowRight, K::Num6), (K::Home, K::Num7), (K::Delete, K::Z)] {
-            assert_eq!(typing_note(key, Some(place)), None, "{key:?} plays nothing");
+            assert_eq!(typing::typing_note(key, Some(place)), None, "{key:?} plays nothing");
         }
         // A number-row key plays by its place whatever the layout prints on it (AZERTY's " on 3).
-        assert_eq!(typing_note(K::Num2, Some(K::Num2)), Some(13));
-        assert_eq!(typing_note(K::Quote, Some(K::Num3)), Some(15));
+        assert_eq!(typing::typing_note(K::Num2, Some(K::Num2)), Some(13));
+        assert_eq!(typing::typing_note(K::Quote, Some(K::Num3)), Some(15));
     }
 
     #[test]
@@ -2490,6 +2614,420 @@ mod tests {
         rig.h.state_mut().session.typing_keyboard = false;
         assert!(strike(&mut rig, K::L, Some(K::U)).is_empty());
         assert_eq!(rig.app().session.song_mode, song);
+    }
+
+    fn typed_key(key: egui::Key, physical_key: Option<egui::Key>, pressed: bool, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key, pressed, repeat: false, modifiers }
+    }
+
+    fn composing(text: &str) -> egui::Event {
+        egui::Event::Ime(egui::ImeEvent::Preedit { text: text.into(), active_range_chars: None })
+    }
+
+    /// Runs a frame that gets all of `events`, where the harness gives each a frame of its own.
+    fn in_one_frame(rig: &mut rig::Rig, events: impl IntoIterator<Item = egui::Event>) {
+        rig.h.input_mut().events.extend(events);
+        rig.frames(1);
+    }
+
+    /// Presses `keys` of a US keyboard, does `meanwhile`, and lets them go with `modifiers` down.
+    fn hold_through(rig: &mut rig::Rig, keys: &[egui::Key], meanwhile: fn(&mut rig::Rig), modifiers: egui::Modifiers) {
+        for key in keys {
+            rig.h.event(typed_key(*key, Some(*key), true, egui::Modifiers::NONE));
+        }
+        rig.frames(8);
+        assert_eq!(rig.app().held.len(), keys.len(), "the keys sound");
+        meanwhile(rig);
+        rig.frames(2);
+        // The last key repeats while it is held, and types into what has the keyboard by now.
+        for _ in 0..3 {
+            let repeat = typed_key(keys[keys.len() - 1], keys.last().copied(), true, modifiers);
+            in_one_frame(rig, [repeat, egui::Event::Text("t".into())]);
+        }
+        assert_eq!(rig.app().held.len(), keys.len(), "the notes last until their keys come up");
+        for key in keys {
+            rig.h.event(typed_key(*key, Some(*key), false, modifiers));
+        }
+        rig.frames(2);
+    }
+
+    #[test]
+    fn a_typed_note_ends_when_its_key_comes_up_whatever_has_the_keyboard_by_then() {
+        use egui::{Key as K, Modifiers as M};
+        use std::collections::BTreeSet;
+        type Moment = (&'static str, fn(&mut rig::Rig), M);
+        let moments: [Moment; 11] = [
+            ("nothing", |_| {}, M::NONE),
+            ("a rack step", |rig| rig.click("rack.0.step3"), M::NONE),
+            ("the tempo clicked", |rig| rig.click("transport.tempo"), M::NONE),
+            ("the tempo typed", |rig| rig.double_click("transport.tempo"), M::NONE),
+            ("a search", |rig| rig.click("browser.search"), M::NONE),
+            ("a dialog", |rig| dialogs::ask(rig.h.state_mut(), "Rename", "Verse", "pattern.rename", json!({})), M::NONE),
+            ("Shift", |_| {}, M::SHIFT),
+            ("Ctrl", |_| {}, M::CTRL),
+            ("Command", |_| {}, M::COMMAND),
+            ("Alt", |_| {}, M::ALT),
+            ("Shift in a search", |rig| rig.click("browser.search"), M::SHIFT),
+        ];
+        for (name, meanwhile, modifiers) in moments {
+            let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+            rig.frames(3);
+            rig.click("transport.record");
+            rig.click("transport.play");
+            hold_through(&mut rig, &[K::Z, K::Num3, K::T], meanwhile, modifiers);
+            assert!(rig.app().held.is_empty(), "{name}: a note stays on");
+            let session = &rig.app().session;
+            let written: BTreeSet<u8> = session.project.patterns[session.pattern].notes.values().flatten().map(|note| note.key).collect();
+            assert_eq!(written, BTreeSet::from([60, 75, 79]), "{name}: the notes are recorded");
+        }
+    }
+
+    #[test]
+    fn a_typed_note_ends_when_its_key_may_come_up_unseen() {
+        let moments: [(&str, fn(&mut rig::Rig), fn(&mut rig::Rig)); 3] = [
+            (
+                "an input method composing",
+                |rig| {
+                    rig.click("browser.search");
+                    rig.h.event(composing("ㅎ"));
+                },
+                |rig| {
+                    rig.h.event(composing(""));
+                    rig.click("rack.0.step3");
+                    rig.h.event(typed_key(egui::Key::Z, Some(egui::Key::Z), false, egui::Modifiers::NONE));
+                },
+            ),
+            ("another window", |rig| rig.h.event(egui::Event::WindowFocused(false)), |rig| rig.h.event(egui::Event::WindowFocused(true))),
+            (
+                "switched off",
+                |rig| _ = rig.run("options.typingKeyboard", json!({"on": false})),
+                |rig| {
+                    rig.run("options.typingKeyboard", json!({"on": true}));
+                    rig.h.event(typed_key(egui::Key::Z, Some(egui::Key::Z), false, egui::Modifiers::NONE));
+                },
+            ),
+        ];
+        let press = typed_key(egui::Key::Z, Some(egui::Key::Z), true, egui::Modifiers::NONE);
+        for (name, leave, come_back) in moments {
+            let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+            rig.frames(3);
+            rig.h.event(press.clone());
+            rig.frames(2);
+            assert_eq!(rig.app().held.len(), 1, "{name}: the key sounds");
+            leave(&mut rig);
+            rig.frames(2);
+            assert!(rig.app().held.is_empty(), "{name}: the note stays on");
+            come_back(&mut rig);
+            rig.h.event(press.clone());
+            rig.frames(2);
+            assert_eq!(rig.app().held.len(), 1, "{name}: the key plays again");
+        }
+    }
+
+    #[test]
+    fn a_typed_key_held_through_composing_is_silent_until_it_is_pressed_again() {
+        let [down, up] = [true, false].map(|pressed| typed_key(egui::Key::Z, Some(egui::Key::Z), pressed, egui::Modifiers::NONE));
+        // macOS keeps the key-up to itself if the key comes up while composing: it counts as up when it repeats no more.
+        for up_is_told in [true, false] {
+            let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+            rig.frames(3);
+            in_one_frame(&mut rig, [down.clone()]);
+            in_one_frame(&mut rig, [composing("ㅎ")]);
+            in_one_frame(&mut rig, [composing("")]);
+            for _ in 0..20 {
+                in_one_frame(&mut rig, [down.clone()]);
+                rig.frames(4);
+                assert!(rig.app().held.is_empty(), "the repeat of the key plays");
+            }
+            if up_is_told {
+                in_one_frame(&mut rig, [up.clone()]);
+            } else {
+                in_one_frame(&mut rig, [composing("ㅎ")]);
+                in_one_frame(&mut rig, [composing("")]);
+                rig.frames(40);
+            }
+            in_one_frame(&mut rig, [down.clone()]);
+            assert_eq!(rig.app().held.len(), 1, "key-up told {up_is_told}: the key plays again");
+            in_one_frame(&mut rig, [up.clone()]);
+            assert!(rig.app().held.is_empty(), "key-up told {up_is_told}: the note stays on");
+        }
+    }
+
+    #[test]
+    fn every_composition_of_a_frame_ends_the_typed_notes_that_sound_then() {
+        use egui::{Key as K, Modifiers as M};
+        let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+        rig.run("options.stepEdit", json!({"on": true}));
+        rig.run("transport.record", json!({}));
+        in_one_frame(&mut rig, [typed_key(K::Z, Some(K::Z), true, M::NONE)]);
+        in_one_frame(&mut rig, [composing("ㅎ"), composing(""), typed_key(K::X, Some(K::X), true, M::NONE), composing("ㅎ")]);
+        let written: Vec<_> = written_notes(&rig).iter().map(|note| (note.start, note.key)).collect();
+        assert_eq!(written, [(0, 60), (24, 62)], "each note has its step");
+        assert!(rig.app().held.is_empty(), "a note stays on");
+    }
+
+    #[test]
+    fn a_typed_note_lasts_while_ctrl_makes_cut_copy_or_paste_of_its_repeats() {
+        use egui::{Event as E, Key as K, Modifiers as M};
+        let ctrl = M::CTRL | M::COMMAND;
+        for (key, clip) in [(K::X, E::Cut), (K::C, E::Copy), (K::V, E::Paste("text".into()))] {
+            for ctrl_comes_up_first in [true, false] {
+                let case = format!("{key:?}, {clip:?}, Ctrl up first {ctrl_comes_up_first}");
+                let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+                rig.frames(3);
+                rig.click("transport.record");
+                rig.click("transport.play");
+                in_one_frame(&mut rig, [typed_key(key, Some(key), true, M::NONE)]);
+                in_one_frame(&mut rig, [E::ModifiersChanged(ctrl)]);
+                // What egui-winit makes of the first repeat, and of the next ones.
+                in_one_frame(&mut rig, [clip.clone(), typed_key(key, Some(key), false, ctrl)]);
+                for _ in 0..5 {
+                    in_one_frame(&mut rig, [clip.clone()]);
+                    rig.frames(3);
+                    assert_eq!(rig.app().held.len(), 1, "{case}: the note ends with its key down");
+                }
+                if ctrl_comes_up_first {
+                    in_one_frame(&mut rig, [E::ModifiersChanged(M::NONE)]);
+                    in_one_frame(&mut rig, [typed_key(key, Some(key), true, M::NONE)]);
+                    assert_eq!(rig.app().held.len(), 1, "{case}: the note ends with Ctrl");
+                    in_one_frame(&mut rig, [typed_key(key, Some(key), false, M::NONE)]);
+                } else {
+                    // No key-up comes.
+                    rig.frames(40);
+                }
+                assert!(rig.app().held.is_empty(), "{case}: the note stays on");
+                assert_eq!(written_notes(&rig).len(), 1, "{case}: one note is recorded");
+                in_one_frame(&mut rig, [E::ModifiersChanged(M::NONE)]);
+                in_one_frame(&mut rig, [typed_key(key, Some(key), true, M::NONE)]);
+                assert_eq!(rig.app().held.len(), 1, "{case}: the key plays again right after Ctrl");
+            }
+        }
+    }
+
+    #[test]
+    fn typed_keys_play_in_their_order_when_tabs_spread_their_frame_over_more() {
+        use egui::{Key as K, Modifiers as M};
+        // Tab moves the focus once the keys before it are done, and what follows waits.
+        let tab = [(K::Tab, true), (K::Tab, false)];
+        let [z, x] = [K::Z, K::X].map(|key| [(key, true), (key, false)]);
+        let cases = [
+            ([&z[..], &tab, &x[..1]].concat(), vec![(0, 60), (24, 62)], 1),
+            ([&z[..], &tab, &x].concat(), vec![(0, 60), (24, 62)], 0),
+            ([&z[..], &tab, &x, &tab, &[(K::C, true)]].concat(), vec![(0, 60), (24, 62), (48, 64)], 1),
+            // Z is still down when X goes down, so they share a step.
+            ([&z[..1], &tab, &x[..1], &z[1..]].concat(), vec![(0, 60), (0, 62)], 1),
+        ];
+        for (keys, notes, held) in cases {
+            let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+            rig.run("options.stepEdit", json!({"on": true}));
+            rig.run("transport.record", json!({}));
+            in_one_frame(&mut rig, keys.iter().map(|(key, pressed)| typed_key(*key, Some(*key), *pressed, M::NONE)));
+            rig.frames(4);
+            let mut written: Vec<_> = written_notes(&rig).iter().map(|note| (note.start, note.key)).collect();
+            written.sort_unstable();
+            assert_eq!((written, rig.app().held.len()), (notes, held), "{keys:?}");
+        }
+    }
+
+    #[test]
+    fn a_typed_key_that_a_shortcut_took_is_silent_until_it_is_pressed_again() {
+        use egui::{Key as K, Modifiers as M};
+        let mut session = Session::default();
+        session.view.piano_roll = true;
+        let mut rig = rig::Rig::with(session, 1.0 / 60.0);
+        rig.run("note.add", json!({"start": 0, "key": 72}));
+        let over = rig.rect("piano").center();
+        rig.send("ui.move", json!({"x": over.x, "y": over.y}));
+        in_one_frame(&mut rig, [egui::Event::ModifiersChanged(M::SHIFT), typed_key(K::C, Some(K::C), true, M::SHIFT)]);
+        assert_eq!(rig.app().piano.selected, [0], "Shift+C selects by color");
+        in_one_frame(&mut rig, [egui::Event::ModifiersChanged(M::NONE)]);
+        for _ in 0..3 {
+            in_one_frame(&mut rig, [typed_key(K::C, Some(K::C), true, M::NONE)]);
+            assert!(rig.app().held.is_empty(), "the repeat of the shortcut's key plays");
+        }
+        in_one_frame(&mut rig, [false, true].map(|pressed| typed_key(K::C, Some(K::C), pressed, M::NONE)));
+        assert_eq!(rig.app().held.len(), 1, "the key plays again");
+    }
+
+    #[test]
+    fn a_tab_ends_a_pass_only_after_other_keys() {
+        use egui::{Key as K, Modifiers as M};
+        let key = |key, pressed| typed_key(key, Some(key), pressed, M::NONE);
+        let tab = key(K::Tab, true);
+        let cases = [
+            (vec![tab.clone(); 30], None),
+            (vec![egui::Event::PointerMoved(egui::Pos2::ZERO), tab.clone(), key(K::X, true)], None),
+            (vec![key(K::X, true), tab.clone(), key(K::C, true)], Some(1)),
+            (vec![egui::Event::Text("x".into()), tab.clone()], Some(1)),
+            (vec![tab.clone(), key(K::Tab, false), tab], Some(2)),
+        ];
+        for (events, end) in cases {
+            assert_eq!(end_of_pass(&events), end, "{events:?}");
+        }
+    }
+
+    #[test]
+    fn a_typed_key_that_comes_up_under_another_name_ends_its_own_note() {
+        use egui::{Key as K, Modifiers as M};
+        // A QWERTZ Y whose release a browser sends by its letter alone, after Ctrl: the key may still be
+        // down, so its note lasts until it no longer repeats. And a key pressed by name, let go by its place.
+        for (down, up) in [((K::Y, Some(K::Z)), (K::Y, None)), ((K::Z, None), (K::Z, Some(K::Z)))] {
+            let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+            rig.frames(3);
+            rig.h.event(typed_key(down.0, down.1, true, M::NONE));
+            rig.frames(2);
+            assert_eq!(rig.app().held.len(), 1, "{down:?} sounds");
+            // Another key coming up leaves it alone.
+            rig.h.event(typed_key(K::X, Some(K::X), false, M::NONE));
+            rig.frames(2);
+            assert_eq!(rig.app().held.len(), 1, "{down:?} lasts");
+            rig.h.event(typed_key(up.0, up.1, false, M::NONE));
+            rig.frames(if up.1.is_none() { 40 } else { 2 });
+            assert!(rig.app().held.is_empty(), "{down:?} let go as {up:?} stays on");
+        }
+    }
+
+    #[test]
+    fn typed_keys_play_in_the_order_they_came_within_one_frame() {
+        let [down, up] = [true, false].map(|pressed| typed_key(egui::Key::Z, Some(egui::Key::Z), pressed, egui::Modifiers::NONE));
+        let left = egui::Event::WindowFocused(false);
+        let [starts, stops] = ["ㅎ", ""].map(composing);
+        let batches = [
+            (vec![&down, &up], 0),
+            (vec![&down, &up, &down], 1),
+            (vec![&down, &left], 0),
+            (vec![&left, &down], 1),
+            (vec![&down, &starts], 0),
+            (vec![&down, &stops], 1),
+            (vec![&starts, &stops, &down], 1),
+            (vec![&down, &starts, &stops, &down], 0),
+            (vec![&down, &starts, &stops, &up, &down], 1),
+        ];
+        for (events, sounding) in batches {
+            let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+            rig.frames(3);
+            in_one_frame(&mut rig, events.iter().map(|event| (*event).clone()));
+            rig.frames(1);
+            assert_eq!(rig.app().held.len(), sounding, "{events:?}");
+        }
+    }
+
+    #[test]
+    fn a_typed_key_pressed_as_another_comes_up_in_the_same_frame_is_played_with_it() {
+        use egui::{Key as K, Modifiers as M};
+        // Also when another window gets the keyboard in that frame.
+        for left in [None, Some(egui::Event::WindowFocused(false))] {
+            let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+            rig.run("options.stepEdit", json!({"on": true}));
+            rig.run("transport.record", json!({}));
+            in_one_frame(&mut rig, [typed_key(K::Z, Some(K::Z), true, M::NONE)]);
+            let keys = [typed_key(K::X, Some(K::X), true, M::NONE), typed_key(K::Z, Some(K::Z), false, M::NONE)];
+            in_one_frame(&mut rig, keys.into_iter().chain(left.clone()));
+            let written: Vec<_> = written_notes(&rig).iter().map(|note| (note.start, note.key)).collect();
+            assert_eq!(written, [(0, 60), (0, 62)], "{left:?}: keys held together share a step");
+        }
+    }
+
+    fn written_notes(rig: &rig::Rig) -> Vec<&loopcraft_project::Note> {
+        let session = &rig.app().session;
+        session.project.patterns[session.pattern].notes.values().flatten().collect()
+    }
+
+    /// Runs a frame of a hidden window, a second after the last: the input step and the logic, no pass.
+    /// Gives the events that eframe keeps for the next pass.
+    fn hidden_frame(rig: &mut rig::Rig, minimized: Option<bool>, events: &[egui::Event]) -> Vec<egui::Event> {
+        use eframe::App as _;
+        let ctx = rig.h.ctx.clone();
+        let focused = !events.contains(&egui::Event::WindowFocused(false));
+        let mut raw = egui::RawInput { time: Some(ctx.input(|i| i.time) + 1.0), events: events.to_vec(), focused, ..Default::default() };
+        raw.viewports.entry(raw.viewport_id).or_default().minimized = minimized;
+        let app = rig.h.state_mut();
+        app.raw_input_hook(&ctx, &mut raw);
+        _ = ctx.run_logic(&raw, |ctx| app.logic(ctx, &mut eframe::Frame::_new_kittest()));
+        raw.events
+    }
+
+    #[test]
+    fn a_typed_key_that_comes_up_in_a_hidden_window_ends_its_note_there() {
+        use egui::{Key as K, Modifiers as M};
+        let [down, up] = [true, false].map(|pressed| typed_key(K::Z, Some(K::Z), pressed, M::NONE));
+        let other = typed_key(K::X, Some(K::X), true, M::NONE);
+        let [starts, stops] = ["ㅎ", ""].map(composing);
+        // What sounds while the window is hidden, and once it is back: a key pressed meanwhile plays then.
+        let batches = [
+            (vec![], 1, 1),
+            (vec![&up], 0, 0),
+            (vec![&other], 1, 2),
+            (vec![&other, &up], 0, 1),
+            (vec![&up, &down], 0, 1),
+            (vec![&starts], 0, 0),
+            (vec![&starts, &stops, &down], 0, 0),
+            (vec![&starts, &stops, &up, &down], 0, 1),
+        ];
+        for (events, hidden, back) in batches {
+            for minimized in [Some(true), None] {
+                let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+                rig.frames(3);
+                in_one_frame(&mut rig, [down.clone()]);
+                let events: Vec<_> = events.iter().map(|event| (*event).clone()).collect();
+                let kept = hidden_frame(&mut rig, minimized, &events);
+                assert_eq!(rig.app().held.len(), hidden, "{events:?}, minimized {minimized:?}");
+                let kept = hidden_frame(&mut rig, minimized, &kept);
+                in_one_frame(&mut rig, kept);
+                assert_eq!(rig.app().held.len(), back, "{events:?}, back from minimized {minimized:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_typed_note_that_ends_in_a_hidden_window_is_as_long_in_the_score_log_as_it_was_held() {
+        let up = typed_key(egui::Key::Z, Some(egui::Key::Z), false, egui::Modifiers::NONE);
+        for (on, ends) in [(true, egui::Event::WindowFocused(false)), (true, up), (true, composing("ㅎ")), (false, composing(""))] {
+            for minimized in [Some(true), None] {
+                let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+                rig.frames(3);
+                in_one_frame(&mut rig, [typed_key(egui::Key::Z, Some(egui::Key::Z), true, egui::Modifiers::NONE)]);
+                rig.h.state_mut().session.typing_keyboard = on;
+                hidden_frame(&mut rig, minimized, std::slice::from_ref(&ends));
+                assert!(rig.app().held.is_empty(), "{ends:?}, on {on}, minimized {minimized:?}: the note stays on");
+                rig.run("tools.dumpScoreLog", json!({}));
+                let second = (1.0 / loopcraft_audio::ticks_to_secs(&rig.app().session.project, 1)).round() as u32;
+                let lengths: Vec<_> = written_notes(&rig).iter().map(|note| note.len).collect();
+                assert_eq!(lengths, [second], "{ends:?}, on {on}, minimized {minimized:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_typed_note_is_recorded_up_to_where_the_song_is_whatever_ends_it() {
+        let ends: [(&str, fn(&mut rig::Rig)); 5] = [
+            ("its key", |rig| in_one_frame(rig, [typed_key(egui::Key::Z, Some(egui::Key::Z), false, egui::Modifiers::NONE)])),
+            ("another window", |rig| in_one_frame(rig, [egui::Event::WindowFocused(false)])),
+            ("switched off", |rig| {
+                rig.h.state_mut().session.typing_keyboard = false;
+                rig.frames(1);
+            }),
+            ("minimised", |rig| _ = hidden_frame(rig, Some(true), &[egui::Event::WindowFocused(false)])),
+            // Wayland doesn't say that a window is out of sight.
+            ("hidden unannounced", |rig| _ = hidden_frame(rig, None, &[egui::Event::WindowFocused(false)])),
+        ];
+        for (name, end) in ends {
+            let mut rig = rig::Rig::with(Session::default(), 1.0 / 60.0);
+            rig.frames(3);
+            rig.click("transport.record");
+            rig.click("transport.play");
+            in_one_frame(&mut rig, [typed_key(egui::Key::Z, Some(egui::Key::Z), true, egui::Modifiers::NONE)]);
+            rig.frames(8);
+            // The song moves on between two frames.
+            let mut audio = vec![0.0; 2 * 24_000];
+            rig.h.state_mut().session.with_renderer(|r| r.render(&mut audio));
+            let before = rig.app().transport.tick;
+            end(&mut rig);
+            assert!(rig.app().held.is_empty(), "{name}: the note stays on");
+            assert!(rig.app().transport.tick > before, "{name}: the song moved on");
+            let lengths: Vec<_> = written_notes(&rig).iter().map(|note| note.len).collect();
+            assert_eq!(lengths, [96], "{name}");
+        }
     }
 
     #[test]
@@ -2706,6 +3244,26 @@ mod tests {
         app.exec("transport.stop", json!({}));
         app.begin_frame(&egui::Context::default());
         assert!(!app.session.live.armed && !app.recording, "Stop disarmed Record and the passed marker did not arm it again");
+    }
+
+    #[test]
+    fn a_take_that_a_record_marker_begins_is_held_as_what_played_the_song_was() {
+        for held in [true, false] {
+            let (mut app, _) = app("record-marker-held");
+            let write = std::env::temp_dir();
+            app.exec("options.recordAudio", json!({"on": true}));
+            app.exec("transport.mode", json!({"mode": "song"}));
+            app.exec("playlist.addClip", json!({"start": 0}));
+            app.exec("marker.add", json!({"tick": 96, "kind": "record"}));
+            let nowhere = craft_mcp::roots::Roots::new(&[write], &[]).unwrap();
+            app.session.hold_to(held.then_some(nowhere));
+            app.exec("transport.play", json!({}));
+            app.session.hold_to(None);
+            app.session.with_renderer(|r| r.render(&mut vec![0.0; 96000 * 2]));
+            app.begin_frame(&egui::Context::default());
+            assert!(app.session.live.armed);
+            assert_eq!(app.session.take_file().is_err(), held);
+        }
     }
 
     #[test]
@@ -3492,6 +4050,59 @@ mod tests {
         app.play(64, false, None);
         app.exec("edit.undo", json!({}));
         assert!(notes(&app).is_empty() && app.session.project.clips.is_empty());
+    }
+
+    #[test]
+    fn a_note_still_held_when_the_app_quits_is_kept_for_the_next_start() {
+        let (mut app, _) = app("held-quit");
+        (app.recovery, app.session.dirty) = (true, false);
+        app.exec("options.blendNotes", json!({"on": false}));
+        app.exec("transport.record", json!({}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 1000);
+        eframe::App::on_exit(&mut app);
+        let kept = loopcraft_engine::autosave::recovery;
+        assert!(!app.session.dirty && kept().is_none(), "nothing was played");
+
+        app.exec("transport.stop", json!({}));
+        advance(&mut app, 0);
+        app.exec("note.add", json!({"start": STEP, "key": 70, "len": STEP}));
+        app.exec("transport.play", json!({}));
+        advance(&mut app, 1000);
+        app.play(60, true, None);
+        advance(&mut app, 12000);
+        assert_eq!(notes(&app).len(), 1, "the held note is written when it ends");
+        eframe::App::on_exit(&mut app);
+        let keys: Vec<_> = kept().unwrap().patterns[0].notes.values().flatten().map(|n| n.key).collect();
+        assert_eq!(keys, [60], "in place of the note the take passed over");
+    }
+
+    #[test]
+    fn a_note_held_past_a_wrap_no_frame_has_seen_is_kept_on_exit_as_on_stop() {
+        let taken = |quit: bool| {
+            let (mut app, _) = app("held-wrap-quit");
+            app.recovery = true;
+            app.exec("transport.record", json!({}));
+            app.exec("transport.play", json!({}));
+            advance(&mut app, 12000);
+            app.play(60, true, None);
+            advance(&mut app, 12000);
+            // The pattern wraps after the last frame before the end.
+            let bar = app.session.project.bar_ticks() as usize;
+            app.session.with_renderer(|r| r.render(&mut vec![0.0; bar * 500]));
+            if quit {
+                eframe::App::on_exit(&mut app);
+                let project = loopcraft_engine::autosave::recovery().unwrap();
+                app.exec("file.discardRecovery", json!({}));
+                project.patterns[0].notes.clone()
+            } else {
+                app.exec("transport.stop", json!({}));
+                advance(&mut app, 0);
+                app.session.project.patterns[0].notes.clone()
+            }
+        };
+        let (quit, stopped) = (taken(true), taken(false));
+        assert!(!stopped.values().all(Vec::is_empty) && quit == stopped, "{quit:?}\n{stopped:?}");
     }
 
     #[test]
@@ -4509,6 +5120,664 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The audio device plays on, and the app sees it.
+    fn play_on(rig: &mut rig::Rig) {
+        rig.h.state_mut().session.with_renderer(|r| r.render(&mut vec![0.0; 12000]));
+        rig.frames(1);
+    }
+
+    /// File ▸ Exit, up to the question it asks.
+    fn ask(rig: &mut rig::Rig) {
+        rig.h.state_mut().invoke("file.exit");
+        rig.frames(3);
+    }
+
+    /// Turns the knob in the editor of the project's plugin.
+    fn turn_knob(rig: &mut rig::Rig, to: u8) {
+        rig::turn_knob(&rig.app().session.project.hosted().next().unwrap().path, to);
+    }
+
+    /// A project saved in `dir`, with a clip and an installed plugin whose own editor is shown.
+    fn with_plugin_editor(dir: &std::path::Path) -> rig::Rig {
+        use loopcraft_project::{Hosted, Plugin, Project};
+        std::fs::create_dir_all(dir).unwrap();
+        // Else what `edit_unwritable_sample` left.
+        let _ = std::fs::remove_file(dir.join("recordings"));
+        rig::load_plugins();
+        let path = dir.to_string_lossy().into_owned();
+        rig::turn_knob(&path, 1);
+        let mut project = Project::default();
+        project.channels[0].plugin = Plugin::of_hosted(Hosted { id: rig::KEPT.into(), path, name: "Kept".into(), ..Hosted::default() }, true);
+        let sampler = Plugin { sample: "pad.wav".into(), ..Plugin::new(loopcraft_project::PluginKind::Sampler) };
+        project.channels.push(loopcraft_project::Channel { plugin: sampler, ..Default::default() });
+        let mut session = Session::new(project);
+        session.add_sample("pad.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; 800]] });
+        let mut rig = rig::Rig::hosted(session, 1.0 / 60.0, |mut app| {
+            app.attach_audio_recorder(Box::new(Input(true, Default::default(), None)));
+            app.attach_plugin_host(Box::new(Idles(Default::default())));
+            app.with_recovery()
+        });
+        let uid = rig.app().session.project.hosted().next().unwrap().uid;
+        let loaded = (0..3000).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            rig.h.state_mut().session.with_renderer(|r| r.hosts().get(uid).is_some())
+        });
+        assert!(loaded, "the plugin loads");
+        let id = rig.app().session.project.channels[0].id;
+        rig.h.state_mut().open_plugin(PluginTarget::Channel(id));
+        rig.frames(3);
+        rig.click("plugin.Channel(0).editor");
+        rig.run("playlist.addClip", json!({"start": 0}));
+        rig.run("file.save", json!({"path": dir.join("song.loopproj").to_string_lossy()}));
+        assert!(!rig.app().session.dirty, "{}", rig.app().status);
+        rig
+    }
+
+    /// A kind of unsaved work: its name, how it is done, and whether a project has it.
+    type Work = (&'static str, fn(&mut rig::Rig), fn(&loopcraft_project::Project) -> bool);
+
+    /// Every kind there is, on the project of [`with_plugin_editor`]. A new one belongs here.
+    const WORK: [Work; 7] = [
+        ("an edit", |rig| _ = rig.run("transport.tempo", json!({"bpm": 135})), |project| project.tempo == 135.0),
+        ("a plugin's own editor", |rig| turn_knob(rig, 2), |project| project.hosted().any(|plugin| plugin.state_bytes() == [2])),
+        ("an audio take", begin_take, |project| project.clips.iter().any(|clip| matches!(clip.source, loopcraft_project::ClipSource::Audio { .. }))),
+        ("a note still held", hold_note, |project| project.patterns[0].notes.values().flatten().any(|note| note.key == 60)),
+        ("a performance", perform, |project| project.clips.len() == 2),
+        (SAMPLE_EDIT, edit_sample, has_sample_edit),
+        (UNWRITABLE, edit_unwritable_sample, has_sample_edit),
+    ];
+
+    const SAMPLE_EDIT: &str = "an edit of a sample, not applied";
+    const UNWRITABLE: &str = "an edit of a sample, not applied, that its folder does not take";
+
+    /// Whether the edited sample is in the project, and its file is there.
+    fn has_sample_edit(project: &loopcraft_project::Project) -> bool {
+        let sample = &project.channels.last().unwrap().plugin.sample;
+        sample.contains("pad edit ") && std::path::Path::new(sample).is_file()
+    }
+
+    /// Whether the project has it only once it ends, so that a save alone does not keep it.
+    fn is_under_way(kind: &str) -> bool {
+        !["an edit", "a plugin's own editor", SAMPLE_EDIT, UNWRITABLE].contains(&kind)
+    }
+
+    /// Every kind of unsaved work, in every order with the question about it. Work that came after
+    /// Don't Save, or that no one was asked about, is there at the next start.
+    #[test]
+    fn every_kind_of_work_is_kept_unless_it_was_saved_or_let_go() {
+        let dir = rig::sandbox("every-kind");
+        let other_work = |rig: &mut rig::Rig| _ = rig.run("transport.tempo", json!({"bpm": 133}));
+        for (kind, change, has) in WORK {
+            type Order<'a> = (&'a str, &'a dyn Fn(&mut rig::Rig), bool);
+            let orders: [Order; 7] = [
+                ("the only change, never asked", &|rig| change(rig), true),
+                (
+                    "with other work, never asked",
+                    &|rig| {
+                        other_work(rig);
+                        assert!(rig.h.state_mut().session.autosave().unwrap());
+                        change(rig);
+                    },
+                    true,
+                ),
+                (
+                    "asked, and cancelled",
+                    &|rig| {
+                        other_work(rig);
+                        change(rig);
+                        ask(rig);
+                        rig.key("Escape");
+                    },
+                    true,
+                ),
+                (
+                    "let go",
+                    &|rig| {
+                        other_work(rig);
+                        change(rig);
+                        ask(rig);
+                        rig.click("confirm.dontSave");
+                    },
+                    false,
+                ),
+                (
+                    "the only change, let go",
+                    &|rig| {
+                        change(rig);
+                        ask(rig);
+                        rig.click("confirm.dontSave");
+                    },
+                    false,
+                ),
+                (
+                    "after the rest was let go",
+                    &|rig| {
+                        other_work(rig);
+                        ask(rig);
+                        rig.click("confirm.dontSave");
+                        change(rig);
+                    },
+                    true,
+                ),
+                (
+                    "saved when asked",
+                    &|rig| {
+                        other_work(rig);
+                        change(rig);
+                        ask(rig);
+                        rig.click("confirm.save");
+                    },
+                    false,
+                ),
+            ];
+            for (order, steps, kept) in orders {
+                let mut rig = with_plugin_editor(&dir);
+                steps(&mut rig);
+                eframe::App::on_exit(rig.h.state_mut());
+                let left = loopcraft_engine::autosave::recovery();
+                // A save does not hold what could not be applied.
+                let kept = kept || (kind == UNWRITABLE && order == "saved when asked");
+                assert_eq!(left.is_some(), kept, "{kind}, {order}");
+                assert!(left.is_none_or(|project| has(&project)), "{kind}, {order}: it lacks the change");
+                rig.run("file.discardRecovery", json!({}));
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Records a key that is not let go.
+    fn hold_note(rig: &mut rig::Rig) {
+        rig.run("transport.record", json!({"on": true}));
+        rig.run("transport.play", json!({}));
+        play_on(rig);
+        rig.h.state_mut().play(60, true, None);
+        play_on(rig);
+        let written = rig.app().session.project.patterns[0].notes.values().any(|notes| !notes.is_empty());
+        assert!(!written && rig.app().notes_to_finish(), "it is written when it ends");
+    }
+
+    /// Reverses a sample in the audio editor, and leaves that there.
+    fn edit_sample(rig: &mut rig::Rig) {
+        let channel = rig.app().session.project.channels.len() - 1;
+        rig.run("audio.edit", json!({"channel": channel}));
+        rig.run("audio.op", json!({"op": "reverse"}));
+        assert!(rig.app().session.editor_pending());
+    }
+
+    fn draw_envelope(rig: &mut rig::Rig, channel: usize) {
+        rig.run("audio.edit", json!({"channel": channel}));
+        rig.run("audio.envelope", json!({"points": [[0, -6.0]]}));
+        assert!(rig.app().session.editor_pending());
+    }
+
+    /// Draws a gain envelope over it, where the folder for its file can't be made.
+    fn edit_unwritable_sample(rig: &mut rig::Rig) {
+        let project = std::path::PathBuf::from(rig.app().session.path.as_ref().unwrap());
+        let folder = project.with_file_name("recordings");
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::write(folder, "no folder").unwrap();
+        let channel = rig.app().session.project.channels.len() - 1;
+        draw_envelope(rig, channel);
+    }
+
+    /// Performs the project's clip, and records that.
+    fn perform(rig: &mut rig::Rig) {
+        rig.run("transport.mode", json!({"mode": "song"}));
+        rig.run("perform.toggle", json!({"on": true}));
+        rig.run("perform.record", json!({"on": true}));
+        rig.run("perform.launch", json!({"clip": 0}));
+        rig.run("transport.play", json!({}));
+        play_on(rig);
+        assert!(rig.app().session.perform.take.is_some() && rig.app().session.project.clips.len() == 1);
+    }
+
+    /// Begins an audio take, and lets it run.
+    fn begin_take(rig: &mut rig::Rig) {
+        let app = rig.h.state_mut();
+        (app.session.song_mode, app.session.record_audio) = (true, true);
+        rig.run("transport.record", json!({"on": true}));
+        rig.run("transport.play", json!({}));
+        play_on(rig);
+        assert!(rig.app().take.is_some(), "capturing: {}", rig.app().status);
+    }
+
+    /// Whatever was asked before the chooser came up.
+    #[test]
+    fn work_done_while_a_file_is_chosen_is_asked_about() {
+        use craft::host::{Files, Picked, ScriptedFiles};
+        let dir = rig::sandbox("work-while-choosing");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_string_lossy().into_owned();
+        let mut other = Session::new(loopcraft_project::Project { tempo: 77.0, ..Default::default() });
+        other.execute("file.save", &json!({"path": path("other.loopproj")})).unwrap();
+        other.execute("file.exportZip", &json!({"path": path("other.zip")})).unwrap();
+        let timed_copy: fn(&mut rig::Rig) = |rig| {
+            turn_knob(rig, 2);
+            rig.h.state_mut().session.autosave().unwrap();
+        };
+        let changes: Vec<_> = [("nothing", None), ("a plugin's own editor, and the timed copy", Some(timed_copy))]
+            .into_iter()
+            .chain(WORK.map(|(kind, work, _)| (kind, Some(work))))
+            .collect();
+        for (command, file) in [("file.open", "other.loopproj"), ("file.openZip", "other.zip")] {
+            // Both go the same way: one kind of work will do for the second.
+            let changes = if command == "file.open" { &changes[..] } else { &changes[..3] };
+            for asked in [None, Some("confirm.save"), Some("confirm.dontSave")] {
+                for &(what, change) in changes {
+                    let case = format!("{command}, asked before: {asked:?}, then {what}");
+                    let mut rig = with_plugin_editor(&dir);
+                    let files = Arc::new(ScriptedFiles::held());
+                    rig.h.state_mut().attach_files(files.clone());
+                    if asked.is_some() {
+                        rig.run("transport.tempo", json!({"bpm": 133}));
+                    }
+                    rig.h.state_mut().invoke(command);
+                    rig.frames(3);
+                    if let Some(answer) = asked {
+                        rig.click(answer);
+                        rig.frames(3);
+                    }
+                    assert!(files.pending_pick().is_some(), "{case}: the chooser is up");
+                    if let Some(change) = change {
+                        change(&mut rig);
+                    }
+                    files.answer_next(Picked::Paths(vec![dir.join(file)])).unwrap();
+                    rig.frames(3);
+                    assert_eq!(rig.has("confirm.save"), change.is_some(), "{case}");
+                    if change.is_some() {
+                        rig.click("confirm.dontSave");
+                        rig.frames(3);
+                    }
+                    assert_eq!((rig.app().session.project.tempo, files.requests().len()), (77.0, 1), "{case}: {}", rig.app().status);
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Else it could not be left without saving.
+    #[test]
+    fn a_plugin_whose_settings_never_read_the_same_is_asked_about_only_once_more() {
+        let dir = rig::sandbox("restless");
+        for command in ["file.exit", "file.new"] {
+            let mut rig = with_plugin_editor(&dir);
+            turn_knob(&mut rig, rig::RESTLESS);
+            rig.h.state_mut().invoke(command);
+            for asked in [true, true, false] {
+                rig.frames(3);
+                assert_eq!(rig.has("confirm.dontSave"), asked, "{command}");
+                if asked {
+                    rig.click("confirm.dontSave");
+                }
+            }
+            eframe::App::on_exit(rig.h.state_mut());
+            assert!(loopcraft_engine::autosave::recovery().is_none(), "{command}: it was let go");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The files in `dir` and its folders.
+    fn files_in(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
+        let paths = std::fs::read_dir(dir).unwrap().map(|file| file.unwrap().path());
+        let mut files: Vec<_> = paths.flat_map(|path| if path.is_dir() { files_in(&path) } else { vec![path] }).collect();
+        files.sort();
+        files
+    }
+
+    /// Whoever asks to leave, an agent without a write grant for the project's folder too, writes no
+    /// edit by it.
+    #[test]
+    fn edits_of_a_sample_are_written_only_once_save_is_chosen() {
+        type Leave = fn(&mut rig::Rig);
+        let ways: [(&str, Leave); 3] = [
+            ("Exit over the control channel", |rig| _ = rig.send("engine.execute", json!({"command": "file.exit", "params": {}}))),
+            ("New", |rig| rig.h.state_mut().invoke("file.new")),
+            ("the window's close button", |rig| assert!(dialogs::close_requested(rig.h.state_mut()) == craft::ui::shell::embed::CloseDecision::Hold)),
+        ];
+        let edits: [(&str, Leave); 2] = [("edits", edit_sample), ("a gain envelope", |rig| draw_envelope(rig, rig.app().session.project.channels.len() - 1))];
+        for (way, leave) in ways {
+            for (kind, edit) in edits {
+                for (answer, written) in [("confirm.cancel", 0), ("confirm.dontSave", 0), ("confirm.save", 1)] {
+                    let case = format!("{way}, {kind}, {answer}");
+                    let dir = rig::sandbox("only-save-writes");
+                    let mut rig = with_plugin_editor(&dir);
+                    edit(&mut rig);
+                    let (before, project) = (files_in(&dir), rig.app().session.project.clone());
+                    leave(&mut rig);
+                    rig.frames(3);
+                    assert!(rig.has(answer) && files_in(&dir) == before, "{case}: nothing is written while it is asked");
+                    assert!(rig.app().session.editor_pending() && rig.app().session.project == project, "{case}: nor applied");
+                    rig.click(answer);
+                    rig.frames(3);
+                    let edits = files_in(&dir).into_iter().filter(|file| file.extension().is_some_and(|ext| ext == "wav")).count();
+                    assert_eq!(edits, written, "{case}");
+                    if answer == "confirm.cancel" {
+                        assert!(rig.app().session.editor_pending() && !rig.app().session.dirty, "{case}: the edits stay in the editor");
+                        // Taken back, they are no work: nothing is asked again.
+                        rig.run("audio.revert", json!({}));
+                        assert!(dialogs::close_requested(rig.h.state_mut()) == craft::ui::shell::embed::CloseDecision::Close, "{case}");
+                    }
+                    std::fs::remove_dir_all(&dir).unwrap();
+                }
+            }
+        }
+    }
+
+    /// Edits that can't be written are asked about, and stay in the editor when that is cancelled.
+    #[test]
+    fn an_edit_of_a_sample_that_cannot_be_applied_is_asked_about() {
+        let dir = rig::sandbox("unapplied");
+        let mut rig = with_plugin_editor(&dir);
+        edit_unwritable_sample(&mut rig);
+        for answer in ["confirm.cancel", "confirm.dontSave"] {
+            assert!(rig.app().session.editor_pending());
+            rig.h.state_mut().invoke("file.new");
+            rig.frames(3);
+            rig.click(answer);
+            rig.frames(3);
+        }
+        assert!(!rig.has("confirm.save") && !rig.app().session.editor_pending() && rig.app().session.path.is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// With the envelope that was let go drawn alike on another sample meanwhile.
+    #[test]
+    fn an_envelope_moved_to_another_sample_in_the_chooser_is_asked_about() {
+        use craft::host::{Files, Picked, ScriptedFiles};
+        let dir = rig::sandbox("moved-envelope");
+        let mut rig = with_plugin_editor(&dir);
+        let other = dir.join("other.loopproj");
+        Session::default().execute("file.save", &json!({"path": other.to_string_lossy()})).unwrap();
+        let files = Arc::new(ScriptedFiles::held());
+        rig.h.state_mut().attach_files(files.clone());
+        let channel = rig.app().session.project.channels.len() - 1;
+        rig.run("channel.clone", json!({"channel": channel}));
+        edit_unwritable_sample(&mut rig);
+        rig.h.state_mut().invoke("file.open");
+        rig.frames(3);
+        rig.click("confirm.dontSave");
+        rig.frames(3);
+        rig.run("audio.revert", json!({}));
+        draw_envelope(&mut rig, channel);
+        files.answer_next(Picked::Paths(vec![other])).unwrap();
+        rig.frames(3);
+        assert!(rig.has("confirm.save"), "{}", rig.app().status);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The question comes up, before and after an answer, so that where the take is can be read.
+    #[test]
+    fn a_take_that_cannot_be_written_as_its_own_file_is_asked_about() {
+        let dir = rig::sandbox("unwritten-take");
+        for asked_before in [false, true] {
+            let mut rig = with_plugin_editor(&dir);
+            if asked_before {
+                rig.run("transport.tempo", json!({"bpm": 133}));
+                rig.h.state_mut().invoke("file.new");
+                rig.frames(3);
+            }
+            begin_take(&mut rig);
+            // The folder of the take's own file would have to be made inside the unfinished one.
+            let unfinished = dir.join("recordings").join("Unfinished take 1.wav");
+            assert!(unfinished.is_file());
+            rig.h.state_mut().session.path = Some(unfinished.join("song.loopproj").to_string_lossy().into_owned());
+            if asked_before {
+                rig.click("confirm.dontSave");
+            } else {
+                rig.h.state_mut().invoke("file.new");
+            }
+            rig.frames(3);
+            assert!(rig.has("confirm.save") && rig.app().status.contains("Unfinished take 1.wav"), "{asked_before}: {}", rig.app().status);
+            rig.click("confirm.dontSave");
+            rig.frames(3);
+            assert!(!rig.has("confirm.save") && rig.app().session.path.is_none() && unfinished.is_file());
+            std::fs::remove_dir_all(dir.join("recordings")).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// And where it is stays to be read, though the note still held is written after it.
+    #[test]
+    fn a_take_that_no_track_takes_is_asked_about() {
+        let dir = rig::sandbox("locked-take");
+        let mut rig = with_plugin_editor(&dir);
+        for track in 0..rig.app().session.project.tracks.len() {
+            rig.run("playlist.track", json!({"track": track, "locked": true}));
+        }
+        rig.run("file.save", json!({}));
+        begin_take(&mut rig);
+        rig.h.state_mut().play(60, true, None);
+        play_on(&mut rig);
+        assert!(rig.app().notes_to_finish());
+        rig.h.state_mut().invoke("file.new");
+        rig.frames(3);
+        let status = &rig.app().status;
+        assert!(rig.has("confirm.save") && status.contains("locked") && status.contains("Unfinished take 1.wav"), "{status}");
+        assert!(!dir.join("recordings").join("Take 1.wav").exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In a process of its own, whose terminal is read: the hint bar is gone with the window.
+    #[test]
+    fn an_exit_says_where_a_take_that_no_track_takes_is() {
+        const CHILD: &str = "LOOPCRAFT_TEST_LOCKED_TAKE";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = rig::sandbox("locked-take-exit");
+            let mut rig = with_plugin_editor(&dir);
+            for track in 0..rig.app().session.project.tracks.len() {
+                rig.run("playlist.track", json!({"track": track, "locked": true}));
+            }
+            begin_take(&mut rig);
+            eframe::App::on_exit(rig.h.state_mut());
+            rig.run("file.discardRecovery", json!({}));
+            std::fs::remove_dir_all(&dir).unwrap();
+            return;
+        }
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "tests::an_exit_says_where_a_take_that_no_track_takes_is"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success() && said.contains("locked") && said.contains("Unfinished take 1.wav"), "{said}");
+    }
+
+    /// Its envelope can't be applied, whatever folder there is: a save would bring the question back
+    /// each time.
+    #[test]
+    fn an_envelope_over_a_sample_that_was_taken_back_is_no_work() {
+        let dir = rig::sandbox("no-sample");
+        let mut rig = with_plugin_editor(&dir);
+        let channel = rig.app().session.project.channels.len() - 1;
+        rig.run("audio.edit", json!({"channel": channel}));
+        rig.run("audio.envelope", json!({"points": [[0, -6.0]]}));
+        assert!(rig.app().session.editor_pending());
+        std::sync::Arc::make_mut(&mut rig.h.state_mut().session.project).channels[channel].plugin.sample.clear();
+        rig.h.state_mut().invoke("file.new");
+        rig.frames(3);
+        assert!(!rig.has("confirm.save") && rig.app().session.path.is_none(), "{}", rig.app().status);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What was asked about plugins before a save says nothing about what they change after it.
+    #[test]
+    fn a_plugin_turned_in_the_chooser_after_a_save_is_asked_about() {
+        use craft::host::{Files, Picked, ScriptedFiles};
+        let dir = rig::sandbox("turned-twice");
+        let mut rig = with_plugin_editor(&dir);
+        let other = dir.join("other.loopproj");
+        Session::default().execute("file.save", &json!({"path": other.to_string_lossy()})).unwrap();
+        let files = Arc::new(ScriptedFiles::held());
+        rig.h.state_mut().attach_files(files.clone());
+        rig.run("transport.tempo", json!({"bpm": 133}));
+        rig.h.state_mut().invoke("file.open");
+        rig.frames(3);
+        turn_knob(&mut rig, 2);
+        for answer in ["confirm.dontSave", "confirm.save"] {
+            rig.click(answer);
+            rig.frames(3);
+        }
+        turn_knob(&mut rig, 3);
+        files.answer_next(Picked::Paths(vec![other])).unwrap();
+        rig.frames(3);
+        assert!(rig.has("confirm.save"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// In a process of its own, whose terminal is gone: it has a warning to print, and work to keep.
+    #[test]
+    fn an_exit_keeps_the_work_though_the_terminal_takes_no_message() {
+        const CHILD: &str = "LOOPCRAFT_TEST_NO_TERMINAL";
+        if std::env::var_os(CHILD).is_some() {
+            let dir = rig::sandbox("no-terminal");
+            let mut rig = with_plugin_editor(&dir);
+            rig.run("transport.tempo", json!({"bpm": 133}));
+            turn_knob(&mut rig, rig::STUCK);
+            eframe::App::on_exit(rig.h.state_mut());
+            let kept = loopcraft_engine::autosave::recovery().map(|project| project.tempo);
+            rig.run("file.discardRecovery", json!({}));
+            std::fs::remove_dir_all(&dir).unwrap();
+            assert_eq!(kept, Some(133.0));
+            return;
+        }
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "--nocapture", "tests::an_exit_keeps_the_work_though_the_terminal_takes_no_message"])
+            .env(CHILD, "1")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        drop(child.stderr.take());
+        assert!(child.wait().unwrap().success());
+    }
+
+    /// What its editor changed can't be read, so no one can tell that nothing is lost.
+    #[test]
+    fn a_plugin_that_fails_to_give_its_settings_is_asked_about_once() {
+        let dir = rig::sandbox("unkept-settings");
+        let failing = || {
+            let mut rig = with_plugin_editor(&dir);
+            turn_knob(&mut rig, rig::STUCK);
+            rig
+        };
+        let closes = |rig: &mut rig::Rig| dialogs::close_requested(rig.h.state_mut()) == craft::ui::shell::embed::CloseDecision::Close;
+        for discards in ["file.exit", "file.new"] {
+            let mut rig = failing();
+            rig.h.state_mut().invoke(discards);
+            rig.frames(3);
+            rig.click("confirm.save");
+            rig.frames(3);
+            let app = rig.app();
+            assert!(app.status.contains("Kept: it failed to give its current settings"), "{discards}: {}", app.status);
+            assert!(!app.session.dirty && app.session.path.is_some(), "{discards}: the project stays open to read that");
+            assert!(closes(&mut rig), "{discards}: it was said");
+            // In its editor again, more can be changed.
+            rig.click("plugin.Channel(0).editor");
+            assert!(!closes(&mut rig), "{discards}");
+        }
+        for (answer, kept) in [(Some("confirm.dontSave"), false), (Some("confirm.cancel"), true), (None, true)] {
+            let mut rig = failing();
+            if let Some(answer) = answer {
+                ask(&mut rig);
+                rig.click(answer);
+            }
+            eframe::App::on_exit(rig.h.state_mut());
+            let left = loopcraft_engine::autosave::recovery();
+            assert_eq!(left.is_some(), kept, "{answer:?}");
+            assert!(left.is_none_or(|project| project.hosted().any(|plugin| plugin.state_bytes() == [1])), "{answer:?}: the last settings it gave");
+            rig.run("file.discardRecovery", json!({}));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn what_goes_on_by_itself_after_the_answer_brings_no_work_back() {
+        let dir = rig::sandbox("goes-on");
+        for answer in ["confirm.save", "confirm.dontSave"] {
+            for blend in [true, false] {
+                let mut rig = with_plugin_editor(&dir);
+                rig.run("options.blendNotes", json!({"on": blend}));
+                rig.run("note.add", json!({"start": 0, "key": 70, "len": STEP}));
+                // The end of the take replaces the note when Blend is off.
+                rig.run("transport.record", json!({"on": true}));
+                rig.run("transport.play", json!({}));
+                play_on(&mut rig);
+                play_on(&mut rig);
+                ask(&mut rig);
+                // Automation turns the knob until the window is gone.
+                turn_knob(&mut rig, 2);
+                rig.click(answer);
+                rig.frames(2);
+                turn_knob(&mut rig, 3);
+                if answer == "confirm.dontSave" {
+                    // It could have been the user: asked about once more, and then no longer.
+                    rig.click(answer);
+                    rig.frames(2);
+                    assert!(!rig.has(answer));
+                    turn_knob(&mut rig, 4);
+                }
+                eframe::App::on_exit(rig.h.state_mut());
+                assert!(loopcraft_engine::autosave::recovery().is_none(), "{answer}, blend: {blend}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Every kind of unsaved work alone, in every way to leave the project.
+    #[test]
+    fn every_kind_of_work_is_asked_about_before_the_project_goes() {
+        type Way = (&'static str, fn(&mut rig::Rig));
+        let dir = rig::sandbox("every-way");
+        let ways: [Way; 6] = [
+            ("the window's close button", |rig| assert!(dialogs::close_requested(rig.h.state_mut()) == craft::ui::shell::embed::CloseDecision::Hold)),
+            ("Exit", |rig| rig.h.state_mut().invoke("file.exit")),
+            ("New", |rig| rig.h.state_mut().invoke("file.new")),
+            ("Revert", |rig| rig.h.state_mut().invoke("file.revert")),
+            ("a template", |rig| rig.h.state_mut().invoke("file.newFromTemplate.fourTrackBeat")),
+            ("a file given at once", |rig| {
+                let path = rig.app().session.path.clone().unwrap();
+                rig.h.state_mut().invoke_with("file.open", json!({"path": path}));
+            }),
+        ];
+        for (way, leave) in ways {
+            for (kind, change, _) in WORK {
+                let mut rig = with_plugin_editor(&dir);
+                change(&mut rig);
+                leave(&mut rig);
+                rig.frames(3);
+                assert!(rig.has("confirm.save"), "{way}, {kind}: {}", rig.app().status);
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Save keeps what was changed meanwhile, but not what is still under way.
+    #[test]
+    fn work_done_while_the_question_is_up_is_asked_about_unless_it_was_saved() {
+        let dir = rig::sandbox("work-in-question");
+        for command in ["file.exit", "file.new"] {
+            for (kind, change, _) in WORK {
+                for answer in ["confirm.save", "confirm.dontSave"] {
+                    let (case, asked) = (format!("{command}, {kind}, {answer}"), answer == "confirm.dontSave" || is_under_way(kind));
+                    let mut rig = with_plugin_editor(&dir);
+                    rig.run("transport.tempo", json!({"bpm": 133}));
+                    rig.h.state_mut().invoke(command);
+                    rig.frames(3);
+                    change(&mut rig);
+                    rig.click(answer);
+                    rig.frames(3);
+                    assert_eq!(rig.has("confirm.save"), asked, "{case}: {}", rig.app().status);
+                    assert!(!asked || rig.app().session.dirty && rig.app().take.is_none(), "{case}: nothing is lost");
+                    // A save that fails leaves the project open, and says why.
+                    if kind == UNWRITABLE && !asked {
+                        assert!(rig.app().session.editor_pending() && rig.app().session.dirty && rig.app().status.contains("recordings"), "{case}");
+                    }
+                }
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn a_dropped_soundfont_gets_its_player_and_a_dropped_project_asks_about_unsaved_work() {
         let dir = rig::sandbox("drops");
@@ -4637,6 +5906,26 @@ mod tests {
         assert!(!output.textures_delta.set.is_empty());
         // No renderer to hand the font atlas to.
         output.textures_delta.clear();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn install_passes_the_display_backend_so_wayland_keeps_floating_panels_in_app() {
+        let wayland = egui::Context::default();
+        let _app = LoopcraftApp::new(Session::default())
+            .install_with(&wayland, Arc::new(craft::window::system::NoWindows), SystemReader::unwatched(), Backend::Wayland, None)
+            .expect("the runtime installs on a bare context");
+        let host = WindowHost::of(&wayland);
+        assert_eq!(host.shell().backend, Backend::Wayland);
+        assert!(!host.positions_reported(), "Wayland keeps floating dock panels inside the main window");
+
+        let x11 = egui::Context::default();
+        let _app = LoopcraftApp::new(Session::default())
+            .install_with(&x11, Arc::new(craft::window::system::NoWindows), SystemReader::unwatched(), Backend::X11, None)
+            .expect("the runtime installs on a bare context");
+        let host = WindowHost::of(&x11);
+        assert_eq!(host.shell().backend, Backend::X11);
+        assert!(host.positions_reported());
     }
 }
 

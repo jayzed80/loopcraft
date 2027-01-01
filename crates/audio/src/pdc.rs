@@ -89,7 +89,11 @@ impl Plan {
     /// The plan of `project` at `sr`, its installed effects those of `hosts`.
     pub fn of(project: &Project, sr: f32, hosts: &Hosts) -> Plan {
         let most = (MAX_SECS * sr) as usize;
-        let own: Vec<usize> = project.mixer.iter().map(|insert| insert.effects.iter().map(|slot| latency(slot, sr, hosts)).sum::<usize>().min(most)).collect();
+        let own: Vec<usize> = project
+            .mixer
+            .iter()
+            .map(|insert| insert.effects.iter().filter(|_| !insert.bypass).map(|slot| latency(slot, sr, hosts)).sum::<usize>().min(most))
+            .collect();
         if own.iter().all(|frames| *frames == 0) {
             return Plan::default();
         }

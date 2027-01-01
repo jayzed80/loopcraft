@@ -280,6 +280,8 @@ started last):
 | <kbd>Alt</kbd>+<kbd>↑</kbd> <kbd>↓</kbd> | Move notes up, down (`pianoRoll.moveUp`, `pianoRoll.moveDown`) | A semitone; with <kbd>Ctrl</kbd> as well, an octave |
 | <kbd>=</kbd> (or <kbd>+</kbd>) | Lengthen notes (`pianoRoll.lengthen`) | A snap step longer; with no note there, the next note drawn is |
 | <kbd>−</kbd> | Shorten notes (`pianoRoll.shorten`) | A snap step shorter, down to one step |
+| <kbd>Alt</kbd>+<kbd>=</kbd> (or <kbd>Alt</kbd>+<kbd>+</kbd>) | Lengthen notes at the start (`pianoRoll.startEarlier`) | Moves the note start a snap step earlier while keeping its end fixed |
+| <kbd>Alt</kbd>+<kbd>−</kbd> | Shorten notes at the start (`pianoRoll.startLater`) | Moves the note start a snap step later while keeping its end fixed, down to one step |
 | <kbd>Delete</kbd> (or <kbd>Backspace</kbd>) | Delete notes at cursor (`pianoRoll.deleteNotes`) | Removes them |
 
 Each is a command of its own, an undo step each, and can be rebound in **Options ▸ Keyboard

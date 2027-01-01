@@ -129,9 +129,10 @@ formant, a stretch of the harmonic series and an envelope on the brightness.
 ## SoundFont Player
 
 Click the bar under **Presets** to load a SoundFont 2 (`.sf2`) file. Open **SoundFont preset** to
-choose an instrument by name. The numbers in parentheses give the bank and program. Use the arrow
-keys to move through the menu, Enter to choose or Escape to cancel. Click the file name to load
-another SoundFont.
+choose an instrument by name. The numbers in parentheses give the bank and program. Type in the
+search box to filter by name or bank and program number (for example `piano`, `128:`, or `000:012`).
+Use the arrow keys to move through the matches, Enter to choose, and Escape to clear the search or
+close the menu. Click the file name to load another SoundFont.
 
 The **Preset** knob selects the same instruments in file order. **Envelope** chooses between the
 file's envelope and your own. [Parameters](_generated/instruments.md#soundfont-player).

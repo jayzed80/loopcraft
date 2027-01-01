@@ -21,6 +21,7 @@ loopcraft-project = { workspace = true }
 loopcraft-audio = { workspace = true }
 # The audio formats the file choosers offer.
 loopcraft-audiofile = { workspace = true }
+craft-mcp = { workspace = true }
 loopcraft-engine = { workspace = true }
 craft-midi = { workspace = true }
 loopcraft-midi = { workspace = true }
@@ -36,6 +37,7 @@ craft-fonts-build = { workspace = true }
 
 [dev-dependencies]
 egui_kittest = { workspace = true, features = ["eframe", "wgpu"] }
+loopcraft-automation = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 eframe = { workspace = true, features = ["links"] }

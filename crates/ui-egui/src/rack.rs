@@ -373,7 +373,7 @@ fn apply(app: &mut LoopcraftApp, ui: &Ui, acts: Vec<Act>) {
                 app.exec("channel.select", json!({"channel": channel}));
                 // The state files are picked in the host's dialog; the answer runs the command with its `path`.
                 match FileDialog::of_state(command) {
-                    Some(dialog) => app.pick(dialog, Then::Run(command, params, false)),
+                    Some(dialog) => app.pick(dialog, Then::Run(command, params, None)),
                     None => {
                         app.exec(command, params);
                     }
@@ -1106,6 +1106,9 @@ fn load_problem(session: &Session, plugin: &Plugin) -> Option<String> {
     }
     let path = missing_file(session, plugin)?;
     let file = std::path::Path::new(path).file_name().and_then(|name| name.to_str()).unwrap_or(path);
+    if plugin.kept_out.contains(path) {
+        return Some(format!("{file}: {}", loopcraft_project::LEFT_OUT));
+    }
     Some(format!("{file} not found"))
 }
 

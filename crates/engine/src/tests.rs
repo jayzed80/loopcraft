@@ -375,6 +375,49 @@ fn mixer_effects_and_plugin_params() {
 }
 
 #[test]
+fn a_tracks_effect_chain_is_bypassed_whole_and_comes_back_as_it_was() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-engine-bypass-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = Session::default();
+    let insert = 1;
+    run(&mut s, "channel.set", json!({"channel": 0, "insert": insert}));
+    run(&mut s, "channel.step", json!({"channel": 0, "step": 0}));
+    run(&mut s, "mixer.set", json!({"insert": insert, "volume": 0.8, "pan": -0.3}));
+    s.edit().mixer[insert].sends.push(loopcraft_project::Send { to: 5, level: 0.5, sidechain: false });
+    let render = |s: &Session| loopcraft_audio::render_offline(s.project.clone(), s.bank(), 22050, PlayMode::Pattern(0), 1.0).channels;
+    let dry = render(&s);
+    assert!(dry[0].iter().any(|x| x.abs() > 0.01), "the channel sounds");
+
+    run(&mut s, "mixer.addEffect", json!({"insert": insert, "kind": "delay"}));
+    run(&mut s, "mixer.addEffect", json!({"insert": insert, "kind": "distortion"}));
+    run(&mut s, "mixer.effect", json!({"insert": insert, "slot": 1, "enabled": false, "mix": 0.6}));
+    let wet = render(&s);
+    assert_ne!(wet, dry, "the delay is heard");
+    run(&mut s, "mixer.set", json!({"insert": insert, "muted": true}));
+    let processed = s.project.mixer[insert].clone();
+    assert!(processed.muted);
+
+    run(&mut s, "mixer.set", json!({"insert": insert, "bypass": true}));
+    let bypassed = s.project.mixer[insert].clone();
+    assert!(bypassed.bypass);
+    assert_eq!(loopcraft_project::Insert { bypass: false, ..bypassed.clone() }, processed, "nothing else on the strip changes");
+
+    let saved = run(&mut s, "file.save", json!({"path": dir.join("bypass").to_str().unwrap()}));
+    run(&mut s, "file.new", json!({}));
+    run(&mut s, "file.open", json!({"path": saved["path"]}));
+    assert_eq!(s.project.mixer[insert], bypassed, "the bypass and the strip survive a save and reopen");
+
+    run(&mut s, "mixer.set", json!({"insert": insert, "bypass": false}));
+    assert_eq!(s.project.mixer[insert], processed);
+    run(&mut s, "mixer.set", json!({"insert": insert, "muted": false}));
+    assert!(!s.project.mixer[insert].effects[1].enabled, "the distortion stays off");
+    assert_eq!(render(&s), wet, "the delay is back");
+    run(&mut s, "mixer.set", json!({"insert": insert, "bypass": true}));
+    assert_eq!(render(&s), dry, "a bypassed chain renders dry");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn save_open_export_round_trip() {
     let dir = std::env::temp_dir().join(format!("loopcraft-engine-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -1045,7 +1088,7 @@ fn note_commands_that_change_nothing_leave_no_undo_step_and_no_unsaved_work() {
     let mut old = (*fresh).clone();
     old.patterns[0].notes.insert(id, Vec::new());
     assert!(Session::new(old.clone()).project.patterns[0].notes.is_empty());
-    s.replace_project(old, None);
+    s.replace_project(old, None).unwrap();
     assert!(s.project.patterns[0].notes.is_empty());
 }
 
@@ -1085,4 +1128,49 @@ fn an_edit_moves_the_revision_of_the_panels_that_show_it_and_no_other() {
     assert_eq!(s.rack_revision, s.revision, "taking an edit back shows where the edit did");
     run(&mut s, "channel.set", json!({"channel": 0, "name": "Boom"}));
     assert_eq!(panels(&s), (s.revision, s.revision), "a channel shows in both");
+}
+
+#[test]
+fn undo_and_redo_keep_the_selected_mixer_track() {
+    let name = |s: &Session| s.project.mixer[s.insert].name.clone();
+    let named = || {
+        let mut s = Session::default();
+        for i in 1..=6 {
+            run(&mut s, "mixer.set", json!({"insert": i, "name": format!("T{i}")}));
+        }
+        s
+    };
+    // The track selected, the command, and the track it leaves selected (a new one is unnamed).
+    let cases = [
+        (3, "mixer.moveInsert", json!({"insert": 3, "to": 5}), "T3"),
+        (3, "mixer.moveInsert", json!({"insert": 1, "to": 5}), "T3"),
+        (4, "mixer.removeInsert", json!({"insert": 2}), "T4"),
+        (5, "mixer.addInsert", json!({"after": 1}), ""),
+    ];
+    for (selected, id, params, after) in cases {
+        let mut s = named();
+        run(&mut s, "mixer.select", json!({"insert": selected}));
+        let chosen = name(&s);
+        run(&mut s, id, params.clone());
+        let (at, now) = (s.insert, name(&s));
+        if !after.is_empty() {
+            assert_eq!(now, after, "{id} {params}");
+        }
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!((s.insert, name(&s)), (selected, chosen), "undo {id} {params}");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!((s.insert, name(&s)), (at, now), "redo {id} {params}");
+    }
+    // A trim that deletes the selected track gives it back selected.
+    let mut s = named();
+    run(&mut s, "mixer.select", json!({"insert": 20}));
+    run(&mut s, "mixer.trimUnused", json!({}));
+    assert!(s.insert < 20);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.insert, 20);
+    // A step that leaves the tracks where they are leaves the selection where the user put it.
+    run(&mut s, "mixer.set", json!({"insert": 2, "volume": 0.5}));
+    run(&mut s, "mixer.select", json!({"insert": 4}));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.insert, 4);
 }

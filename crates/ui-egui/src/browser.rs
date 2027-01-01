@@ -38,8 +38,9 @@ use craft::ui::runtime::focus::FocusRequest;
 use craft::ui::style::{SurfaceKind, TypeRole};
 use craft::ui::tabs::{Tab as TabFace, TabKind, TabStrip};
 use craft::ui::text::TextField;
+use craft_mcp::roots::Roots;
 use egui::{Ui, vec2};
-use loopcraft_engine::library;
+use loopcraft_engine::{Session, library};
 use serde_json::json;
 
 mod actions;
@@ -76,6 +77,8 @@ pub(crate) struct Browser {
     pub listing: model::Listing,
     /// What the search field holds. Tracked, so the tree built from it reruns the pass when the field edits it.
     pub query: Tracked<String>,
+    /// The agent that asked for it, whose folders the search stays in; none for the user.
+    pub asked_by: Option<Roots>,
     /// The files the search found, for the query and the folders it was made over.
     pub found: Option<model::Found>,
     /// The file auditioned last and what its decode said about it: that row's tooltip.
@@ -251,12 +254,20 @@ fn tabs(app: &mut LoopcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The folders the search is held to: those of the agent that acts, else of the one that asked for it.
+fn search_grants(app: &LoopcraftApp) -> Option<&Roots> {
+    app.session.grants().or(app.browser.asked_by.as_ref())
+}
+
 /// The files a search for `query` (trimmed and lower case) finds in the folders `roots`.
 fn find(app: &mut LoopcraftApp, query: String, roots: Vec<String>) -> model::Found {
     // Opening the folder of a vanished result refreshes the same query over the same roots.
     app.browser.tree = None;
+    let (grants, in_force) = (search_grants(app).cloned(), app.session.grants().cloned());
+    app.session.hold_to(grants.clone());
     let reply = app.exec("browser.search", json!({"query": query, "limit": model::MAX_FOUND})).unwrap_or_default();
-    model::Found::new(query, roots, &reply)
+    app.session.hold_to(in_force);
+    model::Found::new(query, roots, grants, &reply)
 }
 
 /// The tree of this pass. The search's files are brought up to date first: the folders are walked
@@ -265,7 +276,10 @@ fn find(app: &mut LoopcraftApp, query: String, roots: Vec<String>) -> model::Fou
 fn build(app: &mut LoopcraftApp) -> Arc<Tree> {
     let query = app.browser.query.trim().to_lowercase();
     let roots = library::folders();
-    if !query.is_empty() && matches!(app.browser.tab, Tab::All | Tab::Files) && !app.browser.found.as_ref().is_some_and(|found| found.is_for(&query, &roots)) {
+    if !query.is_empty()
+        && matches!(app.browser.tab, Tab::All | Tab::Files)
+        && !app.browser.found.as_ref().is_some_and(|found| found.is_for(&query, &roots, search_grants(app)))
+    {
         app.browser.found = Some(find(app, query.clone(), roots.clone()));
     }
     model::build(app, query, roots)
@@ -297,19 +311,15 @@ fn footer(app: &mut LoopcraftApp, ui: &mut Ui, tree: &Tree, focus: bool) -> Type
         Kind::File(path, _) | Kind::Dir { path, .. } => Some(path.clone()),
         _ => None,
     });
+    let query = app.browser.query.revision();
     let live_pass = if focus { Some(ui.ctx().cumulative_pass_nr()) } else { crate::widgets::live_pass(ui) };
     let mut typed = Vec::new();
-    let inputs = FooterInputs {
-        tags,
-        filter: app.browser.filter.to_vec(),
-        place,
-        query: app.browser.query.revision(),
-        focus,
-        live_pass,
-        app,
-        typed: Outbox::new(&mut typed),
-    };
+    let inputs = FooterInputs { tags, filter: app.browser.filter.to_vec(), place, query, focus, live_pass, app, typed: Outbox::new(&mut typed) };
     MemoView::new("browser.footer", inputs, footer_controls).shown_out_of_view().show(ui);
+    // Whoever edits the search asks for it.
+    if app.browser.query.revision() != query {
+        app.browser.asked_by = app.session.grants().cloned();
+    }
     typed.pop().unwrap_or_default()
 }
 
@@ -451,10 +461,10 @@ fn details(app: &LoopcraftApp, ui: &mut Ui) {
 
 /// What the panel over the footer says about the row `cursor` of `tree`: the file's facts, or
 /// nothing for a row that is no file.
-fn facts(ui: &Ui, tree: &Tree, cursor: Option<&str>) -> Option<About> {
+fn facts(ui: &Ui, session: &Session, tree: &Tree, cursor: Option<&str>) -> Option<About> {
     let node = tree.get(cursor?)?;
     let Kind::File(path, _) = &node.kind else { return None };
-    let meta = std::fs::metadata(path).ok();
+    let meta = session.may_show(path).then(|| std::fs::metadata(path).ok()).flatten().filter(std::fs::Metadata::is_file);
     let modified = meta.as_ref().and_then(|m| m.modified().ok()).and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok());
     Some(About {
         path: path.clone(),
@@ -662,7 +672,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, back: Option<&str>) {
             act_on(app, ui, &tree, &mut last, &key, act);
         }
         if center || back.is_some() || app.browser.cursor != before {
-            app.browser.about = facts(ui, &tree, app.browser.cursor.as_deref());
+            app.browser.about = facts(ui, &app.session, &tree, app.browser.cursor.as_deref());
         }
     });
 }

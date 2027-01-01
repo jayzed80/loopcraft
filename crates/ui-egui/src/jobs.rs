@@ -56,10 +56,13 @@ pub(crate) struct State {
     /// When each running job was first seen.
     started: Vec<(u64, f64)>,
     /// What was asked for while jobs ran and waits for them (opening another project, leaving).
-    pub after: Option<(String, Value)>,
+    pub after: Option<crate::dialogs::Waiting>,
     /// What the reveal jobs report.
     #[cfg(not(target_arch = "wasm32"))]
     reveals: Reveals,
+    /// What a test's app would have shown in the file manager.
+    #[cfg(test)]
+    pub revealed: Vec<PathBuf>,
 }
 
 /// The file a finished job is shown by: the one it wrote, or the first of several.
@@ -99,9 +102,9 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut egui::Ui) {
     app.jobs.notices.retain(|(ended, at)| ended.result.is_err() || now - at < SHOWN_SECS);
     app.jobs.started.retain(|(id, _)| running.iter().any(|job| job.id == *id));
     if running.is_empty()
-        && let Some((id, params)) = app.jobs.after.take_if(|(id, _)| ready_to_resume(ui.ctx(), id))
+        && let Some(waiting) = app.jobs.after.take_if(|waiting| ready_to_resume(ui.ctx(), &waiting.then.0))
     {
-        app.invoke_with(&id, params);
+        waiting.run(app, |app, (id, params)| app.invoke_with(&id, params));
     }
     if running.is_empty() && app.jobs.notices.is_empty() {
         return;
@@ -169,16 +172,22 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut egui::Ui) {
     }
 }
 
-/// Shows `path` in the file manager as a job of the frame's host; an error comes back as
-/// `Show in file manager: {e}` in the strip's state, and under an isolated scope nothing runs.
+/// Shows `path` in the file manager as a job of the frame's host, where whoever asks may see it
+/// ([`Session::to_reveal`](loopcraft_engine::Session::to_reveal)). An error goes to the status line
+/// as `Show in file manager: {e}`, and under an isolated scope nothing opens.
 pub(crate) fn reveal(app: &mut LoopcraftApp, ui: &egui::Ui, path: &Path) {
     #[cfg(not(target_arch = "wasm32"))]
     {
+        let path = match app.session.to_reveal(path) {
+            Ok(path) => path,
+            Err(e) => return app.status = format!("Show in file manager: {e}"),
+        };
         // A test's state does not include the desktop: nothing may open a real file manager.
         if loopcraft_engine::scope::isolated() {
+            #[cfg(test)]
+            app.jobs.revealed.push(path);
             return;
         }
-        let path = path.to_path_buf();
         let sender = app.jobs.reveals.sender.clone();
         let ctx = ui.ctx().clone();
         let job: Box<dyn FnOnce() + Send> = Box::new(move || {

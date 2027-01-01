@@ -1529,11 +1529,26 @@ pub struct Plugin {
     /// it): the first two channels, read as they come.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub part: Option<(u16, u16)>,
+    /// The files of [`Plugin::reads`] that are left out ([`LEFT_OUT`]). It goes with the plugin into
+    /// its copies and the undo steps, and not into a file: opened again, the project reads them.
+    #[serde(skip)]
+    pub kept_out: std::collections::BTreeSet<String>,
 }
+
+/// Why a file in [`Plugin::kept_out`] is not read.
+pub const LEFT_OUT: &str = "left out, as an agent that may not read it opened the project: open it again to play it";
 
 impl Plugin {
     pub fn new(kind: PluginKind) -> Self {
-        Plugin { kind, params: kind.params().iter().map(|d| d.default).collect(), sample: String::new(), samples: Vec::new(), hosted: None, part: None }
+        Plugin {
+            kind,
+            params: kind.params().iter().map(|d| d.default).collect(),
+            sample: String::new(),
+            samples: Vec::new(),
+            hosted: None,
+            part: None,
+            kept_out: Default::default(),
+        }
     }
 
     /// The installed plugin `hosted`, as an instrument or as an effect.
@@ -1552,6 +1567,16 @@ impl Plugin {
     pub fn files(&self) -> impl Iterator<Item = &String> {
         let one = self.kind.takes_file().then_some(&self.sample);
         one.into_iter().chain(self.samples.iter().filter(|_| self.kind == PluginKind::DrumPads)).filter(|path| !path.is_empty())
+    }
+
+    /// Every file that is read for it: [`Plugin::files`] and the installed plugin's own, without those kept out.
+    pub fn reads(&self) -> impl Iterator<Item = &String> {
+        self.files().chain(self.hosted.as_deref().map(|hosted| &hosted.path)).filter(|path| !self.kept_out.contains(*path))
+    }
+
+    /// The user named the file at `path` for it: it is no longer kept out.
+    pub fn let_in(&mut self, path: &str) {
+        self.kept_out.remove(path);
     }
 
     /// [`Plugin::files`], to point them somewhere else.

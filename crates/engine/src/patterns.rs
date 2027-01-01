@@ -6,6 +6,8 @@
 //! selection: whatever moves or removes patterns goes through [`relist`], which renumbers both.
 //! (The playlist's clipboard finds its patterns again by itself: see `arrange::relocate`.)
 
+use std::sync::Arc;
+
 use loopcraft_project::{ClipSource, MAX_PATTERN_BARS, Pattern};
 use serde_json::{Value, json};
 
@@ -25,6 +27,34 @@ pub const COMMANDS: &[Command] = &[
     cmd("pattern.removeUnused", "Delete unused", "Patterns/Delete unused", "", "", remove_unused),
 ];
 
+/// A clipboard can outlive a project. The IDs and their origin travel together through
+/// edits, failed commands, undo and redo, even when a script opens another project.
+#[derive(Clone, Default)]
+pub(super) struct PatternIds {
+    origin: Arc<()>,
+    order: Vec<u64>,
+}
+
+impl PatternIds {
+    pub(super) fn same_project(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.origin, &other.origin)
+    }
+}
+
+impl PartialEq for PatternIds {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_project(other) && self.order == other.order
+    }
+}
+
+impl std::ops::Deref for PatternIds {
+    type Target = [u64];
+
+    fn deref(&self) -> &[u64] {
+        &self.order
+    }
+}
+
 fn next_pattern_id() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -35,7 +65,7 @@ fn next_pattern_id() -> u64 {
 pub(crate) fn identify_appended(s: &mut Session) {
     let count = s.project.patterns.len();
     if s.pattern_ids.len() != count {
-        std::sync::Arc::make_mut(&mut s.pattern_ids).resize_with(count, next_pattern_id);
+        Arc::make_mut(&mut s.pattern_ids).order.resize_with(count, next_pattern_id);
     }
 }
 
@@ -50,7 +80,7 @@ pub(crate) fn follow_patterns(s: &mut Session, now: impl Fn(usize) -> Option<usi
     for slot in ids.iter_mut().filter(|id| **id == 0) {
         *slot = next_pattern_id();
     }
-    s.pattern_ids = ids.into();
+    s.pattern_ids = Arc::new(PatternIds { origin: s.pattern_ids.origin.clone(), order: ids });
     crate::midiio::follow_patterns(s, now);
 }
 

@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use crate::commands::{Command, cmd, fits_track, flag, index, missing, no_history, num, text, tick};
 use crate::jobs::{self, RenderJob, Source};
 use crate::package::{Range, RenderOptions};
-use crate::{Error, PROJECT_EXTENSION, Result, Session, autosave};
+use crate::userfolder::UserFolder;
+use crate::{Access, Error, PROJECT_EXTENSION, Result, Roots, Session, autosave};
 
 /// The pattern a render dialog was opened for, even if the user moves it or selects another.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
@@ -115,7 +116,7 @@ pub const COMMANDS: &[Command] = &[
         }
         Ok(json!({"dock_all": true}))
     }),
-    no_history(cmd("file.templates", "List templates", "", "", "", |_, _| Ok(json!(crate::templates::names())))),
+    no_history(cmd("file.templates", "List templates", "", "", "", |s, _| Ok(json!(crate::templates::names(s.grants()))))),
 ];
 
 /// Runs another registered command inside this one, so both land in one undo step.
@@ -127,15 +128,6 @@ pub(crate) fn sub(s: &mut Session, id: &str, p: &Value) -> Result<Value> {
 pub(crate) fn safe_name(name: &str) -> String {
     let cleaned: String = name.chars().map(|c| if c.is_alphanumeric() || matches!(c, ' ' | '-' | '_') { c } else { '_' }).take(60).collect();
     if cleaned.trim().is_empty() { "Untitled".into() } else { cleaned.trim().to_string() }
-}
-
-/// `recordings` beside the project file, or in the user data folder for a project never saved.
-fn renders_dir(s: &Session) -> Result<PathBuf> {
-    let base = match &s.path {
-        Some(path) => Path::new(path).parent().map(Path::to_path_buf),
-        None => autosave::data_dir(),
-    };
-    base.map(|dir| dir.join("recordings")).ok_or_else(|| Error::Io("no folder to keep rendered audio in: save the project first".into()))
 }
 
 /// Renders one pattern through the whole mix (so effects are in it, the master's unless
@@ -188,6 +180,8 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
         let tail = num(p, "tail").unwrap_or(2.0).clamp(0.0, 60.0) as f32;
         let seconds = loopcraft_audio::ticks_to_secs(&s.project, s.project.pattern_len(pattern));
         crate::package::check_length(s, seconds, sample_rate)?;
+        // Before the work: it is checked again where the file is written.
+        s.output_dir()?;
         let mut project = (*s.project).clone();
         // Only the render's copy: the audio plays through the master track again.
         if let Some(master) = project.mixer.first_mut() {
@@ -196,7 +190,7 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
                 master.effects.clear();
             }
         }
-        Ok(RenderJob::audio(Source { project, bank: s.bank(), sample_rate, mode: PlayMode::Pattern(pattern), span: None, tail, seconds }))
+        RenderJob::audio(s, Source { project, bank: s.bank(), sample_rate, mode: PlayMode::Pattern(pattern), span: None, tail, seconds })
     })?;
     let Some(audio) = made.audio.pop() else { return Ok(made.value) };
     if audio.peak() < 1e-5 {
@@ -207,13 +201,13 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
         let warning = format!("The pattern changed while it was rendered: the playlist is left as it is, and the audio is kept in {path}");
         return Ok(json!({"path": path, "replaced": 0, "warning": warning}));
     }
-    let dir = renders_dir(s)?;
+    let dir = s.output_dir()?;
     let io = |at: &Path, e: std::io::Error| Error::Io(format!("{}: {e}", at.display()));
     std::fs::create_dir_all(&dir).map_err(|e| io(&dir, e))?;
     let stem = safe_name(&name);
     let file = (1..10_000)
         .map(|n| dir.join(if n == 1 { format!("{stem}.wav") } else { format!("{stem} {n}.wav") }))
-        .find(|f| !f.exists())
+        .find(|f| crate::recording::is_free(f))
         .ok_or_else(|| Error::Io(format!("{}: no free file name", dir.display())))?;
     let path = file.to_str().ok_or_else(|| Error::Io(format!("{}: the path is not valid Unicode", file.display())))?.to_string();
     let wav = encode_wav(&audio, WavFormat::Pcm24);
@@ -295,6 +289,7 @@ fn bounce(s: &mut Session, p: &Value, id: &'static str, label: String, chosen: &
         let sample_rate = rate(p);
         let seconds = loopcraft_audio::song_secs(&s.project, f64::from(end)) - loopcraft_audio::song_secs(&s.project, f64::from(start));
         crate::package::check_length(s, seconds + f64::from(tail(p)), sample_rate)?;
+        s.output_dir()?;
         let mut project = (*s.project).clone();
         // Only the chosen clips sound; automation plays on as it does in the song.
         project.clips.retain(|clip| !sounds(clip) || chosen.contains(clip));
@@ -304,7 +299,7 @@ fn bounce(s: &mut Session, p: &Value, id: &'static str, label: String, chosen: &
                 level(insert);
             }
         }
-        Ok(RenderJob::audio(Source { project, bank: s.bank(), sample_rate, mode: PlayMode::Song, span: Some(Some((start, end))), tail: tail(p), seconds }))
+        RenderJob::audio(s, Source { project, bank: s.bank(), sample_rate, mode: PlayMode::Song, span: Some(Some((start, end))), tail: tail(p), seconds })
     })
 }
 
@@ -497,7 +492,7 @@ fn render_tracks(s: &mut Session, p: &Value) -> Result<Value> {
         let seconds = o.seconds(s)?;
         let retained = if place { inserts.len() } else { 1 };
         crate::package::check_length(s, (seconds + f64::from(o.tail)) * retained as f64, o.sample_rate)?;
-        let dir = renders_dir(s)?;
+        let dir = s.output_dir()?;
         let parts = inserts
             .into_iter()
             .map(|insert| {
@@ -508,7 +503,7 @@ fn render_tracks(s: &mut Session, p: &Value) -> Result<Value> {
             .collect();
         let source =
             Source { project: (*s.project).clone(), bank: s.bank(), sample_rate: o.sample_rate, mode: PlayMode::Song, span: Some(None), tail: o.tail, seconds };
-        Ok(RenderJob::recordings(source, o, parts, dir.to_string_lossy().into_owned(), place, s.render_limit))
+        RenderJob::recordings(s, source, o, parts, dir.to_string_lossy().into_owned(), place)
     })?;
     let Some(recordings) = made.recordings else { return Ok(made.value) };
     let tracks: Vec<_> = s
@@ -541,21 +536,39 @@ fn render_tracks(s: &mut Session, p: &Value) -> Result<Value> {
 /// by hand. Two different files with one name get a number.
 fn export_data(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = PathBuf::from(crate::commands::path_of(p)?);
+    s.may_write(&dir)?;
     std::fs::create_dir_all(&dir).map_err(|e| Error::Io(format!("{}: {e}", dir.display())))?;
     let (mut copied, mut missing_files) = (Vec::new(), Vec::new());
     let mut sources: Vec<&str> = s.project.plugins().flat_map(|plugin| plugin.files()).map(String::as_str).collect();
     sources.sort_unstable();
     sources.dedup();
     for source in sources {
-        let name = Path::new(source).file_name().and_then(|n| n.to_str()).unwrap_or("sample.wav");
-        let target = (1..1000).map(|n| if n == 1 { dir.join(name) } else { dir.join(format!("{n}_{name}")) }).find(|t| !t.exists());
-        // (Only a file is copied: a device of that name would never end.)
-        match target.filter(|_| Path::new(source).is_file()).map(|t| std::fs::copy(source, &t).map(|_| t)) {
-            Some(Ok(t)) => copied.push(t.to_string_lossy().into_owned()),
-            _ => missing_files.push(source.to_string()),
+        match copy_into(s, source, &dir) {
+            Some(copy) => copied.push(copy.to_string_lossy().into_owned()),
+            None => missing_files.push(source.to_string()),
         }
     }
     Ok(json!({"copied": copied, "missing": missing_files}))
+}
+
+/// Copies the project's file `source` into `dir`. One that may not be read is written as it was
+/// loaded, as what is on the disk now may be something else.
+fn copy_into(s: &Session, source: &str, dir: &Path) -> Option<PathBuf> {
+    s.may_export(source).ok()?;
+    let path = Path::new(source);
+    if s.may_read(source).is_err() {
+        let wav = crate::package::loaded_wav(s, source)?.ok()?;
+        let target = free_place(dir, path.with_extension("wav").file_name()?.to_str()?)?;
+        return std::fs::write(&target, wav).ok().map(|()| target);
+    }
+    let target = free_place(dir, path.file_name().and_then(|n| n.to_str()).unwrap_or("sample.wav"))?;
+    // (Only a file is copied: a device of that name would never end.)
+    path.is_file().then(|| std::fs::copy(path, &target).ok()).flatten().map(|_| target)
+}
+
+/// Where a file `name` can be written in `dir`, with a number where there is one of that name.
+fn free_place(dir: &Path, name: &str) -> Option<PathBuf> {
+    (1..1000).map(|n| if n == 1 { dir.join(name) } else { dir.join(format!("{n}_{name}")) }).find(|t| crate::recording::is_free(t))
 }
 
 /// Removes sampler channels that nothing plays: no notes in any pattern, their own or those of a
@@ -603,45 +616,47 @@ fn templates_dir() -> Option<PathBuf> {
     Some(autosave::data_dir()?.join("templates"))
 }
 
-/// The names of the user's templates (none where their folder cannot be read).
-pub fn templates() -> Vec<String> {
-    listed_templates().unwrap_or_default()
+/// The folder of the user's templates (none without a user data folder), where the `grants` let it be read.
+fn template_folder(grants: Option<&Roots>) -> Result<Option<UserFolder<'_>>> {
+    templates_dir().map(|dir| UserFolder::open(dir, grants)).transpose()
 }
 
-/// [`templates`], or why their folder cannot be listed. One that is not there yet holds none.
-fn listed_templates() -> std::io::Result<Vec<String>> {
-    let Some(dir) = templates_dir() else { return Ok(Vec::new()) };
-    let entries = match std::fs::read_dir(dir) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        entries => entries?,
-    };
-    let mut names = Vec::new();
-    for entry in entries {
-        let path = entry?.path();
-        if path.extension().and_then(|e| e.to_str()) == Some(PROJECT_EXTENSION) {
-            names.extend(path.file_stem().and_then(|n| n.to_str()).map(str::to_string));
-        }
-    }
-    names.sort_by_key(|n| n.to_lowercase());
-    Ok(names)
+/// The names of the user's templates that the `grants` let be read (none where their folder cannot be).
+pub fn templates(grants: Option<&Roots>) -> Vec<String> {
+    let Ok(Some(folder)) = template_folder(grants) else { return Vec::new() };
+    let mut names = listed_templates(&folder);
+    names.retain(|name| folder.lets(&folder.file(name, PROJECT_EXTENSION)));
+    names
+}
+
+/// Every template in `folder`, by name; none where it cannot be listed.
+fn listed_templates(folder: &UserFolder) -> Vec<String> {
+    folder.names(PROJECT_EXTENSION).unwrap_or_default()
 }
 
 /// The user template whose file is named exactly `stem` (one of [`templates`]), unlike
-/// [`template`], which cleans the name first as saving does.
-pub fn own_template(stem: &str) -> Option<Project> {
+/// [`template`], which cleans the name first as saving does. An error where the `grants` keep from it.
+pub fn own_template(stem: &str, grants: Option<&Roots>) -> Result<Option<Project>> {
+    let Some(folder) = template_folder(grants)? else { return Ok(None) };
     // Only a name the folder lists: no other path is read.
-    let listed = templates().into_iter().find(|name| name == stem)?;
-    Project::from_json(&crate::read_file(templates_dir()?.join(format!("{listed}.{PROJECT_EXTENSION}"))).ok()?).ok()
+    let listed = listed_templates(&folder).into_iter().find(|name| name == stem);
+    listed.map_or(Ok(None), |name| read_template(&folder.file(&name, PROJECT_EXTENSION), grants))
+}
+
+fn read_template(file: &Path, grants: Option<&Roots>) -> Result<Option<Project>> {
+    crate::granted(grants, file, Access::Read)?;
+    Ok(crate::read_file(file).ok().and_then(|bytes| Project::from_json(&bytes).ok()))
 }
 
 /// A user template by name, if there is one: the file the file system opens for the name
 /// ([`opened_in`]). A listed one that is only alike in case or accent form is not opened, so a
 /// name a starter has (`Mixing`) opens the starter beside a template of the user's `mixing` on a
-/// folder that tells them apart; saving under it still asks ([`template_taken`]).
-pub fn template(name: &str) -> Option<Project> {
-    let dir = templates_dir()?;
-    let file = opened_in(&Disk(dir.clone()), name)?;
-    Project::from_json(&crate::read_file(dir.join(file)).ok()?).ok()
+/// folder that tells them apart; saving under it still asks ([`template_taken`]). An error where
+/// the `grants` keep from it.
+pub fn template(name: &str, grants: Option<&Roots>) -> Result<Option<Project>> {
+    let Some(folder) = template_folder(grants)? else { return Ok(None) };
+    let file = opened_in(&Disk(&folder), name).map(|file| folder.path().join(file));
+    file.map_or(Ok(None), |file| read_template(&file, grants))
 }
 
 /// The file name (without extension) a template saved as `name` gets: [`safe_name`] of its
@@ -654,24 +669,18 @@ fn template_name(name: &str) -> String {
 /// The user's template that saving under `name` would replace, as its file
 /// is spelled: the entry the file system opens for the name, listed or not (`Mixing.LOOPPROJ`,
 /// say), and only where there is none a listed one that differs in case or accent form.
-pub fn template_taken(name: &str) -> Option<String> {
-    template_file_taken(name).map(|file| stem(&file))
+pub fn template_taken(name: &str, grants: Option<&Roots>) -> Option<String> {
+    template_file_taken(name, grants).ok()?.map(|file| stem(&file))
 }
 
 /// [`template_taken`] with its extension as the folder spells it (`Mixing.LOOPPROJ`): the file
-/// itself, which `Mixing.loopproj` is not.
-pub fn template_file_taken(name: &str) -> Option<String> {
-    taken_among(&templates(), name)
+/// itself, which `Mixing.loopproj` is not. An error where the `grants` keep from their folder.
+pub fn template_file_taken(name: &str, grants: Option<&Roots>) -> Result<Option<String>> {
+    Ok(template_folder(grants)?.and_then(|folder| taken_in(&Disk(&folder), &listed_templates(&folder), name)))
 }
 
-/// [`template_taken`] for `typed`, with `own` the templates listed: the name of the file it would
-/// replace, extension and all.
-fn taken_among(own: &[String], typed: &str) -> Option<String> {
-    taken_in(&Disk(templates_dir()?), own, typed)
-}
-
-/// [`taken_among`] in `folder`. The order a name is looked for in, so a name that selected a file
-/// before still selects it:
+/// [`template_file_taken`] for `typed` in `folder`, with `own` the templates listed. The order a
+/// name is looked for in, so a name that selected a file before still selects it:
 /// 1. the entry spelled exactly as typed (where saving could have made that name: the same as
 ///    [`template_name`] once composed), so `Å` and `Å`, or a composed and a decomposed `Café`,
 ///    each find their own;
@@ -702,17 +711,17 @@ trait Folder {
 }
 
 /// The folder on disk.
-struct Disk(PathBuf);
+struct Disk<'a>(&'a UserFolder<'a>);
 
-impl Folder for Disk {
+impl Folder for Disk<'_> {
     fn opens(&self, file: &str) -> Option<String> {
-        let path = self.0.join(file);
+        let path = self.0.path().join(file);
         // The entry itself: a link that leads nowhere still holds the name.
         std::fs::symlink_metadata(&path).ok()?;
         // A folder that cannot be listed: the path itself.
-        let Ok(entries) = std::fs::read_dir(&self.0) else { return Some(file.to_string()) };
-        let names: Vec<String> = entries.flatten().filter_map(|entry| entry.file_name().into_string().ok()).collect();
-        let entry = names.iter().find(|own| *own == file).or_else(|| names.iter().find(|own| is_entry(&path, &self.0.join(own))));
+        let Ok(entries) = self.0.entries() else { return Some(file.to_string()) };
+        let names: Vec<String> = entries.flatten().filter_map(|entry| entry.file_name()?.to_str().map(str::to_string)).collect();
+        let entry = names.iter().find(|own| *own == file).or_else(|| names.iter().find(|own| is_entry(&path, &self.0.path().join(own))));
         Some(entry.cloned().unwrap_or_else(|| file.to_string()))
     }
 }
@@ -769,17 +778,19 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     let typed = text(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| Error::BadParam("'name' is required".into()))?;
     let name = template_name(typed);
     let replace = flag(p, "replace")?.unwrap_or(false);
-    let own = match listed_templates() {
+    let dir = templates_dir().ok_or_else(|| Error::Io("no user data folder to keep templates in".into()))?;
+    s.may_write(&dir)?;
+    let folder = UserFolder::open(dir.clone(), s.grants())?;
+    let own = match folder.names(PROJECT_EXTENSION) {
         // Not known which names are in use: only what may be replaced is written.
         Err(e) if !replace => return Err(Error::Io(format!("cannot tell whether you already have a template called '{name}': {e}"))),
         own => own.unwrap_or_default(),
     };
-    let taken = taken_among(&own, typed);
+    let taken = taken_in(&Disk(&folder), &own, typed);
     // The one replaced keeps its file, and its spelling (its extension's too).
     let replaced = taken.is_some();
     let file_name = taken.unwrap_or_else(|| format!("{name}.{PROJECT_EXTENSION}"));
     let name = stem(&file_name);
-    let dir = templates_dir().ok_or_else(|| Error::Io("no user data folder to keep templates in".into()))?;
     let file = dir.join(&file_name);
     // Never written through, replacing or not: a link (live or leading nowhere) would put the
     // template somewhere else.
@@ -790,19 +801,18 @@ fn save_template(s: &mut Session, p: &Value) -> Result<Value> {
     if replaced && !replace {
         return Err(refused(&name));
     }
-    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", file.display()));
-    std::fs::create_dir_all(&dir).map_err(io)?;
+    let to = s.destination(file)?;
+    to.make_folder()?;
     // What the plugins' own editors changed since they loaded, as Save keeps it, in a copy: the
     // open project is not edited (no undo step, no unsaved work).
     let mut project = (*s.project).clone();
     let (_, too_large) = s.with_renderer(|r| r.hosts()).store_or_name(&mut project);
-    // Atomic: a failed save never truncates the template that was there.
     let bytes = serde_json::to_vec_pretty(&project).map_err(|e| Error::Io(e.to_string()))?;
     if replace {
-        craft_atomic::atomic_write(&file, &bytes).map_err(io)?;
+        to.write(&bytes)?;
     } else {
         // Not asked to replace: it never writes over a file, not even one that came just now.
-        craft_atomic::write_new(&file, &bytes).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { refused(&name) } else { io(e) })?;
+        to.write_new(&bytes).map_err(|e| if e.kind() == std::io::ErrorKind::AlreadyExists { refused(&name) } else { to.failed(e) })?;
     }
     let warnings = crate::hosting::too_large_warnings(&project, &too_large, "template");
     Ok(crate::with_warnings(json!({"template": name, "replaced": replaced}), warnings))
@@ -1279,7 +1289,7 @@ mod tests {
         assert_eq!(std::fs::read(&capitals).unwrap(), b"mine");
         if same_file {
             // Replaced under another spelling, it is named, written and kept as the folder spells it.
-            assert_eq!(template_taken("capitals").as_deref(), Some("Capitals"));
+            assert_eq!(template_taken("capitals", None).as_deref(), Some("Capitals"));
             let replaced = s.execute("file.saveAsTemplate", &json!({"name": "capitals", "replace": true})).unwrap();
             assert_eq!((replaced["template"].as_str(), replaced["replaced"].as_bool()), (Some("Capitals"), Some(true)));
             assert_ne!(std::fs::read(&capitals).unwrap(), b"mine");
@@ -1291,7 +1301,7 @@ mod tests {
                 .collect();
             assert_eq!(spelled, [capitals.file_name().unwrap()]);
         }
-        for name in templates().into_iter().filter(|name| name == "Capitals") {
+        for name in templates(None).into_iter().filter(|name| name == "Capitals") {
             std::fs::remove_file(dir.join(format!("{name}.{PROJECT_EXTENSION}"))).unwrap();
         }
         let _ = std::fs::remove_file(&capitals);
@@ -1347,7 +1357,8 @@ mod tests {
         for file in [&mixing, &cafe] {
             std::fs::write(dir.join(file), b"mine").unwrap();
         }
-        let folder = Disk(dir.clone());
+        let folder = UserFolder::open(dir.clone(), None).unwrap();
+        let folder = Disk(&folder);
         let found = [&mixing, &cafe, &format!("Mastering.{PROJECT_EXTENSION}")].map(|file| folder.opens(file));
         // Where the folder ignores case or normalisation, another spelling opens the same entry.
         let other = [format!("mixing.{PROJECT_EXTENSION}"), format!("Caf\u{e9}.{PROJECT_EXTENSION}")].map(|file| folder.opens(&file));
@@ -1405,7 +1416,7 @@ mod tests {
             let opened = s.project.tempo;
             s.execute("transport.tempo", &json!({"bpm": opened + 1.0})).unwrap();
             let replaced = s.execute("file.saveAsTemplate", &json!({"name": name, "replace": true})).map(|r| r["template"].clone()).ok();
-            heard.push((opened, replaced, template_taken(name), std::fs::read(other).unwrap() == before));
+            heard.push((opened, replaced, template_taken(name, None), std::fs::read(other).unwrap() == before));
         }
         let after = files.each_ref().map(tempo);
         for file in &files {
@@ -1429,8 +1440,8 @@ mod tests {
         let (decomposed, composed) = ("Cre\u{300}me", "cr\u{e8}me");
         let file = dir.join(format!("{decomposed}.{PROJECT_EXTENSION}"));
         std::fs::write(&file, b"mine").unwrap();
-        let shown = template_taken(composed);
-        let again = template_taken(decomposed);
+        let shown = template_taken(composed, None);
+        let again = template_taken(decomposed, None);
         let mut saved = Vec::new();
         for (name, bpm) in [(decomposed, 100), (composed, 110)] {
             s.execute("transport.tempo", &json!({"bpm": bpm})).unwrap();
@@ -1579,7 +1590,7 @@ mod tests {
         // The folder can be written to but not listed.
         let mode = std::fs::metadata(&dir).unwrap().permissions();
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o300)).unwrap();
-        let (listed, taken) = (templates(), template_taken("Unlisted"));
+        let (listed, taken) = (templates(None), template_taken("Unlisted", None));
         let refused = s.execute("file.saveAsTemplate", &json!({"name": "Unlisted"}));
         // One spelled otherwise is another file here, but the same template.
         let other = s.execute("file.saveAsTemplate", &json!({"name": "unlisted"}));
@@ -1622,10 +1633,10 @@ mod tests {
                 assert!(matches!(s.execute("file.saveAsTemplate", &p), Err(Error::BadParam(_))), "{p}");
             }
         }
-        assert_eq!((std::fs::read(&file).unwrap(), templates()), (before, vec!["Jam".to_string()]));
+        assert_eq!((std::fs::read(&file).unwrap(), templates(None)), (before, vec!["Jam".to_string()]));
         // Asked to, it replaces: still one template, now with the project as it is.
         assert_eq!(s.execute("file.saveAsTemplate", &json!({"name": "jam", "replace": true})).unwrap()["replaced"], true);
-        assert_eq!((templates(), own_template("Jam").unwrap().tempo), (vec!["Jam".to_string()], 120.0));
+        assert_eq!((templates(None), own_template("Jam", None).unwrap().unwrap().tempo), (vec!["Jam".to_string()], 120.0));
     }
 
     #[test]
@@ -1637,8 +1648,8 @@ mod tests {
         let name = format!("Slow jam {}", std::process::id());
         assert_eq!(s.execute("file.saveAsTemplate", &json!({"name": format!("{name}/..")})).unwrap()["template"], format!("{name}___"));
         s.execute("file.saveAsTemplate", &json!({"name": name})).unwrap();
-        assert!(templates().contains(&name));
-        assert_eq!(template(&name).unwrap().tempo, 87.0);
+        assert!(templates(None).contains(&name));
+        assert_eq!(template(&name, None).unwrap().unwrap().tempo, 87.0);
         let mut fresh = Session::default();
         fresh.execute("file.newFromTemplate", &json!({"template": name})).unwrap();
         assert_eq!((fresh.project.tempo, fresh.project.info.author.as_str(), fresh.path.is_none()), (87.0, "Ada", true));
