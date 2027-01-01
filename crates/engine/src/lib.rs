@@ -841,13 +841,45 @@ impl Session {
         }
     }
 
-    /// [`Session::forget_files`] for those of `files` that are on disk, so the next load reads
-    /// them as they are now: one written over since it was read (a sample replaced, or edited in
-    /// another program) must not play the audio read then. One that has gone keeps playing what
-    /// was read of it.
+    /// Reads those of `files` the bank holds again, as they are now: one written over since it was
+    /// read (a sample replaced, or edited in another program) must not play the audio read then,
+    /// and [`Session::forget_files`] drops what was read of it. One that reads as before is left
+    /// as it is, with the audio editor's work on it. One that has gone, or goes while it is read,
+    /// keeps playing what was read of it.
     pub(crate) fn reread_files<'a>(&mut self, files: impl Iterator<Item = &'a String>) {
-        let on_disk: Vec<String> = files.filter(|path| std::path::Path::new(path).is_file()).cloned().collect();
-        self.forget_files(&on_disk);
+        for path in files.collect::<std::collections::BTreeSet<_>>() {
+            let (audio, font) = (self.bank.get(path).cloned(), self.bank.fonts.contains_key(path));
+            if audio.is_none() && !font {
+                continue;
+            }
+            let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+            let read = audio.as_ref().map(|_| crate::read_audio(path, ext.as_deref()));
+            let parse = |bytes: Vec<u8>| loopcraft_audiofile::parse_sf2(&bytes).map_err(|e| e.to_string());
+            let read_font = font.then(|| crate::read_file(path).map_err(|e| e.to_string()).and_then(parse));
+            let failed = matches!(read, Some(Err(_))) || matches!(read_font, Some(Err(_)));
+            if failed && !std::path::Path::new(path).is_file() {
+                continue;
+            }
+            let held_markers = self.bank.markers.get(path).map_or(&[][..], |m| &m[..]);
+            let same = !font
+                && matches!((&read, &audio), (Some(Ok((buf, markers))), Some(held)) if **held == *buf && {
+                    let mut markers = markers.clone();
+                    markers.sort_unstable();
+                    markers.dedup();
+                    markers == held_markers
+                });
+            if same {
+                continue;
+            }
+            // (One that cannot be read now is dropped, so the load says why.)
+            self.forget_files(std::slice::from_ref(path));
+            if let Some(Ok((buf, markers))) = read {
+                self.add_marked_sample(path, buf, markers);
+            }
+            if let Some(Ok(font)) = read_font {
+                self.add_soundfont(path, font);
+            }
+        }
     }
 
     pub fn soundfont(&self, name: &str) -> Option<&Arc<SoundFont>> {

@@ -615,6 +615,38 @@ fn a_sample_file_replaced_on_disk_plays_as_it_is_now_after_open_revert_or_load()
 }
 
 #[test]
+fn loading_an_unchanged_sample_elsewhere_keeps_the_editors_work_on_it_and_a_replaced_one_restarts_it() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-reread-editor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tone = |amp: f32| {
+        let audio = loopcraft_dsp::AudioBuffer { sample_rate: 22050, channels: vec![(0..4000).map(|i| (i as f32 * 0.06).sin() * amp).collect()] };
+        loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Pcm16)
+    };
+    let wav = dir.join("kick.wav");
+    let wav = wav.to_str().unwrap();
+    std::fs::write(wav, tone(0.8)).unwrap();
+    let mut s = Session::default();
+    let first = run(&mut s, "channel.add", json!({"kind": "sampler", "sample": wav}));
+    let other = run(&mut s, "channel.add", json!({"kind": "sampler"}));
+    let pads = run(&mut s, "channel.add", json!({"kind": "drum-pads"}));
+    run(&mut s, "audio.edit", json!({"channel": first["channel"]}));
+    run(&mut s, "audio.op", json!({"op": "gain", "db": -6}));
+    let (editing, revision) = (s.view.audio_editor.channel, s.sample_revision(wav));
+    assert!(s.editor_pending());
+    for params in [json!({"channel": other["channel"], "path": wav}), json!({"channel": pads["channel"], "path": wav, "pad": 0})] {
+        run(&mut s, "channel.sample", params.clone());
+        assert!(s.editor_pending() && s.view.audio_editor.channel == editing, "{params}: the pending gain is kept");
+        assert_eq!(s.sample_revision(wav), revision, "{params}: the same audio is not redrawn");
+    }
+    // The file replaced: loading it again starts the editor afresh on what it holds now.
+    std::fs::write(wav, tone(0.3)).unwrap();
+    run(&mut s, "channel.sample", json!({"channel": pads["channel"], "path": wav, "pad": 0}));
+    assert!(!s.editor_pending() && s.sample_revision(wav) > revision);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn half_speed_plays_slower_but_never_while_audio_is_captured() {
     let mut s = Session::default();
     assert_eq!(run(&mut s, "transport.halfSpeed", json!({}))["on"], true);
