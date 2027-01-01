@@ -315,7 +315,7 @@ the song tick it takes effect at.
 | `perform.scene` | `slot`: every clip of that column, together. Answers `clips` |
 | `perform.quantize` | `value`: `none`, `beat`, `bar` (default), `2bars` or `4bars` |
 | `perform.mode` | `clip`, `mode`: `trigger`, `gate`, `retrigger` or `loop` |
-| `perform.record` | `on?`. Off writes the take into the playlist (one undo step) and answers `written` |
+| `perform.record` | `on?`. Off writes the take into the playlist (one undo step) and answers `written`: the clips this call wrote. A command that switches arrangement during a take writes what was played so far into the arrangement left, in its own step, so `written` counts only what was played since the last switch |
 | `perform.midi` | `channel`: 1 to 16, 0 for none. Notes on it launch pads: 36 and up, eight to a track |
 
 The window's controls are `perform.<track>.slot<n>` (a pad; right-click: `….menu.loop`, `.trigger`,
