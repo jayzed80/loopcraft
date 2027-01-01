@@ -59,6 +59,19 @@ pub struct State {
     pub home: Tick,
     /// The MIDI channel (0–15) whose notes launch the pads.
     pub midi: Option<u8>,
+    /// What the first switch of arrangement in the script running took of the take: a script that
+    /// fails gives it back.
+    #[serde(skip)]
+    pub(crate) held: Option<Split>,
+}
+
+/// What a switch of arrangement took of the take being recorded: the tick it began at, what had
+/// been played (written into the arrangement left, in the switch's step), and the tick it goes on from.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Split {
+    from: f64,
+    passes: Vec<Pass>,
+    at: f64,
 }
 
 impl State {
@@ -278,32 +291,67 @@ fn prepare(s: &mut Session, _: &Value) -> Result<Value> {
 
 /// Runs before every command: one that puts another arrangement in the playlist writes what the
 /// take being recorded played so far into the arrangement it was played in, in the command's own
-/// step, and the take goes on from there in the arrangement shown next. (A launched clip names
-/// its clip by its place in the playlist, which is another arrangement's after the switch.)
-pub(crate) fn leaving(s: &mut Session, id: &str, p: &Value) {
-    if s.perform.take.is_some() && crate::arrangements::switches(s, id, p) {
-        end_take(s);
-        let fresh = Vec::with_capacity(MAX_PASSES);
-        let at = s.with_renderer(|r| {
-            r.take(true, fresh);
-            r.pos_ticks()
-        });
-        s.perform.take = Some(at);
+/// step. (A launched clip names its clip by its place in the playlist, which is another
+/// arrangement's after the switch.) Recording stays off until the command has put the next
+/// arrangement in the renderer: see [`resumed`] and [`restored`].
+pub(crate) fn leaving(s: &mut Session, id: &str, p: &Value) -> Option<Split> {
+    if s.perform.take.is_none() || !crate::arrangements::switches(s, id, p) {
+        return None;
     }
+    let (from, passes, at) = drained(s)?;
+    let clips = written(&s.project, passes.iter().copied(), from);
+    if !clips.is_empty() {
+        s.edit().clips.extend(clips);
+    }
+    Some(Split { from, passes, at })
+}
+
+/// The switch `split` came from is done and the renderer plays the arrangement shown now: the take
+/// goes on there from where it was split. Within a script, the first split is kept until the
+/// script is over, for [`restored`] if it fails.
+pub(crate) fn resumed(s: &mut Session, split: Option<Split>) {
+    let Some(split) = split else { return };
+    let fresh = Vec::with_capacity(MAX_PASSES);
+    s.with_renderer(|r| r.take(true, fresh));
+    s.perform.take = Some(split.at);
+    if s.scripts.running() && s.perform.held.is_none() {
+        s.perform.held = Some(split);
+    }
+}
+
+/// The switch `split` came from was rolled back with what it wrote: the take is recorded again as
+/// it was before it, with what had been played. A lane that still plays what it played goes on
+/// writing its pass itself.
+pub(crate) fn restored(s: &mut Session, split: Option<Split>) {
+    let Some(Split { from, mut passes, .. }) = split else { return };
+    s.with_renderer(|r| {
+        let lanes = r.lanes();
+        passes.retain(|pass| !lanes.get(pass.track).and_then(|lane| lane.playing).is_some_and(|play| play.clip == pass.clip && play.origin == pass.origin));
+        let mut fresh = Vec::with_capacity(MAX_PASSES.max(passes.len()));
+        fresh.extend(passes);
+        r.take(true, fresh)
+    });
+    s.perform.take = Some(from);
+}
+
+/// Stops recording the take, if one is recorded: the tick it began at, what was played since (a
+/// lane still playing has played until now), and now.
+fn drained(s: &mut Session) -> Option<(f64, Vec<Pass>, f64)> {
+    let from = s.perform.take.take()?;
+    let mut lanes: Vec<Lane> = Vec::with_capacity(s.project.tracks.len());
+    let (mut passes, now) = s.with_renderer(|r| {
+        lanes.extend_from_slice(r.lanes());
+        (r.take(false, Vec::new()), r.pos_ticks())
+    });
+    passes.extend(lanes.iter().enumerate().filter_map(|(track, lane)| lane.playing.map(|play| Pass { track, clip: play.clip, origin: play.origin, to: now })));
+    Some((from, passes, now))
 }
 
 /// Ends the take being recorded, if one is: what was performed since it began is written into
 /// the playlist. Answers how many clips that made.
 fn end_take(s: &mut Session) -> usize {
-    let Some(from) = s.perform.take.take() else { return 0 };
-    let mut lanes: Vec<Lane> = Vec::with_capacity(s.project.tracks.len());
-    let (passes, now) = s.with_renderer(|r| {
-        lanes.extend_from_slice(r.lanes());
-        (r.take(false, Vec::new()), r.pos_ticks())
-    });
-    // What still plays has played until now.
-    let playing = lanes.iter().enumerate().filter_map(|(track, lane)| lane.playing.map(|play| Pass { track, clip: play.clip, origin: play.origin, to: now }));
-    let clips = written(&s.project, passes.into_iter().chain(playing), from);
+    let Some((from, passes, _)) = drained(s) else { return 0 };
+    let clips = written(&s.project, passes.into_iter(), from);
     let count = clips.len();
     if count > 0 {
         s.edit().clips.extend(clips);
@@ -555,6 +603,31 @@ mod tests {
         run(&mut s, "edit.undo", json!({}));
         run(&mut s, "edit.undo", json!({}));
         assert_eq!((s.project.arrangement, s.project.clips.len()), (0, clips));
+    }
+
+    #[test]
+    fn a_script_that_switches_arrangement_and_fails_gives_the_take_back() {
+        let mut s = session();
+        run(&mut s, "arrangement.add", json!({"name": "B"}));
+        run(&mut s, "playlist.addClip", json!({"track": 5, "start": 0, "len": BAR, "pattern": 1}));
+        run(&mut s, "arrangement.select", json!({"arrangement": 0}));
+        run(&mut s, "tools.performanceMode", json!({}));
+        let (home, clips) = (2 * BAR, s.project.clips.len());
+        run(&mut s, "perform.record", json!({"on": true}));
+        let began = s.perform.take;
+        run(&mut s, "perform.mode", json!({"clip": 0, "mode": "trigger"}));
+        run(&mut s, "perform.launch", json!({"clip": 0}));
+        play(&s, BAR + BAR / 2);
+        let script = "arrangement.select {\"arrangement\": 1}\nperform.launch {\"clip\": 99}";
+        assert!(s.execute("script.run", &json!({"text": script})).is_err());
+        // All or nothing: A is shown again with the take going on from where it began.
+        assert_eq!((s.project.arrangement, s.project.clips.len()), (0, clips));
+        assert_eq!(s.perform.take, began);
+        assert_eq!(s.perform.held, None);
+        // What was played before the script is written when the take ends.
+        assert_eq!(run(&mut s, "perform.record", json!({"on": false}))["written"], json!(1));
+        let took: Vec<(usize, u32)> = s.project.clips[clips..].iter().map(|c| (c.track, c.start - home)).collect();
+        assert_eq!(took, vec![(0, 0)]);
     }
 
     #[test]

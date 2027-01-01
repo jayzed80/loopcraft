@@ -105,6 +105,11 @@ pub struct Console {
 }
 
 impl Console {
+    /// Whether a script is running.
+    pub(crate) fn running(&self) -> bool {
+        self.depth > 0
+    }
+
     /// The lines that ran, oldest first.
     pub fn entries(&self) -> &VecDeque<Entry> {
         &self.entries
@@ -503,7 +508,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let mut runner = Runner { vars: if typed { std::mem::take(&mut s.scripts.vars) } else { BTreeMap::new() }, ..Runner::default() };
     s.scripts.depth += 1;
     s.scripts.bases.push(before.clone());
+    // What a switch of arrangement takes of a performance take is kept until the script is over.
+    let held = s.perform.held.take();
     let outcome = runner.block(s, &script.lines);
+    let split = std::mem::replace(&mut s.perform.held, held);
     s.scripts.depth -= 1;
     let base = s.scripts.bases.pop().unwrap_or_else(|| before.clone());
     for entry in &runner.entries {
@@ -514,7 +522,12 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         s.scripts.vars = std::mem::take(&mut runner.vars);
     }
     let stopped = match outcome {
-        Ok(stopped) => stopped,
+        Ok(stopped) => {
+            if s.scripts.depth > 0 && s.perform.held.is_none() {
+                s.perform.held = split;
+            }
+            stopped
+        }
         Err(fault) => {
             // All or nothing: the project goes back to what it was, with its file, its history and
             // the track armed on it. Saved or opened on the way, it may differ from its file now:
@@ -535,6 +548,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
                 s.mixer_edits = s.mixer_edits.wrapping_add(1);
             }
             s.sync();
+            // What was played before a switch it rolled back is recorded again with the take.
+            crate::perform::restored(s, split);
             return Err(failed(s, fault));
         }
     };

@@ -1032,7 +1032,7 @@ impl Session {
             from_base = true;
         }
         autoedit::leaving(self, id, params);
-        perform::leaving(self, id, params);
+        let split = perform::leaving(self, id, params);
         let result = (cmd.run)(self, params);
         if result.is_err() {
             // What it let go of comes back as it was.
@@ -1047,6 +1047,7 @@ impl Session {
             // command made or moved before it failed. A save that failed stored nothing either.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
+            perform::restored(self, split);
             return result;
         }
         // A script running starts its one step from what was saved too, the states it loaded aside.
@@ -1126,6 +1127,7 @@ impl Session {
             }
         }
         self.sync();
+        perform::resumed(self, split);
         // A plugin whose state is too large to keep is named: the file has the one it was last saved with.
         let failed = failed.into_iter().chain(hosting::too_large_warnings(&self.project, &too_large, "file")).chain(std::mem::take(&mut self.unkept)).collect();
         result.map(|value| with_warnings(value, failed))
