@@ -62,13 +62,15 @@ pub use voice::{clip_scatter, crossfade, loop_of};
 
 /// What the files named by [`loopcraft_project::Plugin::sample`] hold, by that path: decoded
 /// audio (the bank is used as that map), parsed SoundFonts, and the transients and the markers
-/// (frames, in order, each once) of the audio the Slicer cuts at.
+/// (frames, in order, each once) of the audio the Slicer cuts at. `prints` tells the bytes of the
+/// file each was read from or written to (their length and a hash), where they are known.
 #[derive(Clone, Default)]
 pub struct SampleBank {
     audio: HashMap<String, Arc<AudioBuffer>>,
     pub fonts: HashMap<String, Arc<SoundFont>>,
     pub onsets: HashMap<String, Arc<[Onset]>>,
     pub markers: HashMap<String, Arc<[usize]>>,
+    pub prints: HashMap<String, (u64, u64)>,
 }
 
 impl SampleBank {

@@ -912,7 +912,7 @@ fn write(s: &mut Session, dir: &Path, (i, pad): (usize, usize), out: AudioBuffer
     fits_file(&out, s.editing.most_frames)?;
     let stem = edit_stem(file_at(s, i, pad).unwrap_or("")).to_string();
     let path = Session::keep_wav_in(dir, &out, |n| format!("{stem} edit {n}.wav"))?;
-    s.add_sample(&path, out);
+    s.add_written_sample(&path, out, Vec::new());
     let plugin = &mut s.edit().channels.get_mut(i).ok_or_else(|| missing("channel", i))?.plugin;
     let base = pad * drum_pads::STRIDE;
     let kit = plugin.set_pad(pad, &path);
@@ -1105,7 +1105,7 @@ fn markers_to_slicer(s: &mut Session, _: &Value) -> Result<Value> {
     crate::commands::room_in_rack(s, 1)?;
     // Float, so what is over full scale in the sample (a float file's peaks) is kept as it is heard.
     let path = s.keep_marked_wav(&audio, &markers, WavFormat::Float32, |n| format!("{stem} slices {n}.wav"))?;
-    s.add_marked_sample(&path, audio, markers);
+    s.add_written_sample(&path, audio, markers);
     let mut plugin = Plugin { sample: path.clone(), ..Plugin::new(PluginKind::Slicer) };
     plugin.set(slicer::MODE, 2.0);
     let slices = s.slice_frames(&plugin).len();
@@ -1137,7 +1137,7 @@ fn to_playlist(s: &mut Session, p: &Value) -> Result<Value> {
     let out = if (from, to) == (0, frames) { Arc::unwrap_or_clone(heard) } else { edit::cut(&heard, from, to) };
     let path = s.keep_marked_wav(&out, &[], WavFormat::Float32, |n| format!("{stem} clip {n}.wav"))?;
     let bank = s.bank();
-    s.add_sample(&path, out);
+    s.add_written_sample(&path, out, Vec::new());
     let mut take = json!({"path": path, "tick": tick(p, "tick").unwrap_or_else(|| crate::arrange::playhead(s))});
     if let Some(track) = p.get("track") {
         take["track"] = track.clone();

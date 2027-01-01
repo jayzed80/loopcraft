@@ -951,7 +951,7 @@ impl Session {
             let Some(path) = kept.path else { continue };
             // Saves decoding it again, and replaces audio the bank may still hold under a reused name.
             if let Some(audio) = kept.audio {
-                self.add_sample(&path, audio);
+                self.add_written_sample(&path, audio, Vec::new());
             }
             if step.is_empty() {
                 step.clone_from(&path);

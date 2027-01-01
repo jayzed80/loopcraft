@@ -40,8 +40,8 @@ line still wins).
 
 Opening a project (Revert and Recent too) reads its samples as they are on disk then, so a sample
 you replaced or edited in another program since plays as it is now; loading a file into a Sampler
-or a pad again does the same. A sample whose file has gone keeps playing what was read of it, and
-the audio editor keeps its unapplied work on a sample whose file has not changed.
+or a pad again does the same. A sample whose file has gone or cannot be read keeps playing what was
+read of it, and the audio editor keeps its unapplied work on a sample until a changed file is read.
 
 Audio that LoopCraft itself makes for a project (recorded takes, rendered patterns, audio edits)
 goes into a `recordings` folder beside the project file. Until the project has been saved once, it

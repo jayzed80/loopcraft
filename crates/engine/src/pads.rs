@@ -102,8 +102,9 @@ pub(crate) fn load(s: &mut Session, p: &Value) -> Result<Value> {
     }
     plugin.let_in(&path);
     // A file read before is read again: it may have been replaced since.
-    s.reread_files(std::iter::once(&path));
-    Ok(json!({"pad": pad, "warnings": s.load_samples()}))
+    let mut warnings = s.reread_files(std::iter::once(&path));
+    warnings.extend(s.load_samples());
+    Ok(json!({"pad": pad, "warnings": warnings}))
 }
 
 fn clear(s: &mut Session, p: &Value) -> Result<Value> {
