@@ -34,6 +34,13 @@ counts as a change, also a note whose key is still down. Edits in the
 [audio editor](audio-editor.md) that are not applied yet count as one too: **Save** applies them, and
 nothing is written for them before that.
 
+A name picked in a save dialog gets `.loopproj` unless it already ends in it, in any case. A dot
+in the name is part of the name: `My Song v1.2` is saved as `My Song v1.2.loopproj`. The same goes
+for a zipped package (`.zip`) and for mixer and channel state. When the name with its extension
+added is a file there is already, LoopCraft asks whether to replace it (**Replace** or **Cancel**,
+which writes nothing), since the dialog only asked about the name as typed. Saving again to the
+open project's own file asks nothing.
+
 **Options ▸ General settings ▸ Reopen last project** starts LoopCraft on the project you last
 opened or saved instead of a new one (off unless you switch it on; a project given on the command
 line still wins).
@@ -230,7 +237,11 @@ and the dialog stays open.
 **OGG file…**, **MIDI file…** and **All channels as WAV files…** open the export dialog set up for that kind of
 file. **Export…** then asks where to save. MIDI files are written immediately. Audio renders in the
 background after the dialog closes, so you can go on working and playing (see [Renders in the background](#renders-in-the-background)).
-A name typed without an extension gets the format's (`.wav`, `.flac`, `.mp3`, `.ogg`, `.mid`).
+A name that does not already end in the format's extension (`.wav`, `.flac`, `.mp3`, `.ogg`, `.mid`;
+`.midi` is kept for MIDI too) gets it, in any case: a WAV export named `Mix v1.2` is written as
+`Mix v1.2.wav`, and one named `Mix.mp3` as `Mix.mp3.wav`, since it holds WAV. When that adds an
+extension and names a file there is already (the open project's own file included), LoopCraft asks
+whether to replace it; **Cancel** writes nothing and leaves the dialog open.
 
 ![The export dialog set to a 24 bit WAV of the full song](images/export-dialog.png)
 

@@ -5940,6 +5940,85 @@ mod tests {
     }
 
     #[test]
+    fn a_score_export_replaces_a_file_only_with_the_score_selected_when_asked() {
+        use crate::tests_journeys::start;
+        let (mut rig, dir) = start("score replace", |_| {});
+        // Two patterns with notes, the first selected.
+        rig.click("rack.0.step0");
+        rig.run("pattern.add", json!({}));
+        rig.run("pattern.select", json!({"pattern": 1}));
+        rig.run("channel.step", json!({"step": 4}));
+        rig.run("pattern.select", json!({"pattern": 0}));
+        let file = dir.join("Score.mid");
+        std::fs::write(&file, "theirs").unwrap();
+        crate::export::finish(rig.h.state_mut(), crate::export::Pending::Score, dir.join("Score"));
+        rig.frames(2);
+        assert!(rig.has("confirm.replace"), "{}", rig.app().status);
+        // Another pattern selected while it asked: the file it asked about is not replaced with it.
+        let asked = rig.app().session.project.clone();
+        rig.run("pattern.select", json!({"pattern": 1}));
+        assert!(std::sync::Arc::ptr_eq(&asked, &rig.app().session.project), "the project itself is as it was");
+        rig.click("confirm.replace");
+        assert!(std::fs::read_to_string(&file).unwrap() == "theirs", "{}", rig.app().status);
+        // Asked with that selection, Replace writes its score.
+        crate::export::finish(rig.h.state_mut(), crate::export::Pending::Score, dir.join("Score"));
+        rig.frames(2);
+        rig.click("confirm.replace");
+        assert!(std::fs::read(&file).unwrap().starts_with(b"MThd"), "{}", rig.app().status);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_over_a_link_to_the_open_project_asks_before_replacing_it() {
+        use crate::tests_journeys::{answer, start};
+        let (mut rig, dir) = start("export link", |_| {});
+        rig.click("rack.0.step0");
+        let song = dir.join("Song.loopproj");
+        rig.run("file.saveAs", json!({"path": song.to_str().unwrap()}));
+        let saved = std::fs::read(&song).unwrap();
+        std::os::unix::fs::symlink(&song, dir.join("Mix.mid")).unwrap();
+        // "Mix" becomes "Mix.mid", the project's file by another name: an export asks first.
+        answer(&rig, &dir.join("Mix"));
+        for id in ["menu.file", "menu.file.sub.export", "menu.file.exportMidi", "export.go"] {
+            rig.click(id);
+        }
+        assert!(rig.has("confirm.replace"), "{}", rig.app().status);
+        rig.click("confirm.cancel");
+        assert!(std::fs::read(&song).unwrap() == saved, "Cancel leaves the project's file");
+        // Save as to the project's own file still asks nothing.
+        rig.h.state_mut().session.view.export = None;
+        rig.click("rack.0.step1");
+        answer(&rig, &dir.join("Song"));
+        rig.click("menu.file");
+        rig.click("menu.file.saveAs");
+        assert!(!rig.has("confirm.replace") && !rig.app().session.dirty, "{}", rig.app().status);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_save_asks_about_the_file_at_the_name_the_engine_writes() {
+        use crate::tests_journeys::{answer, chord, start};
+        use std::os::unix::ffi::OsStrExt as _;
+        let (mut rig, dir) = start("lossy save", |_| {});
+        // A folder whose name is not UTF-8, and the one its name is written as.
+        let raw = dir.join(std::ffi::OsStr::from_bytes(b"a\xff"));
+        let lossy = dir.join("a\u{FFFD}");
+        std::fs::create_dir_all(&raw).unwrap();
+        std::fs::create_dir_all(&lossy).unwrap();
+        let theirs = lossy.join("Mix.loopproj");
+        std::fs::write(&theirs, "theirs").unwrap();
+        rig.click("rack.0.step0");
+        answer(&rig, &raw.join("Mix"));
+        chord(&mut rig, "ctrl", "S");
+        assert!(rig.has("confirm.replace"), "{}", rig.app().status);
+        rig.click("confirm.cancel");
+        assert!(std::fs::read_to_string(&theirs).unwrap() == "theirs" && rig.app().session.dirty);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn a_package_opens_by_ctrl_o_and_every_way_in_asks_about_unsaved_work_first() {
         use crate::tests_journeys::{answer, chord, listen, project, rms, start, write_tone};
         let (mut rig, dir) = start("open package", |_| {});

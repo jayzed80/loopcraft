@@ -195,6 +195,8 @@ pub(crate) struct Pending {
     /// that name, with the project open then and,
     /// for a template, the file asked about, extension and all.
     replace: Option<Waiting<(&'static str, Value, std::sync::Arc<loopcraft_project::Project>, Option<String>)>>,
+    /// The channel and pattern selected when that question was asked: what an export writes.
+    replace_selection: (usize, usize),
     /// The command the open prompt runs with the typed `name`.
     prompt: Option<Waiting<(&'static str, Value)>>,
     /// The pick asked for since the last pass, sent through the frame's host by [`show`].
@@ -544,12 +546,16 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
             {
                 app.status = "The project changed while you were asked: the template was not saved".into();
             }
-            // A file is replaced only with the project that was open when the user was asked, too.
+            // A file is replaced only with the project that was open when the user was asked, too,
+            // and an export only with the channel and pattern (the score) selected then.
             (Some(PromptChoice::Proceed), None, Some(Waiting { then: (command, _, asked, _), .. }))
-                if command != "preset.save" && !std::sync::Arc::ptr_eq(&asked, &app.session.project) =>
+                if command != "preset.save"
+                    && (!std::sync::Arc::ptr_eq(&asked, &app.session.project)
+                        || (matches!(command, "file.export" | "file.exportMidi")
+                            && app.pending.replace_selection != (app.session.channel, app.session.pattern))) =>
             {
                 app.pending.after_save = None;
-                app.status = "The project changed while you were asked: the file was not replaced".into();
+                app.status = "The project or its selection changed while you were asked: the file was not replaced".into();
             }
             // The file it named went while it asked: it is not made anew, and one spelled otherwise
             // (`Mixing.loopproj` for `Mixing.LOOPPROJ`) is not replaced.
@@ -626,6 +632,7 @@ fn ask_replace(app: &mut LoopcraftApp, command: &'static str, mut params: Value,
         .answer_key(PromptChoice::Proceed, "replace")
         .answer_key(PromptChoice::Cancel, "cancel");
     open_question(app, prompt);
+    app.pending.replace_selection = (app.session.channel, app.session.pattern);
     (app.pending.replace, app.pending.jobs) = (Some(Waiting::new(app, (command, params, app.session.project.clone(), file))), None);
 }
 
@@ -769,12 +776,17 @@ pub(crate) fn with_extension(path: &Path, extension: &str, also: &[&str]) -> Pat
 
 /// Runs `command` with `params`, which writes to `file`: the name picked as `picked` with its
 /// extension added. The host's dialog asked about replacing `picked` only, so when `file` is
-/// another name, of a file there is already, and not the open project's own, the user is asked
-/// first; Cancel writes nothing.
+/// another name, of a file there is already, and not the open project's own (for a project save),
+/// the user is asked first; Cancel writes nothing.
 pub(crate) fn save_to(app: &mut LoopcraftApp, command: &'static str, params: Value, picked: &Path, file: &Path) {
-    // The project's own file, however its path was spelled when it was opened ("song.loopproj").
+    // The file the command writes is the one its `path` names: the name in UTF-8, where a byte
+    // that is not is written U+FFFD.
+    let file = &PathBuf::from(file.to_string_lossy().into_owned());
+    // The project's own file, however its path was spelled when it was opened ("song.loopproj"),
+    // which only a project save writes anew.
     let same = |own: &Path| own == file || std::fs::canonicalize(own).ok().zip(std::fs::canonicalize(file).ok()).is_some_and(|(a, b)| a == b);
-    let own = app.session.path.as_deref().is_some_and(|own| same(Path::new(own)));
+    let project_save = matches!(command, "file.save" | "file.saveAs");
+    let own = project_save && app.session.path.as_deref().is_some_and(|own| same(Path::new(own)));
     if file != picked && file.symlink_metadata().is_ok() && !own {
         let name = file.file_name().unwrap_or(file.as_os_str()).to_string_lossy().into_owned();
         ask_replace(app, command, params, name, None);
