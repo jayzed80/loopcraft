@@ -177,7 +177,7 @@ fn a_tempo_synced_audio_clip_follows_a_stepped_tempo_within_a_knot() {
         let (p, bank, id, audio) = synced_clip(tempo, points.clone(), 16000);
         let made = stretch::Stretched::build(&p, &bank, &stretch::Stretched::default());
         for tick in [6.0, 12.0, 18.0, 24.0] {
-            let (_, secs) = made.clip(id, &audio, tick).unwrap();
+            let (_, secs) = made.clip(id, &bank["tone"], &audio, tick).unwrap();
             assert!((secs - song_secs(&p, tick)).abs() < 1e-9, "{tempo} BPM, tick {tick}: {secs} against {}", song_secs(&p, tick));
         }
     }
@@ -207,12 +207,12 @@ fn a_dense_tempo_curve_keeps_clip_timing_bounded() {
     // A short sample (some 19 ticks at 120 BPM) is timed only as far as it plays.
     let (p, bank, id, audio) = synced_clip(120.0, points.clone(), 800);
     let made = stretch::Stretched::build(&p, &bank, &stretch::Stretched::default());
-    assert!(made.clip(id, &audio, 6.0).is_some());
+    assert!(made.clip(id, &bank["tone"], &audio, 6.0).is_some());
     assert!(made.timing_entries() < 4000, "{} entries", made.timing_entries());
     // One playing to the end would pass the budget: it keeps the stored tempo's copy.
     let (p, bank, id, audio) = synced_clip(120.0, points, 160_000);
     let made = stretch::Stretched::build(&p, &bank, &stretch::Stretched::default());
-    assert!(made.clip(id, &audio, 6.0).is_none());
+    assert!(made.clip(id, &bank["tone"], &audio, 6.0).is_none());
 }
 
 #[test]

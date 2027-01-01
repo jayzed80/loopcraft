@@ -2310,7 +2310,8 @@ impl Renderer {
                     let (left, props) = ((end - from) / tps, clip.audio);
                     // Under a tempo curve the clip has a copy of its own, made along the curve (which
                     // a performance, past the song's end, does not play).
-                    let own = if self.performing() { None } else { self.stretched.clip(channel, clip, from - start).map(|(copy, secs)| (copy.clone(), secs)) };
+                    let source = project.channels.get(ch).and_then(|c| self.bank.get(&c.plugin.sample)).filter(|_| !self.performing());
+                    let own = source.and_then(|source| self.stretched.clip(channel, source, clip, from - start)).map(|(copy, secs)| (copy.clone(), secs));
                     // A clip with a stretch of its own plays its own copy, from as far in as the clip is.
                     let resampled = props.resampled();
                     let stretched = project.channels.get(ch).filter(|_| props.stretched() && !resampled);

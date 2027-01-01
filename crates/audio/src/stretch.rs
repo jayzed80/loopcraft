@@ -333,16 +333,17 @@ impl Stretched {
         whole.min_by(|a, b| off(a).total_cmp(&off(b))).map(|e| &e.audio)
     }
 
-    /// The copy `clip` of `channel` plays under its tempo curve, and the seconds of it that have
-    /// gone by at `tick` of the clip; `None` when the clip plays what any note of its channel does.
-    /// While the copy for a curve just changed is still being made, this is the old curve's.
-    pub(crate) fn clip(&self, channel: u32, clip: &Clip, tick: f64) -> Option<(&Arc<AudioBuffer>, f64)> {
+    /// The copy `clip` of `channel` plays of `source`, its sample, under its tempo curve, and the
+    /// seconds of it that have gone by at `tick` of the clip; `None` when the clip plays what any
+    /// note of its channel does. While the copy for a curve just changed is still being made, this
+    /// is the old curve's; one made from other audio (the file read again) is never played.
+    pub(crate) fn clip(&self, channel: u32, source: &Arc<AudioBuffer>, clip: &Clip, tick: f64) -> Option<(&Arc<AudioBuffer>, f64)> {
         // A placement that cannot follow the curve plays its own copy, however like another it lies.
         if !follows(&clip.audio) {
             return None;
         }
         let (start, len, offset) = warp_window(clip);
-        let bends = self.0.iter().filter_map(|e| Some((&e.audio, e.recipe.bend.as_ref()?)));
+        let bends = self.0.iter().filter(|e| Arc::ptr_eq(&e.source, source)).filter_map(|e| Some((&e.audio, e.recipe.bend.as_ref()?)));
         let (audio, bend) = bends.into_iter().find(|(_, bend)| bend.clip == (channel, start, len, offset) && bend.kept == kept(&clip.audio))?;
         Some((audio, bend.secs_at(tick + f64::from(clip.offset.saturating_sub(offset)))))
     }

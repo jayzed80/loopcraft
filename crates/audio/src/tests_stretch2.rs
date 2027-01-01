@@ -60,10 +60,11 @@ fn clicks(out: &AudioBuffer) -> Vec<f64> {
 }
 
 /// The copy the song's audio clip plays under its tempo curve, if it has one.
-fn copy(stretched: &Stretched, p: &Project) -> Option<Arc<AudioBuffer>> {
+fn copy(stretched: &Stretched, p: &Project, bank: &SampleBank) -> Option<Arc<AudioBuffer>> {
     let clip = p.clips.first()?;
     let ClipSource::Audio { channel } = clip.source else { return None };
-    stretched.clip(channel, clip, 0.0).map(|(audio, _)| audio.clone())
+    let source = bank.get(&p.channels.iter().find(|ch| ch.id == channel)?.plugin.sample)?;
+    stretched.clip(channel, source, clip, 0.0).map(|(audio, _)| audio.clone())
 }
 
 /// The song played once through `r`, as an offline render plays it.
@@ -97,7 +98,7 @@ fn a_stretched_clip_under_a_tempo_ramp_lands_every_beat_on_the_grid() {
         // With only the stored tempo's copy to play, as it was: the clicks run away from the beats.
         let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), SR as f32);
         r.set_stretched(Arc::new(Stretched::build(&song(quality, None).0, &bank, &Stretched::default())));
-        assert!(copy(&r.stretched, &p).is_none());
+        assert!(copy(&r.stretched, &p, &bank).is_none());
         let before = off_the_grid(&played(r), &p);
         println!("quality {quality}: left at the stored tempo it was {:.0} ms off", before * 1000.0);
         assert!(before > 0.5, "{before}");
@@ -112,7 +113,7 @@ fn a_clip_repitched_at_its_length_under_a_tempo_ramp_stays_on_the_grid_apart_fro
     p.clips.push(Clip { track: 2, audio: AudioProps::default(), ..p.clips[0].clone() });
     let made = Stretched::build(&p, &bank, &Stretched::default());
     let channel = p.channels.last().unwrap().id;
-    let (low, plain) = (made.clip(channel, &p.clips[0], 0.0).unwrap().0, made.clip(channel, &p.clips[2], 0.0).unwrap().0);
+    let (low, plain) = (made.clip(channel, &bank["clicks"], &p.clips[0], 0.0).unwrap().0, made.clip(channel, &bank["clicks"], &p.clips[2], 0.0).unwrap().0);
     assert!(made.fits(&p, &bank) && !Arc::ptr_eq(low, plain) && low.sample_rate * 2 == plain.sample_rate, "{} {}", low.sample_rate, plain.sample_rate);
     // Each alone: every click on its beat, the low one at half the frequency of the other's.
     let alone = |muted: usize| {
@@ -136,7 +137,7 @@ fn a_sibling_stretched_twice_under_a_tempo_ramp_keeps_its_own_copy() {
     p.clips.push(Clip { track: 2, audio: AudioProps { transpose: -12.0, stretch: 2.0, ..AudioProps::default() }, ..p.clips[0].clone() });
     let made = Stretched::build(&p, &bank, &Stretched::default());
     let channel = p.channels.last().unwrap().id;
-    assert!(made.clip(channel, &p.clips[0], 0.0).is_some() && made.clip(channel, &p.clips[2], 0.0).is_none());
+    assert!(made.clip(channel, &bank["clicks"], &p.clips[0], 0.0).is_some() && made.clip(channel, &bank["clicks"], &p.clips[2], 0.0).is_none());
     let alone = |muted: usize| {
         let mut q = p.clone();
         q.clips[muted].muted = true;
@@ -155,7 +156,7 @@ fn a_clip_at_a_steady_tempo_plays_the_copy_it_always_did() {
     // No tempo curve, and one that ends where the clip starts: the clip has no copy of its own.
     let (steady, bank) = song(0.0, None);
     let made = Stretched::build(&steady, &bank, &Stretched::default());
-    assert!(copy(&made, &steady).is_none() && made.fits(&steady, &bank));
+    assert!(copy(&made, &steady, &bank).is_none() && made.fits(&steady, &bank));
     let out = render_offline(Arc::new(steady.clone()), bank.clone(), SR, PlayMode::Song, 0.0);
     println!("steady, tonal: the worst click is {:.3} ms off its beat", off_the_grid(&out, &steady) * 1000.0);
     assert!(off_the_grid(&out, &steady) < 0.02);
@@ -163,7 +164,7 @@ fn a_clip_at_a_steady_tempo_plays_the_copy_it_always_did() {
     let (mut apart, _) = song(0.0, Some((60.0, 120.0)));
     apart.clips[0].start = BEATS * PPQ;
     let made = Stretched::build(&apart, &bank, &Stretched::default());
-    assert!(copy(&made, &apart).is_none() && made.fits(&apart, &bank) && made.fits(&steady, &bank));
+    assert!(copy(&made, &apart, &bank).is_none() && made.fits(&apart, &bank) && made.fits(&steady, &bank));
     // So what it plays after the ramp is the steady song, sample for sample.
     let late = render_offline(Arc::new(apart.clone()), bank, SR, PlayMode::Song, 0.0);
     let first = |x: &AudioBuffer| x.channels[0].iter().position(|s| s.abs() > 0.1).unwrap();
@@ -172,10 +173,34 @@ fn a_clip_at_a_steady_tempo_plays_the_copy_it_always_did() {
 }
 
 #[test]
+fn a_clip_started_before_the_copy_of_a_sample_read_again_is_made_plays_the_new_audio() {
+    let (p, bank) = song(1.0, Some((60.0, 120.0)));
+    let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), SR as f32);
+    assert!(copy(&r.stretched, &p, &bank).is_some());
+    // The file is read again (silence under the same name) and the clip starts before its copy along the curve is made.
+    let mut replaced = (*bank).clone();
+    replaced.insert("clicks".into(), Arc::new(AudioBuffer { sample_rate: 24000, channels: vec![vec![0.0; BEATS as usize * BEAT_FRAMES]] }));
+    let replaced = Arc::new(replaced);
+    drop(r.set_bank(replaced.clone()));
+    assert!(copy(&r.stretched, &p, &replaced).is_none());
+    r.mode = PlayMode::Song;
+    r.play();
+    let (mut block, mut loudest) = ([0.0f32; 512], 0.0f32);
+    for _ in 0..40 {
+        r.render(&mut block);
+        loudest = block.iter().fold(loudest, |m, s| m.max(s.abs()));
+    }
+    assert!(loudest < 1e-3, "the old clicks play: {loudest}");
+    // Once made, the copy is of the new audio.
+    let made = Stretched::build(&p, &replaced, &r.stretched());
+    assert!(copy(&made, &p, &replaced).is_some_and(|audio| audio.channels.iter().flatten().all(|s| *s == 0.0)));
+}
+
+#[test]
 fn the_copy_along_a_curve_is_made_once_and_again_when_the_curve_or_the_clip_moves() {
     let (mut p, bank) = song(1.0, Some((60.0, 120.0)));
     let mut r = Renderer::new(Arc::new(p.clone()), bank.clone(), SR as f32);
-    let first = copy(&r.stretched, &p).unwrap();
+    let first = copy(&r.stretched, &p, &bank).unwrap();
     // As long as the ramp from 60 to 120 BPM takes: 8 beats over ln 2 beats a second.
     let secs = first.frames() as f64 / f64::from(first.sample_rate);
     assert!((secs - 8.0 * std::f64::consts::LN_2).abs() < 0.01 && (secs - song_secs(&p, 768.0)).abs() < 0.001, "{secs}");
@@ -186,39 +211,39 @@ fn the_copy_along_a_curve_is_made_once_and_again_when_the_curve_or_the_clip_move
     for _ in 0..40 {
         r.render(&mut block);
     }
-    assert!(Arc::ptr_eq(&first, &copy(&r.stretched, &p).unwrap()) && r.stretched().fits(&p, &bank) && r.load.allocations == 0);
+    assert!(Arc::ptr_eq(&first, &copy(&r.stretched, &p, &bank).unwrap()) && r.stretched().fits(&p, &bank) && r.load.allocations == 0);
     r.set_stretched(Arc::new(Stretched::build(&p, &bank, &r.stretched())));
-    assert!(Arc::ptr_eq(&first, &copy(&r.stretched, &p).unwrap()));
+    assert!(Arc::ptr_eq(&first, &copy(&r.stretched, &p, &bank).unwrap()));
 
     // The curve changes: the renderer plays the old copy until it is handed the new one.
     p.automation[0].points[1].value += 0.05;
     r.set_project(Arc::new(p.clone()));
-    assert!(Arc::ptr_eq(&first, &copy(&r.stretched, &p).unwrap()) && !r.stretched().fits(&p, &bank));
+    assert!(Arc::ptr_eq(&first, &copy(&r.stretched, &p, &bank).unwrap()) && !r.stretched().fits(&p, &bank));
     r.set_stretched(Arc::new(Stretched::build(&p, &bank, &r.stretched())));
-    let second = copy(&r.stretched, &p).unwrap();
+    let second = copy(&r.stretched, &p, &bank).unwrap();
     assert!(!Arc::ptr_eq(&first, &second) && second.frames() < first.frames() && r.stretched().fits(&p, &bank));
 
     // The clip moves along the curve, or is trimmed: another copy. The pitch goes into it too.
     p.clips[0].start = PPQ;
     let moved = Stretched::build(&p, &bank, &r.stretched());
-    assert!(!r.stretched().fits(&p, &bank) && !Arc::ptr_eq(&second, &copy(&moved, &p).unwrap()));
+    assert!(!r.stretched().fits(&p, &bank) && !Arc::ptr_eq(&second, &copy(&moved, &p, &bank).unwrap()));
     p.clips[0].offset = PPQ;
     assert!(!moved.fits(&p, &bank));
     p.channels.last_mut().unwrap().plugin.set(sampler::PITCH, 12.0);
-    let high = copy(&Stretched::build(&p, &bank, &moved), &p).unwrap();
+    let high = copy(&Stretched::build(&p, &bank, &moved), &p, &bank).unwrap();
     assert_eq!(high.sample_rate, 48000, "an octave up is read twice as fast");
 
     // What cannot follow a curve keeps the stored tempo's copy; hostile clips are survived.
     for (param, value) in [(sampler::LOOP, 1.0), (sampler::REVERSE, 1.0), (sampler::TEMPO, 0.0), (sampler::STRETCH, 0.0)] {
         let mut q = p.clone();
         q.channels.last_mut().unwrap().plugin.set(param, value);
-        assert!(copy(&Stretched::build(&q, &bank, &Stretched::default()), &q).is_none(), "{param}");
+        assert!(copy(&Stretched::build(&q, &bank, &Stretched::default()), &q, &bank).is_none(), "{param}");
     }
     for (start, len, offset) in [(0, 0, 0), (0, u32::MAX, 0), (u32::MAX, u32::MAX, u32::MAX), (700, 5, u32::MAX)] {
         let mut q = p.clone();
         (q.clips[0].start, q.clips[0].len, q.clips[0].offset) = (start, len, offset);
         let made = Stretched::build(&q, &bank, &Stretched::default());
-        assert!(made.fits(&q, &bank) && copy(&made, &q).is_none_or(|audio| audio.frames() <= 16 * 8 * BEAT_FRAMES));
+        assert!(made.fits(&q, &bank) && copy(&made, &q, &bank).is_none_or(|audio| audio.frames() <= 16 * 8 * BEAT_FRAMES));
     }
 }
 
