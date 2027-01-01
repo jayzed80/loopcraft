@@ -159,21 +159,14 @@ impl Graph {
     }
 }
 
-/// The channels the rack shows, by index: all of them, or the ones in the group its filter names
-/// (a group that is gone shows them all).
-fn shown_indices(session: &Session) -> impl Iterator<Item = usize> + '_ {
-    let channels = &session.project.channels;
-    let filter = session.view.rack.filter.as_deref().filter(|group| group.is_empty() || channels.iter().any(|c| c.group == *group));
-    channels.iter().enumerate().filter(move |(_, c)| filter.is_none_or(|group| c.group == group)).map(|(i, _)| i)
-}
-
+/// The channels the rack shows, by index ([`steps::shown`]).
 pub(crate) fn shown(session: &Session) -> Vec<usize> {
-    shown_indices(session).collect()
+    steps::shown(session).collect()
 }
 
 /// The dock and header need only the count. The unfiltered rack needs no scan.
 pub(crate) fn shown_count(session: &Session) -> usize {
-    if session.view.rack.filter.is_none() { session.project.channels.len() } else { shown_indices(session).count() }
+    if session.view.rack.filter.is_none() { session.project.channels.len() } else { steps::shown(session).count() }
 }
 
 /// The channel the rack preview's key `key` plays: one a key from C4 up, in the order the rack
@@ -2177,6 +2170,20 @@ mod tests {
         let starts: Vec<u32> = project.patterns[0].notes[&project.channels[0].id].iter().map(|n| n.start).collect();
         assert_eq!(starts, [0], "the last step of the 3/4 bar wraps to the first");
         assert!(!rig.has("rack.0.menu.rotateRight"), "choosing an item closes the menu");
+    }
+
+    #[test]
+    fn deleting_a_selected_row_keeps_the_selected_channels_of_other_groups() {
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        rig.run("channel.group", json!({"channels": [0, 1], "group": "Drums"}));
+        rig.click("rack.3.select");
+        rig.send("ui.click", json!({"id": "rack.0.select", "ctrl": true}));
+        rig.click("rack.filter");
+        rig.click("rack.filter.2");
+        assert!(rig.has("rack.0.name") && !rig.has("rack.3.name"));
+        rig.pick(rig.rect("rack.0.name").center(), "rack.0.menu", "delete");
+        let names: Vec<_> = rig.app().session.project.channels.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, ["Clap", "Hat", "Snare"]);
     }
 
     #[test]

@@ -29,10 +29,20 @@ pub struct State {
 /// The parameters of a command that works on several channels.
 pub(crate) const MANY: &str = "channel?, channels? (indexes; the rack's selection when neither is given)";
 
+/// The channels the rack shows, by index: all of them, or the ones in the group its filter names
+/// (a group that is gone shows them all).
+pub fn shown(s: &Session) -> impl Iterator<Item = usize> + '_ {
+    let channels = &s.project.channels;
+    let filter = s.view.rack.filter.as_deref().filter(|group| group.is_empty() || channels.iter().any(|c| c.group == *group));
+    channels.iter().enumerate().filter(move |(_, c)| filter.is_none_or(|group| c.group == group)).map(|(i, _)| i)
+}
+
 /// The selected channels by index, ascending: the rack's selection while the focused channel is
-/// part of it, else the focused channel alone.
+/// part of it, else the focused channel alone. A selected channel the group filter hides is left
+/// out until it is shown again, so no command changes or deletes rows that are out of sight.
 pub fn selection(s: &Session) -> Vec<usize> {
-    let picked: Vec<usize> = s.project.channels.iter().enumerate().filter(|(_, c)| s.view.rack.selected.contains(&c.id)).map(|(i, _)| i).collect();
+    let selected = |i: &usize| s.project.channels.get(*i).is_some_and(|c| s.view.rack.selected.contains(&c.id));
+    let picked: Vec<usize> = shown(s).filter(selected).collect();
     if picked.contains(&s.channel) { picked } else { vec![s.channel] }
 }
 
@@ -538,6 +548,27 @@ mod tests {
         // Groups are project data: they come back from the file.
         let json = serde_json::to_string(&*s.project).unwrap();
         assert_eq!(serde_json::from_str::<loopcraft_project::Project>(&json).unwrap().channels[3].group, "Drums");
+    }
+
+    #[test]
+    fn channels_the_filter_hides_are_left_alone_until_they_show_again() {
+        let mut s = Session::default();
+        run(&mut s, "channel.group", json!({"channels": [0, 1], "group": "Drums"}));
+        run(&mut s, "channel.selectMany", json!({"channels": [0, 1, 3], "channel": 0}));
+        run(&mut s, "channel.filter", json!({"group": "Drums"}));
+        assert_eq!(selection(&s), [0, 1]);
+        run(&mut s, "channel.remove", json!({}));
+        assert_eq!(names(&s), ["Hat", "Snare"], "the hidden Snare stays");
+        run(&mut s, "edit.undo", json!({}));
+        // A channel that leaves the group on show leaves what the commands work on, by undo too.
+        run(&mut s, "channel.group", json!({"channel": 3, "group": "Drums"}));
+        run(&mut s, "channel.selectMany", json!({"channels": [0, 3], "channel": 0}));
+        assert_eq!(selection(&s), [0, 3]);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(selection(&s), [0]);
+        // Every channel on show again: so is the whole selection.
+        run(&mut s, "channel.filter", json!({}));
+        assert_eq!(selection(&s), [0, 3]);
     }
 
     #[test]
