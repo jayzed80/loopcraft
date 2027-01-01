@@ -16,7 +16,7 @@ use crate::commands::{Command, cmd, flag, index, missing, no_history, text};
 use crate::controllers::{GlobalLink, Switches};
 use crate::recopts::RecordOptions;
 use crate::scope::Scoped;
-use crate::{COMMANDS as ALL, Error, Result, Session, Theme, autosave, bounce, gridkeys, views, workspace};
+use crate::{COMMANDS as ALL, Error, Result, Roots, Session, Theme, autosave, bounce, gridkeys, views, workspace};
 
 pub const COMMANDS: &[Command] = &[
     cmd("options.get", "Read the preferences", "", "", "", |s, _| Ok(json!(s.prefs()))),
@@ -46,9 +46,11 @@ pub const COMMANDS: &[Command] = &[
     )),
     // The projects worked on are no setting: the list of recent ones stays.
     cmd("options.reset", "Reset preferences to defaults", "", "", "", |s, _| {
+        let prefs = Prefs { recent_projects: recent_projects(), ..Prefs::default() };
+        may_change(s, &prefs)?;
         s.metronome_insert = None;
         s.monitor_insert = None;
-        commit(s, Prefs { recent_projects: recent_projects(), ..Prefs::default() })
+        commit(s, prefs)
     }),
     cmd(
         "options.shortcut",
@@ -654,6 +656,16 @@ fn reserved_shortcut(command: &Command, keys: &str) -> Option<&'static str> {
 }
 
 impl Prefs {
+    /// Without the shortcuts of the scripts known to be gone (a folder that cannot be read just now
+    /// loses nothing, nor does a script that `grants` keep from).
+    fn without_gone_scripts(mut self, grants: Option<&Roots>) -> Self {
+        if !self.script_shortcuts.is_empty() {
+            let all = crate::scripts::scan(grants);
+            self.script_shortcuts.retain(|name, _| !crate::scripts::gone(name, all.as_ref()));
+        }
+        self
+    }
+
     /// Every number brought into the range the app can honour: a hand-edited or hostile file (or
     /// command) cannot ask for a zero-frame buffer or a 90x interface.
     pub fn clamped(mut self) -> Self {
@@ -729,8 +741,7 @@ impl Prefs {
             }
         }
         self.version = self.version.max(PREFS_VERSION);
-        // And of the scripts, all but the ones known to be gone (a folder that cannot be read just
-        // now loses nothing), each bound to a well-formed shortcut that nothing else has: a command
+        // And of the scripts, each bound to a well-formed shortcut that nothing else has: a command
         // keeps its combination, and of two scripts the first by name does (`options.shortcut`
         // moves a combination; a file or `options.set` cannot share one).
         if !self.script_shortcuts.is_empty() {
@@ -740,12 +751,9 @@ impl Prefs {
                 .map(|c| self.shortcut_of(c.id).to_string())
                 .filter(|keys| !keys.is_empty())
                 .collect();
-            let all = crate::scripts::scan();
             self.script_shortcuts = std::mem::take(&mut self.script_shortcuts)
                 .into_iter()
-                .filter_map(|(name, keys)| {
-                    Some(((!crate::scripts::gone(&name, all.as_ref())).then_some(name)?, usable(&keys).filter(|keys| !clipboard(keys))?))
-                })
+                .filter_map(|(name, keys)| Some((name, usable(&keys).filter(|keys| !clipboard(keys))?)))
                 .filter(|(_, keys)| taken.insert(keys.clone()))
                 .collect();
         }
@@ -773,6 +781,8 @@ impl Prefs {
 #[derive(Default)]
 struct Store {
     prefs: Option<Prefs>,
+    /// Whether [`drop_gone_scripts`] has nothing more to look over: it did, or they were changed since.
+    looked_over: bool,
     revision: u64,
 }
 
@@ -791,16 +801,32 @@ pub fn revision() -> u64 {
 pub(crate) fn with<T>(read: impl FnOnce(&Prefs) -> T) -> T {
     STORE.with(|store| {
         read(store.prefs.get_or_insert_with(|| {
-            let read = file().and_then(|path| crate::read_file(path).ok()).and_then(|bytes| serde_json::from_slice::<Prefs>(&bytes).ok()).unwrap_or_default();
-            let prefs = read.clone().clamped();
-            // A script's shortcut that was dropped stays dropped: a script made again under its
-            // name later does not get it back. (Unwritable, it is dropped again on the next read.)
-            if prefs.script_shortcuts != read.script_shortcuts {
-                let _ = save(&prefs);
-            }
-            prefs
+            store.looked_over = false;
+            on_disk().clamped()
         }))
     })
+}
+
+/// The preferences as their file has them.
+fn on_disk() -> Prefs {
+    file().and_then(|path| crate::read_file(path).ok()).and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+}
+
+/// Drops the shortcuts of the user's scripts that are gone, as the user starts LoopCraft. Reading the
+/// preferences doesn't: an agent's session reads them too, and may not be let into the scripts folder.
+pub(crate) fn drop_gone_scripts() {
+    with(|_| ());
+    if STORE.with(|store| std::mem::replace(&mut store.looked_over, true)) {
+        return;
+    }
+    let read = on_disk();
+    let prefs = read.clone().without_gone_scripts(None).clamped();
+    // A script's shortcut that was dropped stays dropped: a script made again under its name later
+    // does not get it back. (Unwritable, it is dropped again at the next start.)
+    if prefs.script_shortcuts != read.script_shortcuts {
+        let _ = save(&prefs);
+        store(Some(prefs));
+    }
 }
 
 /// The colour theme in force.
@@ -830,10 +856,11 @@ pub fn script_shortcut(name: &str) -> String {
     with(|prefs| prefs.script_shortcut(name).to_string())
 }
 
-/// Forgets the preferences as last read: the next ask reads them from the data folder again, as a
-/// new start of the app would.
+/// Forgets the preferences as last read, and reads them from the data folder again as a new start
+/// of the app would.
 pub fn reload() {
     store(None);
+    drop_gone_scripts();
 }
 
 /// The controller links that work in every project ([`Prefs::global_links`]).
@@ -858,6 +885,7 @@ pub fn toolbar_shown(id: &str) -> bool {
 
 fn store(prefs: Option<Prefs>) {
     STORE.with(|store| {
+        store.looked_over = prefs.is_some();
         store.prefs = prefs;
         store.revision += 1;
     });
@@ -882,6 +910,12 @@ pub(crate) fn remember(s: &mut Session, path: &str) {
         return;
     }
     let mut prefs = stored();
+    // In full, so that it opens from wherever LoopCraft is started next.
+    let path = std::path::absolute(path).map_or_else(|_| path.to_string(), |full| full.to_string_lossy().into_owned());
+    // The first of the list can be what the next start opens, for the user: an agent chooses no other.
+    if s.grants().is_some() && prefs.recent_projects.first() != Some(&path) {
+        return;
+    }
     let click = s.mixer_slot(prefs.metronome_track, s.metronome_insert);
     let monitor = s.mixer_slot(prefs.monitor_track as i32, s.monitor_insert);
     for (slot, saved, binding) in [(click, prefs.metronome_track, &mut s.metronome_insert), (monitor, prefs.monitor_track as i32, &mut s.monitor_insert)] {
@@ -891,8 +925,6 @@ pub(crate) fn remember(s: &mut Session, path: &str) {
     }
     prefs.metronome_track = click;
     prefs.monitor_track = monitor as u32;
-    // In full, so that it opens from wherever LoopCraft is started next.
-    let path = std::path::absolute(path).map_or_else(|_| path.to_string(), |full| full.to_string_lossy().into_owned());
     prefs.recent_projects.insert(0, path);
     let prefs = prefs.clamped();
     let _ = save(&prefs);
@@ -940,16 +972,21 @@ fn recent(s: &mut Session, p: &Value) -> Result<Value> {
     let mut prefs = s.prefs();
     if flag(p, "clear")? == Some(true) {
         prefs.recent_projects.clear();
+        may_change(s, &prefs)?;
         commit(s, prefs)?;
         return Ok(json!({"recent": []}));
     }
     if p.get("index").is_none() {
-        let listed = |path: &String| json!({"path": path, "exists": std::path::Path::new(path).is_file()});
+        let listed = |path: &String| json!({"path": path, "exists": s.may_read(path).ok().map(|()| s.finds_file(path))});
         return Ok(json!({"recent": prefs.recent_projects.iter().map(listed).collect::<Vec<_>>()}));
     }
     let i = index(p, "index", 0)?;
     let path = prefs.recent_projects.get(i).cloned().ok_or_else(|| missing("recent project", i))?;
-    if !std::path::Path::new(&path).is_file() {
+    s.may_read(&path)?;
+    if !s.finds_file(&path) {
+        if s.grants().is_some() {
+            return Err(Error::Io(format!("{path} is no longer there")));
+        }
         prefs.recent_projects.remove(i);
         commit(s, prefs)?;
         return Err(Error::Io(format!("{path} is no longer there: it was taken off the list of recent projects")));
@@ -960,6 +997,28 @@ fn recent(s: &mut Session, p: &Value) -> Result<Value> {
 /// A new project as the user wants them to start.
 pub(crate) fn new_project() -> Project {
     Project { tempo: stored().default_tempo as f32, ..Project::default() }
+}
+
+/// What decides, for the user, which files LoopCraft opens at its next start, loads plugins from
+/// and keeps its backups in.
+const THE_USERS: [&str; 5] = ["backup_folder", "backups_keep", "plugin_folders", "recent_projects", "reopen_last"];
+
+/// The settings that open the audio output again, which can be at another rate: the plugins are
+/// loaded again for that.
+const OUTPUT: [&str; 4] = ["output_device", "input_device", "buffer_size", "sample_rate"];
+
+/// An error for an agent where `prefs` change what is [`THE_USERS`], or have a plugin loaded that it
+/// may not read.
+fn may_change(s: &Session, prefs: &Prefs) -> Result<()> {
+    if s.grants().is_none() {
+        return Ok(());
+    }
+    let (now, then) = (json!(s.prefs()), json!(prefs));
+    let changed = |key: &&str| now[*key] != then[*key];
+    if let Some(key) = THE_USERS.into_iter().find(|key| changed(key)) {
+        return Err(Error::BadParam(format!("{key} is outside the agent's file grants: only the user can change it")));
+    }
+    if OUTPUT.iter().any(changed) { s.may_load(s.project.plugins()) } else { Ok(()) }
 }
 
 /// Applies and saves. Preferences that cannot be written (no data folder, a full disk) still
@@ -996,7 +1055,9 @@ pub(crate) fn set(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam(format!("record_bits {bits} is not one of 16, 24 or 32 (float)")));
     }
     fields.extend(given.clone());
-    let mut prefs = serde_json::from_value::<Prefs>(merged).map_err(|e| Error::BadParam(e.to_string()))?.clamped();
+    let mut prefs = serde_json::from_value::<Prefs>(merged).map_err(|e| Error::BadParam(e.to_string()))?;
+    prefs = prefs.without_gone_scripts(s.grants()).clamped();
+    may_change(s, &prefs)?;
     if given.contains_key("monitor_track") {
         s.monitor_insert = s.choose_insert(prefs.monitor_track as i32);
         if let Some((saved, _)) = s.monitor_insert {
@@ -1047,7 +1108,7 @@ fn shortcut(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(name)) => {
             let name = name.trim();
             // Looked up in the whole folder, as it spells its files: however many scripts there are.
-            if !crate::scripts::all_names().is_some_and(|all| all.contains(name)) {
+            if !crate::scripts::all_names(s.grants()).is_some_and(|all| all.contains(name)) {
                 return Err(Error::NotFound(format!("you have no script called '{name}' (see script.list)")));
             }
             if let Some(keys) = p.get("shortcut").and_then(Value::as_str).and_then(spelled).filter(|keys| clipboard(keys)) {
@@ -1237,7 +1298,7 @@ pub(crate) mod tests {
         // An override is spelled one way, wins over the command's own, and a later run finds it on disk.
         let out = bind(s, json!({"command": "options.get", "shortcut": "Shift+Ctrl+K"})).unwrap();
         assert_eq!((&out["shortcuts"], &out["unbound"]), (&json!({"options.get": "Ctrl+Shift+K"}), &json!([])));
-        store(None);
+        reload();
         assert_eq!(shortcut_of("options.get"), "Ctrl+Shift+K");
 
         // A combination in use moves: the command that had it is left without one, and says so.
@@ -1361,7 +1422,7 @@ pub(crate) mod tests {
         }
         let out = bind(s, json!({"script": " Faster ", "shortcut": "Shift+Ctrl+Y"})).unwrap();
         assert_eq!((&out["script_shortcuts"], &out["unbound"], &out["unbound_scripts"]), (&json!({"Faster": "Ctrl+Shift+Y"}), &json!([]), &json!([])));
-        store(None);
+        reload();
         assert_eq!((stored().script_shortcut("Faster"), stored().script_shortcut("Slower")), ("Ctrl+Shift+Y", ""), "a later run finds it on disk");
         // Taken by another script, it moves; taken by a command, the script loses it, and the other way round.
         let out = bind(s, json!({"script": "Slower", "shortcut": "Ctrl+Shift+Y"})).unwrap();
@@ -1395,50 +1456,50 @@ pub(crate) mod tests {
         let mut on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         on_disk["script_shortcuts"]["Slower "] = json!("Ctrl+J");
         std::fs::write(&path, on_disk.to_string()).unwrap();
-        store(None);
+        reload();
         assert_eq!(json!(stored().script_shortcuts), json!({"Slower": "Ctrl+Shift+Y"}));
         // Dropped on disk too: a script made again under the name later does not get the key back.
         s.execute("script.save", &json!({"name": "Faster", "text": "transport.tempo {\"bpm\": 150}"})).unwrap();
-        store(None);
+        reload();
         assert_eq!((stored().script_shortcut("Faster"), stored().script_shortcut("Slower")), ("", "Ctrl+Shift+Y"));
         // Find next empty took F4 and Ctrl+F4 in version 5: a script that had one before keeps it,
         // and the command goes without; from version 5 on the command's own key wins as ever.
         let kept = std::fs::read(&path).unwrap();
         for (version, script, command) in [(4, "Ctrl+F4", ""), (5, "", "Ctrl+F4")] {
             std::fs::write(&path, json!({"version": version, "script_shortcuts": {"Slower": "Ctrl+F4"}}).to_string()).unwrap();
-            store(None);
+            reload();
             assert_eq!((stored().script_shortcut("Slower"), stored().shortcut_of("pattern.nextEmptyNoName")), (script, command), "{version}");
             assert_eq!(stored().shortcut_of("pattern.nextEmpty"), "F4");
         }
         // So does a command the user gave one of them.
         std::fs::write(&path, json!({"version": 4, "shortcuts": {"view.mixer": "Ctrl+F4"}}).to_string()).unwrap();
-        store(None);
+        reload();
         assert_eq!((stored().shortcut_of("view.mixer"), stored().shortcut_of("pattern.nextEmptyNoName")), ("Ctrl+F4", ""));
         assert_eq!(stored().shortcut_of("pattern.nextEmpty"), "F4");
         for keys in ["Tab", "Shift+Tab", "Escape"] {
             std::fs::write(&path, json!({"version": 5, "shortcuts": {"playlist.quantizeClips": keys}}).to_string()).unwrap();
-            store(None);
+            reload();
             assert_eq!(stored().shortcut_of("playlist.quantizeClips"), "", "{keys}");
         }
         for (version, command, keys) in [(5, "playlist.quantizeClips", "Shift+Q"), (6, "mixer.renderTracks", "Shift+Alt+R")] {
             assert_eq!(Prefs::default().shortcut_of(command), keys);
             for (setting, owner) in [("script_shortcuts", "Slower"), ("shortcuts", "view.mixer")] {
                 std::fs::write(&path, json!({"version": version, (setting): {(owner): keys}}).to_string()).unwrap();
-                store(None);
+                reload();
                 let prefs = stored();
                 assert_eq!(prefs.shortcut_of(command), "");
                 assert_eq!(json!(prefs)[setting][owner], keys);
             }
         }
         std::fs::write(&path, kept).unwrap();
-        store(None);
+        reload();
 
         // A combination is never shared: set directly, a command keeps its own, and of two
         // scripts the first by name keeps it; so does a later run.
         s.execute("script.save", &json!({"name": "Other", "text": "transport.stop"})).unwrap();
         let out = s.execute("options.set", &json!({"script_shortcuts": {"Faster": "Ctrl+S", "Slower": "Alt+Y", "Other": "Alt+Y"}})).unwrap();
         assert_eq!((&out["script_shortcuts"], shortcut_of("file.save")), (&json!({"Other": "Alt+Y"}), "Ctrl+S".into()));
-        store(None);
+        reload();
         assert_eq!(json!(stored().script_shortcuts), json!({"Other": "Alt+Y"}));
         // Another name for a key (as earlier versions kept some) is read as that key, in its one
         // spelling: Save's S stays Save's, and what is free is kept.
@@ -1463,9 +1524,9 @@ pub(crate) mod tests {
         for n in 0..1000 {
             std::fs::write(folder.join(format!("Filler {n:04}.loopscript")), "transport.stop\n").unwrap();
         }
-        store(None);
-        assert_eq!((crate::scripts::names().len(), stored().script_shortcut("Other")), (1000, "Alt+Y"));
-        assert_eq!(crate::scripts::all_names().map(|all| all.len()), Some(1003));
+        reload();
+        assert_eq!((crate::scripts::names(None).len(), stored().script_shortcut("Other")), (1000, "Alt+Y"));
+        assert_eq!(crate::scripts::all_names(None).map(|all| all.len()), Some(1003));
         for name in ["Filler 0000", "Filler 0999", "Faster", "Slower"] {
             assert_eq!(bind(s, json!({"script": name, "shortcut": "Alt+Q"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y", "{name}");
             assert_eq!(stored().script_shortcut(name), "Alt+Q", "{name}");
@@ -1476,7 +1537,7 @@ pub(crate) mod tests {
         // An entry named like a script that is none (here a folder) is passed over; the scripts
         // beside it are listed, and can be bound.
         std::fs::create_dir_all(folder.join("Broken.loopscript")).unwrap();
-        let all = crate::scripts::scan();
+        let all = crate::scripts::scan(None);
         assert!(all.as_ref().is_some_and(|all| all.whole && all.names.contains("Other") && !all.names.contains("Broken") && all.unsure.is_empty()));
         assert_eq!(bind(s, json!({"script": "Other", "shortcut": "Alt+Y"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y");
         let gone = |name: &str| crate::scripts::gone(name, all.as_ref());
@@ -1499,20 +1560,20 @@ pub(crate) mod tests {
         #[cfg(not(any(unix, windows)))]
         let linked = false;
         if linked {
-            let listing = crate::scripts::scan().unwrap();
+            let listing = crate::scripts::scan(None).unwrap();
             assert!(listing.whole && listing.names.contains("Other") && !listing.names.contains("Ghost") && !listing.unsure.contains("Ghost"), "{listing:?}");
             assert_eq!(bind(s, json!({"script": "Other", "shortcut": "Alt+Y"})).unwrap()["script_shortcuts"]["Other"], "Alt+Y");
             assert!(matches!(bind(s, json!({"script": "Ghost", "shortcut": "Alt+G"})), Err(Error::NotFound(_))));
             let mut on_disk: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
             on_disk["script_shortcuts"]["Ghost"] = json!("Alt+G");
             std::fs::write(&path, on_disk.to_string()).unwrap();
-            store(None);
+            reload();
             assert_eq!((stored().script_shortcut("Ghost"), stored().script_shortcut("Other")), ("", "Alt+Y"));
             std::fs::remove_file(&ghost).unwrap();
         }
         // A script renamed only in case is another name, wherever the system would find it by either.
         std::fs::rename(folder.join("Other.loopscript"), folder.join("OTHER.loopscript")).unwrap();
-        store(None);
+        reload();
         assert_eq!((stored().script_shortcut("Other"), stored().script_shortcut("OTHER")), ("", ""));
         std::fs::rename(folder.join("OTHER.loopscript"), folder.join("Other.loopscript")).unwrap();
         let out = s.execute("options.set", &json!({"shortcuts": {"file.save": ""}, "script_shortcuts": {"Faster": "Ctrl+S"}})).unwrap();
@@ -1520,14 +1581,14 @@ pub(crate) mod tests {
         s.execute("options.set", &json!({"shortcuts": {}})).unwrap();
         assert_eq!((stored().script_shortcut("Faster"), shortcut_of("file.save")), ("", "Ctrl+S".into()), "and taking it back takes it from the script");
         std::fs::write(&path, br#"{"script_shortcuts": {"Slower": "Ctrl+", "Gone": "Alt+K"}}"#).unwrap();
-        store(None);
+        reload();
         assert!(stored().script_shortcuts.is_empty());
         bind(s, json!({"script": "Slower", "shortcut": "Ctrl+Shift+Y"})).unwrap();
 
         let out = s.execute("options.resetShortcuts", &json!({})).unwrap();
         assert_eq!((&out["shortcuts"], &out["script_shortcuts"]), (&json!({}), &json!({})));
         assert_eq!((shortcut_of("edit.undo"), shortcut_of("file.open")), ("Ctrl+Z".into(), "Ctrl+O".into()));
-        store(None);
+        reload();
         assert!(stored().shortcuts.is_empty(), "the reset is on disk too");
     }
 
@@ -1539,7 +1600,7 @@ pub(crate) mod tests {
         let out = set(s, json!({"port": "Keys", "curve": "hard"})).unwrap();
         assert_eq!(out["midi_velocity"], json!({"Keys": {"curve": "hard", "amount": 0.5}}));
         set(s, json!({"port": "Keys", "amount": 7})).unwrap();
-        store(None);
+        reload();
         assert_eq!(velocity_of("Keys"), Velocity { curve: VelocityCurve::Hard, amount: 1.0, ..Velocity::default() }, "held to 0–1, and on disk");
         // Points make the curve custom: in order, one per struck velocity, held to 0–127, and on disk.
         let out = set(s, json!({"port": "Drums", "points": [[96, 88], [32, 40], [200, 255], [32, 48]]})).unwrap();
@@ -1550,7 +1611,7 @@ pub(crate) mod tests {
         // Another curve keeps them for when custom is chosen again.
         set(s, json!({"port": "Drums", "curve": "soft"})).unwrap();
         set(s, json!({"port": "Drums", "curve": "custom"})).unwrap();
-        store(None);
+        reload();
         assert_eq!([32, 96, 0].map(|vel| velocity_of("Drums").apply(vel)), [48, 88, 0], "the same response after a restart");
         s.execute("options.set", &json!({"midi_velocity": {}})).unwrap();
         set(s, json!({"port": "Keys", "curve": "hard", "amount": 1.0})).unwrap();
@@ -1569,6 +1630,36 @@ pub(crate) mod tests {
             assert!(matches!(set(s, bad.clone()), Err(Error::BadParam(_))), "{bad} was accepted");
         }
         assert_eq!(s.prefs(), kept);
+    }
+
+    /// The shortcuts of scripts that are gone are dropped as the user starts LoopCraft. An agent's
+    /// session that starts first neither looks into the scripts folder nor changes the preferences.
+    #[test]
+    fn only_a_start_of_the_users_looks_for_the_scripts_with_a_shortcut() {
+        let (scripts, path) = (crate::scripts::folder().unwrap(), file().unwrap());
+        let root = path.with_file_name("root");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(scripts.join("Kept.loopscript"), "transport.stop").unwrap();
+        // (The one that is gone does not keep the combination from the one that is there.)
+        std::fs::write(&path, json!({"version": PREFS_VERSION, "script_shortcuts": {"Gone": "Alt+K", "Kept": "Alt+K", "Lost": "Alt+L"}}).to_string()).unwrap();
+        let as_written = std::fs::read(&path).unwrap();
+        let grants = crate::Roots::new(std::slice::from_ref(&root), &[]).unwrap();
+        store(None);
+        for held in [true, false] {
+            crate::userfolder::LOOKED_INTO.with(Vec::clear);
+            let mut s = if held { Session::held(grants.clone()) } else { Session::default() };
+            let shown = s.execute("options.get", &json!({})).unwrap();
+            let expected = if held { json!({"Gone": "Alt+K", "Lost": "Alt+L"}) } else { json!({"Kept": "Alt+K"}) };
+            assert_eq!(shown["script_shortcuts"], expected, "held: {held}");
+            assert_eq!(crate::userfolder::LOOKED_INTO.with(|folders| folders.is_empty()), held);
+            assert_eq!(std::fs::read(&path).unwrap() == as_written, held);
+        }
+        // Dropped for good: a script made again under the name gets no shortcut.
+        std::fs::write(scripts.join("Lost.loopscript"), "transport.stop").unwrap();
+        reload();
+        assert_eq!(json!(stored().script_shortcuts), json!({"Kept": "Alt+K"}));
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
     #[test]
@@ -1609,7 +1700,7 @@ pub(crate) mod tests {
         assert_eq!(group(s, json!({"group": "snap"})).unwrap(), json!({"group": "snap", "shown": false, "hidden": ["snap"]}));
         assert!(!toolbar_shown("snap") && toolbar_shown("tempo") && !s.view.tools.toolbars, "a group is hidden without opening the list");
         group(s, json!({"group": "tempo", "shown": false})).unwrap();
-        store(None);
+        reload();
         assert_eq!(json!(stored().hidden_toolbars), json!(["snap", "tempo"]), "and a later run finds it on disk");
         assert_eq!(group(s, json!({"group": "snap"})).unwrap()["shown"], true);
         assert!(toolbar_shown("snap") && !toolbar_shown("tempo"));
@@ -1640,7 +1731,7 @@ pub(crate) mod tests {
         s.execute("file.open", &json!({"path": path("quiet.loopproj")})).unwrap();
         let all = [path("quiet.loopproj"), path("one.loopproj"), path("two.loopproj")];
         assert_eq!(listed(s), all);
-        store(None);
+        reload();
         assert_eq!(stored().recent_projects, all);
         assert!(reopen().is_none(), "only when asked for");
         s.execute("options.set", &json!({"reopen_last": true})).unwrap();
@@ -1648,7 +1739,7 @@ pub(crate) mod tests {
         // The welcome window is for a start on nothing: an opened project comes first, and it can be turned off.
         assert!(welcome(false) && !welcome(true));
         s.execute("options.set", &json!({"show_welcome": false})).unwrap();
-        store(None);
+        reload();
         assert!(!welcome(false), "and a later run finds that on disk");
         s.execute("options.set", &json!({"show_welcome": true})).unwrap();
 
@@ -1875,7 +1966,7 @@ pub(crate) mod tests {
         assert!(path.starts_with(std::env::temp_dir()), "tests never touch the real user folder");
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         let _ = std::fs::remove_file(&path);
-        store(None);
+        reload();
         let mut s = Session::default();
         assert_eq!(s.execute("options.get", &json!({})).unwrap(), json!(Prefs::default()));
 
@@ -1918,7 +2009,7 @@ pub(crate) mod tests {
         assert_eq!(s.record.precount_bars, 2);
         assert!(s.record.precount && s.record.step_edit && !s.record.blend_notes && !s.record.auto_scroll && s.record.smooth_scroll && s.record.remember_start);
         assert!(!s.can_undo() && !s.dirty, "preferences are not project edits");
-        store(None);
+        reload();
         let mut next = Session::default();
         next.apply_prefs(&stored());
         assert_eq!(json!(next.prefs()), wanted);
@@ -1995,11 +2086,11 @@ pub(crate) mod tests {
 
         // Files from other versions load; a damaged one is ignored, not fatal.
         std::fs::write(&path, br#"{"version": 2, "theme": "light", "buffer_size": 1, "record_bits": 20, "from_the_future": [1, 2]}"#).unwrap();
-        store(None);
+        reload();
         assert_eq!(stored(), Prefs { theme: Theme::Light, buffer_size: 16, ..Prefs::default() });
         // Shortcuts for commands that do not exist, and ones that are not shortcuts, are dropped.
         std::fs::write(&path, br#"{"shortcuts": {"no.such": "Ctrl+K", "file.save": "Ctrl+", "file.open": "Shift+Ctrl+J", "edit.undo": ""}}"#).unwrap();
-        store(None);
+        reload();
         assert_eq!(json!(stored().shortcuts), json!({"file.open": "Ctrl+Shift+J", "edit.undo": ""}));
         // A file from before version 2 had another default theme: it starts on Charcoal once; a
         // theme of earlier versions that is gone loads as Charcoal; one from before version 3
@@ -2012,7 +2103,7 @@ pub(crate) mod tests {
             (br#"{"version": 3, "theme": "dark", "layout": "windows"}"#, Theme::Dark, Windows),
         ] {
             std::fs::write(&path, file).unwrap();
-            store(None);
+            reload();
             assert_eq!((stored().theme, stored().layout, stored().version), (theme, layout, PREFS_VERSION));
         }
         // Before version 4 every file named interface scale, high contrast and reduce motion (an
@@ -2029,7 +2120,7 @@ pub(crate) mod tests {
             (br#"{"version": 4, "ui_scale": null, "high_contrast": null}"#, (None, None, None)),
         ] {
             std::fs::write(&path, file).unwrap();
-            store(None);
+            reload();
             assert_eq!(sight(stored()), wanted, "{}", String::from_utf8_lossy(file));
         }
         // A whole file as version 3 wrote it on exit: the three follow the system, the rest is kept.
@@ -2038,7 +2129,7 @@ pub(crate) mod tests {
             old[key] = value;
         }
         std::fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
-        store(None);
+        reload();
         let read = stored();
         assert_eq!(sight(read.clone()), (None, None, None));
         assert_eq!(read, Prefs { metronome: true, autosave_secs: 60, theme: Theme::Light, layout: Windows, ..Prefs::default() });
@@ -2057,7 +2148,7 @@ pub(crate) mod tests {
         assert_eq!((desk.view.layout, stored().layout), (Tiled, Tiled));
         for damaged in [&b"{ damaged"[..], br#"{"theme": 7}"#, b""] {
             std::fs::write(&path, damaged).unwrap();
-            store(None);
+            reload();
             assert_eq!(stored(), Prefs::default());
         }
 
@@ -2077,6 +2168,6 @@ pub(crate) mod tests {
         assert_eq!(out["sound"], "wood");
         assert_eq!(next.with_renderer(|r| r.click_sound), ClickSound::Wood);
         std::fs::remove_dir(&path).unwrap();
-        store(None);
+        reload();
     }
 }

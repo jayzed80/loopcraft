@@ -1,6 +1,8 @@
 //! The command registry. Each command takes a JSON object; indexes that are left out fall back to
 //! the current selection, so `channel.set {"volume": 0.5}` edits the selected channel.
 
+use std::collections::HashSet;
+
 use loopcraft_audio::ticks_to_secs;
 use loopcraft_project::{
     AudioProps, AutoPoint, AutomationClip, Channel, ChannelSettings, Clip, ClipSource, EffectSlot, Insert, MASTER_PITCH, MAX_TICK, NOTE_COLORS, Note, Pattern,
@@ -88,7 +90,7 @@ pub const CORE: &[Command] = &[
     }),
     no_history(cmd("file.exit", "Exit", "File/Exit", "Alt+F4", "", |s, _| {
         // Closing the window is the frontend's: it takes the request on its next frame.
-        s.view.tools.exit = true;
+        (s.view.tools.exit, s.exit_grants) = (true, s.grants().cloned());
         Ok(json!({"exit": true}))
     })),
     cmd("help.welcome", "Welcome", "Help/Welcome", "", "open? (toggles when omitted)", |s, p| toggle(s, p, |v| &mut v.welcome)),
@@ -102,13 +104,15 @@ pub const CORE: &[Command] = &[
         "name? (First Light when omitted: see file.demos)",
         crate::songs::open,
     )),
-    no_history(cmd("edit.undo", "Undo", "Edit/Undo", "Ctrl+Z", "", |s, _| Ok(json!({"changed": s.step_history(true)})))),
+    no_history(cmd("edit.undo", "Undo", "Edit/Undo", "Ctrl+Z", "", |s, _| Ok(json!({"changed": s.step_history(true)?})))),
     no_history(cmd("edit.step", "Step through history", "", "", "steps (negative undoes, positive redoes)", |s, p| {
         let steps = need(p, "steps")? as i64;
-        let done = (0..steps.unsigned_abs().min(1000)).take_while(|_| s.step_history(steps < 0)).count();
+        let (back, most) = (steps < 0, steps.unsigned_abs().min(1000));
+        s.may_step(back, most as usize)?;
+        let done = (0..most).take_while(|_| matches!(s.step_history(back), Ok(true))).count();
         Ok(json!({"moved": done}))
     })),
-    no_history(cmd("edit.redo", "Redo", "Edit/Redo", "Ctrl+Shift+Z", "", |s, _| Ok(json!({"changed": s.step_history(false)})))),
+    no_history(cmd("edit.redo", "Redo", "Edit/Redo", "Ctrl+Shift+Z", "", |s, _| Ok(json!({"changed": s.step_history(false)?})))),
     cmd("transport.play", "Play", "", "", "", |s, _| transport(s, Some(true))),
     cmd("transport.stop", "Stop", "", "", "", |s, _| transport(s, Some(false))),
     cmd("transport.toggle", "Play / stop", "", "Space", "", |s, _| transport(s, None)),
@@ -170,7 +174,7 @@ pub const CORE: &[Command] = &[
     }),
     cmd("transport.mode", "Pattern / song mode", "", "L", "mode? (song|pattern; toggles when omitted)", transport_mode),
     cmd("channel.add", "Add channel", "", "", "kind? (plugin id), name?, sample? (path), preset?, at? (the row it takes; the end when omitted)", channel_add),
-    cmd("channel.remove", "Delete channel", "", "", MANY, |s, p| each(s, p, true, channel_remove)),
+    cmd("channel.remove", "Delete channel", "", "", MANY, channel_remove),
     cmd("channel.clone", "Clone channel", "", "", MANY, |s, p| each(s, p, true, channel_clone)),
     cmd("channel.move", "Move channel", "", "", "channel?, to", channel_move),
     cmd(
@@ -313,7 +317,7 @@ pub const CORE: &[Command] = &[
         "Mixer track settings",
         "",
         "",
-        "insert?, inserts? (more tracks set alike, as one step), name?, volume? (0–2, 1 = 0 dB), pan?, invert? (reverse polarity), swap? (exchange left and right), width? (stereo width 0–2: 0 = mono, 1 = as it comes), muted?, solo?, color?",
+        "insert?, inserts? (more tracks set alike, as one step), name?, volume? (0–2, 1 = 0 dB), pan?, invert? (reverse polarity), swap? (exchange left and right), width? (stereo width 0–2: 0 = mono, 1 = as it comes), muted?, solo?, bypass? (the whole effect chain), color?",
         mixer_set,
     ),
     cmd(
@@ -530,7 +534,7 @@ pub(crate) fn insert_mut<'a>(s: &'a mut Session, p: &Value) -> Result<&'a mut In
 // ---- file ----
 
 fn file_new(s: &mut Session, _: &Value) -> Result<Value> {
-    s.replace_project(prefs::new_project(), None);
+    s.replace_project(prefs::new_project(), None)?;
     Ok(Value::Null)
 }
 
@@ -540,6 +544,12 @@ pub(crate) fn path_of(p: &Value) -> Result<&str> {
 
 fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
+    s.may_read(path)?;
+    // A recovery copy goes once its work is recovered or discarded: it opens untitled.
+    let recovery = crate::autosave::is_recovery_file(std::path::Path::new(path));
+    if recovery {
+        s.may_answer_recovery()?;
+    }
     // A package opens as File ▸ Open zipped loop package does: untitled, so not a recent project.
     // A project saved under a `.zip` name is JSON: only a file that starts as a zip is a package.
     let mut magic = [0; 2];
@@ -549,16 +559,20 @@ fn file_open(s: &mut Session, p: &Value) -> Result<Value> {
     if zipped {
         return crate::package::open_zip(s, p, crate::package::MAX_PACKAGE_BYTES);
     }
-    let bytes = crate::read_file(path).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let bytes = s.read_file(path)?;
     let project = Project::from_json(&bytes).map_err(|e| Error::Io(format!("{path} is not a LoopCraft project: {e}")))?;
     // Saving over a newer file would lose what this version left out of it: it opens untitled, so
     // a save asks where to.
     let newer = project.version > loopcraft_project::VERSION || project.read_in_part.is_some();
-    let mut warnings = s.replace_project(project, (!newer).then(|| path.to_string()));
+    let mut warnings = if recovery { s.open_recovery_file(project)? } else { s.replace_project(project, (!newer).then(|| path.to_string()))? };
     if newer {
         warnings.push("it opens untitled, so that saving does not replace the newer file".into());
     }
-    prefs::remember(s, path);
+    if recovery {
+        warnings.push("it is a recovery copy and opens untitled: save it to a file of its own".into());
+    } else {
+        prefs::remember(s, path);
+    }
     Ok(json!({"warnings": warnings}))
 }
 
@@ -578,13 +592,15 @@ fn save_path(s: &Session, p: &Value) -> Result<String> {
     if std::path::Path::new(&path).extension().is_none() {
         path = format!("{path}.{PROJECT_EXTENSION}");
     }
+    s.destination(&path)?;
     Ok(path)
 }
 
 fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
     let path = save_path(s, p)?;
     let json = project_bytes(s)?;
-    let out = crate::workspace::write_project(&path, &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let backup = s.may_back_up(&path).map_err(|e| e.to_string());
+    let out = crate::workspace::write_project(&path, &json, backup).map_err(|e| Error::Io(format!("{path}: {e}")))?;
     Ok(finish_save(s, path, out))
 }
 
@@ -699,10 +715,11 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = plugin_kind(p, true)?;
     let mut plugin = Plugin::new(kind);
     if let Some(preset) = text(p, "preset") {
-        crate::presets::load(&mut plugin, preset, s.read_roots.as_ref())?;
+        crate::presets::load(&mut plugin, preset, s.grants())?;
     }
     if let Some(sample) = text(p, "sample") {
         plugin.sample = sample.to_string();
+        plugin.let_in(sample);
     }
     let name = text(p, "name").unwrap_or(kind.label()).chars().take(64).collect();
     let group = shown_group(s);
@@ -720,20 +737,67 @@ fn channel_add(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn channel_remove(s: &mut Session, p: &Value) -> Result<Value> {
-    let i = index(p, "channel", s.channel)?;
-    let id = s.project.channels.get(i).ok_or_else(|| missing("channel", i))?.id;
-    remove_channels(s, &[id]);
-    Ok(Value::Null)
+    let rows = crate::steps::targets(s, p)?;
+    if rows.is_empty() {
+        return Ok(json!({"channels": 0}));
+    }
+    // Resolve the rows before any of them move. The whole selection leaves the rack at once,
+    // so each arrangement needs cleaning only once.
+    let channels = &s.project.channels;
+    let focus = channels.get(s.channel).map(|c| c.id);
+    let requested = rows.iter().rev().map(|&i| channels.get(i).map(|c| c.id).ok_or_else(|| missing("channel", i))).collect::<Result<Vec<_>>>()?;
+    let mut ids = HashSet::new();
+    let requested: Vec<_> = requested.into_iter().filter(|&id| ids.insert(id)).collect();
+    if requested.len() == 1 {
+        remove_channel_rows(s, &ids, &[], &[]);
+    } else {
+        // At the ID limit, one deletion can remove several rack rows.
+        let removed: Vec<_> = channels.iter().enumerate().filter_map(|(i, c)| ids.contains(&c.id).then_some(i)).collect();
+        // The usual descending delete order needs no simulation. With shared IDs, compute
+        // each deletion's current rows from the rack alone, before walking the song.
+        let mut groups = Vec::new();
+        if removed.len() > requested.len() {
+            let mut rack = channel_ids(s);
+            for id in requested {
+                let mut group = Vec::new();
+                let mut row = 0;
+                rack.retain(|&current| {
+                    let keep = current != id;
+                    if !keep {
+                        group.push(row);
+                    }
+                    row += 1;
+                    keep
+                });
+                groups.push(group);
+            }
+        }
+        remove_channel_rows(s, &ids, &removed, &groups);
+    }
+    if let Some(at) = s.project.channels.iter().position(|c| Some(c.id) == focus) {
+        s.channel = at;
+    }
+    Ok(if rows.len() == 1 { Value::Null } else { json!({"channels": rows.len()}) })
 }
 
 /// Takes the channels with the ids `gone` out of the project, and with them all that is theirs:
 /// their notes, their places in layers, their audio clips, and what drove them (automation clips
 /// and controller links).
 pub(crate) fn remove_channels(s: &mut Session, gone: &[u32]) {
-    let was = channel_ids(s);
+    remove_channel_rows(s, &gone.iter().copied().collect(), &[], &[]);
+}
+
+fn remove_channel_rows(s: &mut Session, gone: &HashSet<u32>, rows: &[usize], groups: &[Vec<usize>]) {
+    let was = rows.is_empty().then(|| channel_ids(s));
     let project = s.edit();
     project.channels.retain(|c| !gone.contains(&c.id));
-    project.follow_channels(&was);
+    if let Some(was) = was {
+        project.follow_channels(&was);
+    } else if groups.is_empty() {
+        project.follow_removed_channels(rows, rows.iter().rev().map(std::slice::from_ref));
+    } else {
+        project.follow_removed_channels(rows, groups.iter().map(Vec::as_slice));
+    }
     for pat in &mut project.patterns {
         pat.notes.retain(|id, _| !gone.contains(id));
     }
@@ -836,6 +900,7 @@ fn channel_sample(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam(format!("channel '{}' does not play a sample", ch.name)));
     }
     // (Another file plays as it comes: what part of the last one played is not this one's.)
+    ch.plugin.let_in(&path);
     (ch.plugin.sample, ch.plugin.part) = (path, None);
     Ok(json!({"warnings": s.load_samples()}))
 }
@@ -1283,6 +1348,9 @@ fn mixer_set(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(swap) = flag(p, "swap")? {
             ins.swap = swap;
         }
+        if let Some(bypass) = flag(p, "bypass")? {
+            ins.bypass = bypass;
+        }
     }
     Ok(Value::Null)
 }
@@ -1301,7 +1369,7 @@ fn mixer_add_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = plugin_kind(p, false)?;
     let mut plugin = Plugin::new(kind);
     if let Some(preset) = text(p, "preset") {
-        crate::presets::load(&mut plugin, preset, s.read_roots.as_ref())?;
+        crate::presets::load(&mut plugin, preset, s.grants())?;
     }
     let effects = &mut insert_mut(s, p)?.effects;
     if effects.len() >= MAX_EFFECTS {
@@ -1355,6 +1423,7 @@ fn mixer_effect(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let Some(path) = sample else { return Ok(Value::Null) };
     slot.plugin.sample = path.to_string();
+    slot.plugin.let_in(path);
     let given = [slot.plugin.clone()];
     Ok(json!({"warnings": s.load_impulses(&given)}))
 }
@@ -1375,31 +1444,35 @@ fn file_new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
     let name = text(p, "template").unwrap_or("empty");
     // A template of the user's, as File ▸ New from template lists them: whatever its name, never a built-in one.
     if flag(p, "own")? == Some(true) {
-        let yours = crate::bounce::templates();
-        let project = crate::bounce::own_template(name).ok_or_else(|| {
+        let project = crate::bounce::own_template(name, s.grants())?.ok_or_else(|| {
+            let yours = crate::bounce::templates(s.grants());
             Error::NotFound(format!("template of yours '{name}' (yours are: {})", if yours.is_empty() { "none".into() } else { yours.join(", ") }))
         })?;
-        return Ok(said(s.replace_project(project, None)));
+        return Ok(said(s.replace_project(project, None)?));
     }
     let project = match name {
         "basic" => prefs::new_project(),
         "empty" => Project { channels: Vec::new(), ..prefs::new_project() },
-        // One of the user's own wins over a starter of the same name.
-        other => match (crate::bounce::template(other), templates::find(other)) {
-            (Some(own), _) => own,
-            (None, Some(starter)) => {
-                templates::start(s, starter);
+        // One of the user's own wins over a starter of the same name, where it may be read.
+        other => match (crate::bounce::template(other, s.grants()), templates::find(other)) {
+            (Ok(Some(own)), _) => own,
+            (_, Some(starter)) => {
+                templates::start(s, starter)?;
                 return Ok(Value::Null);
             }
-            (None, None) => return Err(Error::NotFound(format!("template '{other}' (there are: {})", templates::names().join(", ")))),
+            (Err(refused), None) => return Err(refused),
+            (Ok(None), None) => {
+                return Err(Error::NotFound(format!("template '{other}' (there are: {})", templates::names(s.grants()).join(", "))));
+            }
         },
     };
-    Ok(said(s.replace_project(project, None)))
+    Ok(said(s.replace_project(project, None)?))
 }
 
 /// `song.loopproj` → `song_2.loopproj` → `song_3.loopproj`.
 fn file_save_new_version(s: &mut Session, _: &Value) -> Result<Value> {
     let path = s.path.clone().ok_or_else(|| Error::BadParam("save the project once before saving a new version".into()))?;
+    s.may_write(&path)?;
     let path = std::path::Path::new(&path);
     let stem = path.file_stem().and_then(|s| s.to_str()).ok_or_else(|| Error::BadParam("the project path needs a file name".into()))?;
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or(PROJECT_EXTENSION);
@@ -1411,10 +1484,14 @@ fn file_save_new_version(s: &mut Session, _: &Value) -> Result<Value> {
     let json = project_bytes(s)?;
     for n in (version..u32::MAX).map(|n| n + 1) {
         let next = path.with_file_name(format!("{base}_{n}.{ext}"));
-        match craft_atomic::write_new(&next, &json) {
-            Ok(()) => return Ok(finish_save(s, next.to_string_lossy().into_owned(), json!({"backup": null}))),
+        if !crate::recording::is_free(&next) {
+            continue;
+        }
+        let next = s.destination(next)?;
+        match next.write_new(&json) {
+            Ok(()) => return Ok(finish_save(s, next.path().to_string_lossy().into_owned(), json!({"backup": null}))),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(Error::Io(format!("{}: {e}", next.display()))),
+            Err(e) => return Err(next.failed(e)),
         }
     }
     Err(Error::BadParam("no version number is free".into()))
@@ -1954,6 +2031,129 @@ mod tests {
         s.execute("playlist.setClip", &json!({"clips": [0, 1], "dlen": -960, "least": 96})).unwrap();
         let shorter = lens(&s);
         assert!(shorter[0] == 96 && shorter[1] == 48, "a shortening stops at a cell, or at a clip already shorter: {shorter:?}");
+    }
+
+    #[test]
+    fn removing_a_reused_channel_id_follows_all_rows_that_leave_the_rack() {
+        use loopcraft_project::envelope_controller as ev;
+
+        let mut s = Session::default();
+        s.edit().channels[0].id = u32::MAX;
+        s.execute("channel.add", &json!({"kind": "triple-osc"})).unwrap();
+        let last = s.project.channels.len() - 1;
+        assert_eq!(s.project.channels[last].id, u32::MAX);
+        let watched = s.project.channels[1].id;
+        s.execute("mixer.addEffect", &json!({"insert": 2, "kind": "envelope-controller"})).unwrap();
+        s.execute("mixer.effect", &json!({"insert": 2, "slot": 0, "param": "channel", "value": 2.0})).unwrap();
+        let before = s.project.clone();
+        s.execute("channel.remove", &json!({"channel": last})).unwrap();
+        assert_eq!(s.project.channels.len(), last - 1);
+        assert_eq!(s.project.mixer[2].effects[0].plugin.get(ev::CHANNEL), 1.0);
+        assert_eq!(s.project.channels[0].id, watched);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
+    }
+
+    #[test]
+    fn a_batch_delete_keeps_the_channel_picked_by_the_envelope_controller_lfo() {
+        use loopcraft_project::{LfoShape, envelope_controller as ev};
+
+        let mut s = Session::default();
+        s.execute("channel.add", &json!({"kind": "triple-osc"})).unwrap();
+        let watched = s.project.channels[4].id;
+        s.execute("mixer.addEffect", &json!({"insert": 2, "kind": "envelope-controller"})).unwrap();
+        let target = json!({"type": "effect-param", "insert": 2, "slot": 0, "param": ev::CHANNEL});
+        s.execute("automation.add", &json!({"target": target, "points": [[0, 1.0], [384, 1.0]]})).unwrap();
+        let clip = &mut s.edit().automation[0];
+        clip.min = 1.0 / ev::MAX_CHANNEL;
+        clip.max = 2.75 / ev::MAX_CHANNEL;
+        clip.lfo.on = true;
+        clip.lfo.shape = LfoShape::Square;
+        clip.lfo.depth = 0.56;
+        let selected = |s: &Session| {
+            let clip = &s.project.automation[0];
+            let scale = s.project.automation_scale(&clip.target).unwrap();
+            let row = scale.units(clip.value_at(0.0, 120.0).unwrap()).round() as usize;
+            s.project.channels[row - 1].id
+        };
+        let before = s.project.clone();
+        for row in [3, 0] {
+            s.execute("channel.remove", &json!({"channel": row})).unwrap();
+        }
+        let expected = selected(&s);
+        assert_eq!(expected, watched);
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
+        s.execute("channel.remove", &json!({"channels": [0, 3]})).unwrap();
+        assert_eq!(selected(&s), expected);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
+    }
+
+    #[test]
+    fn a_shared_channel_id_remaps_the_envelope_controller_lfo_once_per_deletion() {
+        use loopcraft_project::{LfoShape, envelope_controller as ev};
+
+        let mut s = Session::default();
+        s.edit().channels[1].id = u32::MAX;
+        s.execute("channel.add", &json!({"kind": "triple-osc"})).unwrap();
+        assert_eq!(s.project.channels[4].id, u32::MAX);
+        let watched = s.project.channels[2].id;
+        s.execute("mixer.addEffect", &json!({"insert": 2, "kind": "envelope-controller"})).unwrap();
+        let target = json!({"type": "effect-param", "insert": 2, "slot": 0, "param": ev::CHANNEL});
+        s.execute("automation.add", &json!({"target": target, "points": [[0, 1.0], [384, 1.0]]})).unwrap();
+        let clip = &mut s.edit().automation[0];
+        clip.min = 1.0 / ev::MAX_CHANNEL;
+        clip.max = 2.75 / ev::MAX_CHANNEL;
+        clip.lfo.on = true;
+        clip.lfo.shape = LfoShape::Square;
+        clip.lfo.depth = 0.56;
+        let before = s.project.clone();
+
+        s.execute("channel.remove", &json!({"channel": 4})).unwrap();
+        assert_eq!(s.project.channels.len(), 3);
+        let clip = &s.project.automation[0];
+        let scale = s.project.automation_scale(&clip.target).unwrap();
+        let row = scale.units(clip.value_at(0.0, 120.0).unwrap()).round() as usize;
+        assert_eq!(s.project.channels[row - 1].id, watched);
+
+        s.execute("channel.remove", &json!({"channel": 0})).unwrap();
+        let expected = s.project.clone();
+        s.execute("edit.undo", &json!({})).unwrap();
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
+        s.execute("channel.remove", &json!({"channels": [0, 4]})).unwrap();
+        assert_eq!(s.project.automation, expected.automation);
+        assert_eq!(s.project.channels, expected.channels);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
+    }
+
+    #[test]
+    fn deleting_channels_together_keeps_the_focus_and_removes_their_clips_in_one_step() {
+        let mut s = Session::default();
+        for channel in &mut s.edit().channels {
+            channel.plugin = Plugin::new(PluginKind::Sampler);
+        }
+        for channel in 0..4 {
+            s.execute("channel.step", &json!({"channel": channel, "step": 0})).unwrap();
+            s.execute("playlist.addClip", &json!({"audio": channel, "start": 0})).unwrap();
+        }
+        s.execute("channel.select", &json!({"channel": 2})).unwrap();
+        let before = s.project.clone();
+        let ids = channel_ids(&s);
+        assert_eq!(s.execute("channel.remove", &json!({"channels": []})).unwrap(), json!({"channels": 0}));
+        assert!(s.execute("channel.remove", &json!({"channels": [0, 9]})).is_err());
+        assert_eq!(s.project, before);
+
+        assert_eq!(s.execute("channel.remove", &json!({"channels": [3, 0, 3]})).unwrap(), json!({"channels": 2}));
+        assert_eq!((channel_ids(&s), s.channel), (vec![ids[1], ids[2]], 1));
+        assert_eq!(s.project.clips, before.clips[1..3]);
+        assert_eq!(s.project.patterns[0].notes.len(), 2);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(s.project, before);
+        assert!(s.execute("channel.remove", &json!({"channel": 0})).unwrap().is_null());
     }
 
     #[test]

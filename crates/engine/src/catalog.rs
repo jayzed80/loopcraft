@@ -205,7 +205,7 @@ pub fn report() -> String {
         let (value, reach, why) = headless_of(id, is_command(id), HEADLESS);
         values.push((value, reach));
         let cell = reach.map_or_else(|| value.to_string(), |r| format!("{value}, reach: {r} ({why})"));
-        rows += &format!("| {} | {} | `{id}` | {cell} |\n", if is_live(id) { "âœ…" } else { "Â·" }, path.replace('/', " â–¸ "));
+        rows += &format!("| {} | {} | `{id}` | {cell} |\n", if is_live(id) { "✅" } else { "·" }, path.replace('/', " ▸ "));
     }
     let count = |v: &str| values.iter().filter(|h| h.0 == v).count();
     let no = |r: &str| values.iter().filter(|h| h.0 == "no" && h.1 == Some(r)).count();
@@ -236,7 +236,7 @@ mod tests {
     fn parity_never_drops() {
         let (live, total) = parity();
         assert!(live >= FLOOR, "menu parity fell to {live}/{total}; a catalogued command was removed or renamed");
-        assert!(report().contains("| âœ… | File â–¸ New | `file.new` | yes |"));
+        assert!(report().contains("| ✅ | File ▸ New | `file.new` | yes |"));
     }
 
     #[test]

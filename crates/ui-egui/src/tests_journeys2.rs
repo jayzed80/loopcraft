@@ -283,7 +283,7 @@ fn journey_10_sound_design_in_the_sampler() {
     rig.click(&knob("presets.menu.save"));
     rig.text("Swell");
     rig.key("Enter");
-    assert_eq!(userpresets::of(PluginKind::Sampler), ["Swell"], "{}", rig.app().status);
+    assert_eq!(userpresets::of(PluginKind::Sampler, None), ["Swell"], "{}", rig.app().status);
     rig.key("Escape");
     rig.key("F8");
     rig.click("picker.plugin.sampler");

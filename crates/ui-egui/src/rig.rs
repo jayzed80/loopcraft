@@ -2,8 +2,9 @@
 //! control channel, and the frames its input takes to play back. What is on screen is read from
 //! the root viewport's access tree, and file dialogs are answered from a scripted file service.
 
-use std::sync::Arc;
+use std::collections::BTreeMap;
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use craft::automation::control::{ControlChannel, ControlRequest};
@@ -14,6 +15,7 @@ use craft::ui::runtime::windows::WindowHost;
 use craft::window::system::NoWindows;
 use egui::{Pos2, Rect, Vec2, ViewportId, vec2};
 use egui_kittest::Harness;
+use loopcraft_audio::hosted::{self, Loader, Note, Param, Transport};
 use loopcraft_engine::{Session, scope};
 use serde_json::{Value, json};
 
@@ -55,6 +57,84 @@ pub(crate) fn sandbox(name: &str) -> std::path::PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     loopcraft_engine::autosave::set_data_dir(dir.clone());
     dir
+}
+
+/// A plugin of more parameters than a menu has room for (from 100 on), the second of which
+/// automation cannot drive, and whose state is more than a project keeps.
+struct Knobs;
+impl hosted::Plugin for Knobs {
+    fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
+    fn too_large(&self) -> bool {
+        true
+    }
+    fn params(&self) -> Vec<Param> {
+        let param =
+            |id, name: &str, automatable| Param { id, name: name.into(), min: 0.0, max: 10.0, default: 2.5, normal_default: 0.25, steps: 0, automatable };
+        let more = (100..160).map(|id| param(id, "Knob", true));
+        [param(3, "Cutoff", true), param(8, "Meter", false), param(12, "Drive", true)].into_iter().chain(more).collect()
+    }
+}
+
+/// A plugin with one knob, in an editor of its own, whose whole state is where that is turned to.
+struct Kept {
+    path: String,
+    /// How often it gave its state.
+    given: u32,
+}
+
+/// The id of the plugin that is a [`Kept`].
+pub(crate) const KEPT: &str = "kept";
+
+/// Where the knob of each [`Kept`] is, by the plugin's path: each test has a path of its own.
+static KNOBS: Mutex<BTreeMap<String, u8>> = Mutex::new(BTreeMap::new());
+
+/// Where the knob of a [`Kept`] is stuck: it fails to give its state.
+pub(crate) const STUCK: u8 = u8::MAX;
+
+/// Where the state of a [`Kept`] is another one each time it is asked for.
+pub(crate) const RESTLESS: u8 = u8::MAX - 1;
+
+/// Turns the knob in the own editor of the [`Kept`] at `path`.
+pub(crate) fn turn_knob(path: &str, to: u8) {
+    KNOBS.lock().unwrap().insert(path.into(), to);
+}
+
+impl Kept {
+    fn knob(&self) -> Option<u8> {
+        KNOBS.lock().unwrap().get(&self.path).copied()
+    }
+}
+
+impl hosted::Plugin for Kept {
+    fn process(&mut self, _: &[Note], _: &Transport, _: &mut [f32], _: &mut [f32]) {}
+    fn save(&mut self) -> Option<Vec<u8>> {
+        self.given += 1;
+        match self.knob()? {
+            STUCK => None,
+            RESTLESS => Some(self.given.to_le_bytes().to_vec()),
+            knob => Some(vec![knob]),
+        }
+    }
+    fn failed(&self) -> bool {
+        self.knob() == Some(STUCK)
+    }
+    fn handle(&self) -> u64 {
+        1
+    }
+}
+
+struct Stand;
+
+impl Loader for Stand {
+    fn load(&self, plugin: &loopcraft_project::Hosted, _: &[u8], _: f32, _: usize) -> Result<Box<dyn hosted::Plugin>, String> {
+        if plugin.id == KEPT { Ok(Box::new(Kept { path: plugin.path.clone(), given: 0 })) } else { Ok(Box::new(Knobs)) }
+    }
+}
+
+/// Has this process load installed plugins, once and for all its tests: a test that calls it not
+/// must not depend on whether one is loaded.
+pub(crate) fn load_plugins() {
+    hosted::set_loader(Box::new(Stand));
 }
 
 /// The app in the harness with its control channel, its file service and the window size it was

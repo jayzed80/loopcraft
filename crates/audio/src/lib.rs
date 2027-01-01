@@ -1639,7 +1639,7 @@ impl Renderer {
 
     /// How many effects smart disable has asleep as of the last block.
     pub fn effects_asleep(&self) -> usize {
-        self.fx.iter().zip(&self.project.mixer).map(|(fx, insert)| fx.asleep(&insert.effects)).sum()
+        self.fx.iter().zip(&self.project.mixer).filter(|(_, insert)| !insert.bypass).map(|(fx, insert)| fx.asleep(&insert.effects)).sum()
     }
 
     /// The host's report on the block it just rendered: `secs` on its clock for `frames` of audio.
@@ -3179,7 +3179,7 @@ impl Renderer {
             let channel = channels.get(ch)?;
             Some((Place::Channel(ch), if channel.insert < inserts { channel.insert } else { 0 }, failed(&channel.plugin)?))
         });
-        let effects = mixer.iter().enumerate().flat_map(|(insert, track)| {
+        let effects = mixer.iter().enumerate().filter(|(_, track)| !track.bypass).flat_map(|(insert, track)| {
             let on = track.effects.iter().enumerate().filter(|(_, slot)| slot.enabled && slot.plugin.kind == PluginKind::HostedEffect);
             on.filter_map(move |(slot, s)| Some((Place::Effect { insert, slot }, insert, failed(&s.plugin)?)))
         });
@@ -3570,7 +3570,10 @@ impl Renderer {
         let mut strip = |index: usize, buf: &mut [Vec<f32>; 2], key: &[Vec<f32>; 2], fx: &mut FxChain, peak: &mut [f32; 2]| {
             let Some(ins) = mixer.get(index) else { return };
             let [l, r] = buf;
-            unstaged += u32::from(fx.process_at(&ins.effects, l, r, key, impulses, hosts, sent, transports, self.sample_rate, tempo, song));
+            // A bypassed chain is passed over whole: its effects keep their memory for when it is back.
+            if !ins.bypass {
+                unstaged += u32::from(fx.process_at(&ins.effects, l, r, key, impulses, hosts, sent, transports, self.sample_rate, tempo, song));
+            }
             // Before the pan, so pan still means the left and right of the screen.
             if ins.swap {
                 std::mem::swap(l, r);
@@ -3897,6 +3900,12 @@ pub fn tempo_after(project: &Project, pos: f64) -> f32 {
     tempo_run(project, pos, pos.next_up()).tempo_after(pos, project.tempo)
 }
 
+/// The curve level governing `target` immediately after song position `pos`, if an audible
+/// automation clip covers it.
+pub fn automation_after(project: &Project, target: &Target, pos: f64) -> Option<f32> {
+    automation_run(project, target, pos, pos.next_up()).value_after(pos, project.tempo)
+}
+
 /// The placement controlling tempo and its level, in the same order as all automation.
 pub fn tempo_clip_at(project: &Project, pos: f64) -> Option<(&Clip, f32)> {
     automation_clip_at(project, pos, &Target::Tempo)
@@ -3993,16 +4002,19 @@ pub fn song_secs(project: &Project, tick: f64) -> f64 {
     timed_chunks(project, tick).map(|(_, secs)| secs).sum()
 }
 
-/// A stretch over which the same placement governs the tempo, in the order of [`automation_of`].
+/// A stretch over which the same placement governs a target, in the order of [`automation_of`].
 #[derive(Clone, Copy)]
-pub struct TempoRun<'a> {
+pub struct AutomationRun<'a> {
     start: f64,
     end: f64,
     pub placement: Option<(&'a Clip, &'a AutomationClip)>,
 }
 
-fn tempo_run(project: &Project, start: f64, end: f64) -> TempoRun<'_> {
-    // Each audible tempo placement as (priority, from, to, placement): the step added after a
+/// A stretch over which the same placement governs the tempo, in the order of [`automation_of`].
+pub type TempoRun<'a> = AutomationRun<'a>;
+
+fn automation_run<'a>(project: &'a Project, target: &Target, start: f64, end: f64) -> AutomationRun<'a> {
+    // Each audible placement as (priority, from, to, placement): the step added after a
     // final jump yields to every other placement, and otherwise the later one wins.
     let segments = || {
         project
@@ -4013,7 +4025,7 @@ fn tempo_run(project: &Project, start: f64, end: f64) -> TempoRun<'_> {
                 let ClipSource::Automation { index } = clip.source else { return [None, None] };
                 let (from, to) = (f64::from(clip.start), f64::from(clip.end()));
                 let audible = !clip.muted && to > start && from < end && project.track_audible(clip.track);
-                let Some(auto) = project.automation.get(index).filter(|a| audible && a.target == Target::Tempo && !a.points.is_empty()) else {
+                let Some(auto) = project.automation.get(index).filter(|a| audible && &a.target == target && !a.points.is_empty()) else {
                     return [None, None];
                 };
                 // (The tail lies within the last step: one past `end` changes nothing here.)
@@ -4027,10 +4039,75 @@ fn tempo_run(project: &Project, start: f64, end: f64) -> TempoRun<'_> {
     let priority = governing.map(|(priority, ..)| priority);
     let until = governing.map_or(end, |(_, _, to, _)| to.min(end));
     let end = segments().filter(|&(p, from, ..)| from > start && Some(p) > priority).fold(until, |e, (_, from, ..)| e.min(from));
-    TempoRun { start, end, placement: governing.map(|(.., placement)| placement) }
+    AutomationRun { start, end, placement: governing.map(|(.., placement)| placement) }
+}
+
+fn tempo_run(project: &Project, start: f64, end: f64) -> TempoRun<'_> {
+    automation_run(project, &Target::Tempo, start, end)
+}
+
+/// Visit the audible placements of `target` in song order, including gaps with no clip.
+pub fn automation_runs<'a>(project: &'a Project, target: &Target, start: f64, end: f64) -> Vec<AutomationRun<'a>> {
+    if !start.is_finite() || !end.is_finite() || start >= end {
+        return Vec::new();
+    }
+    let mut segments: Vec<((bool, usize), f64, f64, (&'a Clip, &'a AutomationClip))> = Vec::new();
+    let mut events = vec![start, end];
+    for (i, clip) in project.clips.iter().enumerate() {
+        let ClipSource::Automation { index } = clip.source else { continue };
+        let (from, to) = (f64::from(clip.start), f64::from(clip.end()));
+        if clip.muted || to <= start || from >= end || !project.track_audible(clip.track) {
+            continue;
+        }
+        let Some(auto) = project.automation.get(index).filter(|a| &a.target == target && !a.points.is_empty()) else {
+            continue;
+        };
+        let tail = (to - f64::from(STEP) < end).then(|| clip.automation_tail_start(project)).flatten().map_or(to, f64::from);
+        for (prio, seg_from, seg_to) in [((true, i), from, tail), ((false, i), tail, to)] {
+            let (a, b) = (seg_from.max(start), seg_to.min(end));
+            if a < b {
+                segments.push((prio, a, b, (clip, auto)));
+                events.push(a);
+                events.push(b);
+            }
+        }
+    }
+    segments.sort_by(|a, b| a.1.total_cmp(&b.1));
+    events.sort_by(f64::total_cmp);
+    events.dedup();
+
+    let mut active: std::collections::BinaryHeap<((bool, usize), usize)> = std::collections::BinaryHeap::new();
+    let mut next_seg = 0usize;
+    let mut runs: Vec<AutomationRun<'a>> = Vec::new();
+    let mut last_owner: Option<(bool, usize)> = None;
+    for pair in events.windows(2) {
+        let [a, b] = pair else { continue };
+        let (a, b) = (*a, *b);
+        if a >= b {
+            continue;
+        }
+        while let Some(seg) = segments.get(next_seg).filter(|s| s.1 <= a) {
+            active.push((seg.0, next_seg));
+            next_seg += 1;
+        }
+        while active.peek().is_some_and(|&(_, idx)| segments.get(idx).is_none_or(|s| s.2 <= a)) {
+            active.pop();
+        }
+        let top = active.peek().and_then(|&(prio, idx)| Some((prio, segments.get(idx)?.3)));
+        let owner = top.map(|(prio, _)| prio);
+        let placement = top.map(|(_, p)| p);
+        if let Some(prev) = runs.last_mut().filter(|_| owner == last_owner) {
+            prev.end = b;
+        } else {
+            runs.push(AutomationRun { start: a, end: b, placement });
+            last_owner = owner;
+        }
+    }
+    runs
 }
 
 /// Visit the audible tempo placements in song order, including gaps at the stored tempo.
+/// Allocates nothing so the real-time audio thread can call it.
 pub fn tempo_runs(project: &Project, mut start: f64, end: f64) -> impl Iterator<Item = TempoRun<'_>> {
     std::iter::from_fn(move || {
         if !start.is_finite() || start >= end || !end.is_finite() {
@@ -4046,7 +4123,11 @@ fn tick_rounding(tick: f64) -> f64 {
     8.0 * f64::EPSILON * tick.abs().max(1.0)
 }
 
-impl TempoRun<'_> {
+impl AutomationRun<'_> {
+    /// End of this run, exclusive.
+    pub fn end(&self) -> f64 {
+        self.end
+    }
     /// Continuous ramps keep their block cadence. Stepped stretches and the plateau past
     /// a clip's last point switch at their edges, and so does every placement where it takes
     /// over, even before the first point of its curve.
@@ -4115,10 +4196,14 @@ impl TempoRun<'_> {
         self.intervals(grid).map(|(a, b)| interval_time(a, b, |at| self.tempo_after(at, tempo)) * 60.0 / f64::from(PPQ)).sum()
     }
 
+    /// The curve level right after `pos`, as [`placed_after`] reads it.
+    pub fn value_after(&self, pos: f64, tempo: f32) -> Option<f32> {
+        self.placement.and_then(|(clip, auto)| placed_after(clip, auto, pos, tempo))
+    }
+
     /// The tempo right after `pos` (`tempo` is the stored one), as [`placed_after`] reads it.
     fn tempo_after(&self, pos: f64, tempo: f32) -> f32 {
-        let value = self.placement.and_then(|(clip, auto)| placed_after(clip, auto, pos, tempo));
-        sane_tempo(value.map_or(tempo, Target::tempo))
+        sane_tempo(self.value_after(pos, tempo).map_or(tempo, Target::tempo))
     }
 }
 

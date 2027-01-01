@@ -7,11 +7,12 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
-use craft_mcp::roots::Roots;
+use craft_mcp::roots::{Access, Roots, display_path};
+use destination::Destination;
 use loopcraft_audio::{PlayMode, Renderer, SampleBank};
 pub use loopcraft_audio::{SPECTRUM_BINS, Snapshot};
 use loopcraft_dsp::{AudioBuffer, SoundFont};
-use loopcraft_project::{Plugin, PluginKind, Project};
+use loopcraft_project::{MarkerKind, Plugin, PluginKind, Project};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -32,6 +33,7 @@ mod commands;
 pub mod composer;
 pub mod controllers;
 pub mod demo;
+pub mod destination;
 pub mod gridkeys;
 pub mod hosting;
 pub mod jobs;
@@ -57,10 +59,12 @@ pub mod surface;
 pub mod templates;
 pub mod tempolane;
 mod unpack;
+mod userfolder;
 pub mod userpresets;
 pub mod views;
 pub mod workspace;
 
+pub use audiochain::PendingEdits;
 pub use chanstate::CHANNEL_STATE_EXTENSION;
 pub use commands::{Command, PLAYLIST_GRID};
 pub use routing::{MAX_INSERTS, MIXER_STATE_EXTENSION, MixerLayout};
@@ -425,14 +429,48 @@ fn shown_in_panels(a: &Project, b: &Project) -> (bool, bool) {
     (both || *patterns != b.patterns, both || *mixer != b.mixer || !loopcraft_project::same_effects(a, b))
 }
 
-type HistoryStep = (Arc<Project>, &'static str, bool, Arc<Vec<u64>>);
+/// A project to step back or on to, its label, whether it put tracks elsewhere, its patterns' ids
+/// and the selection on either side of the step.
+type HistoryStep = (Arc<Project>, &'static str, bool, Arc<patterns::PatternIds>, HistorySelection);
+
+#[derive(Clone, Copy)]
+struct HistorySelection {
+    pattern: usize,
+    insert: usize,
+    leaving_pattern: usize,
+}
+
+/// The folders that the control request `p` is held to.
+pub fn grants_in(p: &Value) -> std::result::Result<Roots, String> {
+    Roots::new(&folders(p, "read_roots")?, &folders(p, "write_roots")?).map_err(|e| e.to_string())
+}
+
+/// The folders that `p` lists under `key`.
+fn folders(p: &Value, key: &str) -> std::result::Result<Vec<std::path::PathBuf>, String> {
+    let listed = p.get(key).and_then(Value::as_array).ok_or_else(|| format!("'{key}' is required"))?;
+    let folders: Option<_> = listed.iter().map(|folder| folder.as_str().map(Into::into)).collect();
+    folders.ok_or_else(|| format!("'{key}' must be paths"))
+}
+
+/// An error where there are `grants` and they do not give `access` to `path`.
+pub(crate) fn granted(grants: Option<&Roots>, path: impl AsRef<std::path::Path>, access: Access) -> Result<()> {
+    grants.map_or(Ok(()), |grants| grants.check(path.as_ref(), access).map(drop).map_err(|e| Error::BadParam(e.to_string())))
+}
 
 pub struct Session {
     /// Checked at dispatch so that a script cannot bypass its caller's restrictions.
     command_guard: Option<Box<dyn Fn(&str, &Value) -> Result<()> + Send + Sync>>,
-    /// The folders an agent may read from, for the files a command finds by a name (a preset and
-    /// what it plays) instead of being given: they are checked where they are opened.
-    pub(crate) read_roots: Option<Roots>,
+    /// The folders an agent may read from and write to. Every file is checked where a command opens
+    /// it ([`Self::may_read`], [`Self::may_write`]), whether the command was given it or found it.
+    grants: Option<Roots>,
+    /// Those of the last command that changed when audio is recorded: the take can begin much later.
+    take_grants: Option<Roots>,
+    /// Those of the last `file.exit`, for [`Self::take_exit`].
+    pub(crate) exit_grants: Option<Roots>,
+    /// Those of the last `tools.browserFind`, for [`Self::take_find`].
+    pub(crate) find_grants: Option<Roots>,
+    /// Those of the agent that last used the app's controls or changed what is on screen, for [`Self::viewer`].
+    viewer: Option<Roots>,
     pub project: Arc<Project>,
     /// Earlier states, oldest first, each with the label of the command that left it and whether
     /// that step put playlist tracks elsewhere: an undo or redo of such a step disarms the armed
@@ -440,7 +478,7 @@ pub struct Session {
     undo: Vec<HistoryStep>,
     redo: Vec<HistoryStep>,
     /// Session-only pattern identities, shared with history until the pattern order changes.
-    pattern_ids: Arc<Vec<u64>>,
+    pattern_ids: Arc<patterns::PatternIds>,
     /// How many times playlist tracks have been put elsewhere: by a command (insert, delete,
     /// move) or by an undo or redo of such a step. A command or script that changed it is one.
     pub(crate) track_edits: u64,
@@ -502,9 +540,19 @@ pub struct Session {
     pub(crate) taps: Vec<f64>,
     /// The revision the recovery copy holds.
     pub(crate) autosaved: Option<u64>,
-    /// The recovery copy this session wrote or adopted, and the one it offered that waits for an answer.
-    pub(crate) copy: Option<std::path::PathBuf>,
-    pub(crate) offered: Option<std::path::PathBuf>,
+    /// The recovery copy this session wrote, and the one it offered that waits for an answer, with the
+    /// project in it.
+    pub(crate) copy: Option<autosave::RecoveryCopy>,
+    pub(crate) offered: Option<(autosave::RecoveryCopy, Project)>,
+    /// Recovery copies that are of no use, but could not be removed yet.
+    pub(crate) stale_copies: Vec<autosave::RecoveryCopy>,
+    /// The installed plugins whose own editor was shown, by their uid: what it changes, no command does.
+    /// (A uid is never given again, so those of plugins that are gone can stay.)
+    pub(crate) shown_editors: std::collections::BTreeSet<u64>,
+    /// Those of them that could not give their settings, which was counted as unsaved work.
+    pub(crate) unkept_editors: std::collections::BTreeSet<u64>,
+    /// Whether plugins' own editors changed something that made no revision yet.
+    pub(crate) uncounted_edits: bool,
     /// Notes cut or copied in the piano roll.
     pub(crate) clipboard: Vec<loopcraft_project::Note>,
     /// The steps of a channel rack row taken by `step.copyRow`.
@@ -545,14 +593,29 @@ impl Default for Session {
 }
 
 impl Session {
-    pub fn new(mut project: Project) -> Self {
+    pub fn new(project: Project) -> Self {
+        // The user starts LoopCraft: the preferences are looked over against their scripts.
+        prefs::drop_gone_scripts();
+        Self::started(project, None)
+    }
+
+    /// An empty session, held to `grants` ([`Self::hold_to`]) from before it reads anything.
+    pub fn held(grants: Roots) -> Self {
+        Self::started(Project::default(), Some(grants))
+    }
+
+    fn started(mut project: Project, grants: Option<Roots>) -> Self {
         autoedit::restore_placement_modes(&mut project);
         let project = adopted(project);
         let saved_mixer = project.mixer.iter().map(|t| t.instance).collect();
         let bank = Arc::new(SampleBank::new());
         let mut s = Session {
             command_guard: None,
-            read_roots: None,
+            grants,
+            take_grants: None,
+            exit_grants: None,
+            find_grants: None,
+            viewer: None,
             renderer: Arc::new(Mutex::new(Renderer::new(project.clone(), bank.clone(), DEFAULT_SAMPLE_RATE))),
             project,
             pattern_ids: Arc::default(),
@@ -592,6 +655,10 @@ impl Session {
             autosaved: None,
             copy: None,
             offered: None,
+            stale_copies: Vec::new(),
+            shown_editors: std::collections::BTreeSet::new(),
+            unkept_editors: std::collections::BTreeSet::new(),
+            uncounted_edits: false,
             clipboard: Vec::new(),
             steps: None,
             clips: arrange::Clipboard::default(),
@@ -725,14 +792,21 @@ impl Session {
     /// [`Session::load_samples`] for the files of `plugins` alone.
     fn load_files<'a>(&mut self, plugins: impl Iterator<Item = &'a Plugin>) -> Vec<String> {
         let (mut problems, mut tried) = (Vec::new(), std::collections::BTreeSet::new());
-        for (plugin, path) in plugins.flat_map(|plugin| plugin.files().map(move |path| (plugin, path))) {
+        // (A file left out for one plugin may be another's to load.)
+        let files = plugins.flat_map(|plugin| plugin.files().map(move |path| (plugin, path)));
+        let (left_out, own): (Vec<_>, Vec<_>) = files.partition(|(plugin, path)| plugin.kept_out.contains(*path));
+        for (plugin, path) in own.into_iter().chain(left_out) {
             let font = plugin.kind == PluginKind::SoundFont;
             // (A file that several pads or channels play is read, and reported, once.)
             if if font { self.bank.fonts.contains_key(path) } else { self.bank.contains_key(path) } || !tried.insert((path, font)) {
                 continue;
             }
             let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
-            let loaded = if font {
+            let loaded = if let Err(refused) = self.may_read(path) {
+                Err(refused.to_string())
+            } else if plugin.kept_out.contains(path) {
+                Err(loopcraft_project::LEFT_OUT.to_string())
+            } else if font {
                 crate::read_file(path)
                     .map_err(|e| e.to_string())
                     .and_then(|bytes| loopcraft_audiofile::parse_sf2(&bytes).map(|parsed| self.add_soundfont(path, parsed)).map_err(|e| e.to_string()))
@@ -825,8 +899,7 @@ impl Session {
     /// from, what was read then.
     pub(crate) fn forget_files(&mut self, paths: &[String]) {
         audioedit::forget_files(self, paths);
-        let held = |bank: &SampleBank, path: &String| bank.contains_key(path) || bank.fonts.contains_key(path);
-        if !paths.iter().any(|path| held(&self.bank, path)) {
+        if !paths.iter().any(|path| self.has_loaded(path)) {
             return;
         }
         let bank = Arc::make_mut(&mut self.bank);
@@ -839,6 +912,25 @@ impl Session {
                 *self.sample_revisions.entry(path.clone()).or_default() += 1;
             }
         }
+    }
+
+    /// Puts back the files loaded at an earlier time, `bank` then, if the project plays one that was
+    /// forgotten since.
+    pub(crate) fn restore_files(&mut self, bank: Arc<SampleBank>) {
+        let had = |path: &String| bank.contains_key(path) || bank.fonts.contains_key(path);
+        let lost: Vec<String> = self.project.plugins().flat_map(Plugin::files).filter(|path| had(path) && !self.has_loaded(path)).cloned().collect();
+        if lost.is_empty() {
+            return;
+        }
+        self.bank = bank;
+        for path in lost {
+            *self.sample_revisions.entry(path).or_default() += 1;
+        }
+    }
+
+    /// Whether the bank holds the audio or the SoundFont of the file `path`.
+    fn has_loaded(&self, path: &str) -> bool {
+        self.bank.contains_key(path) || self.bank.fonts.contains_key(path)
     }
 
     pub fn soundfont(&self, name: &str) -> Option<&Arc<SoundFont>> {
@@ -884,12 +976,40 @@ impl Session {
         }
     }
 
-    pub(crate) fn step_history(&mut self, back: bool) -> bool {
+    /// An error where one of the next `steps` of undo or redo brings back an installed plugin that
+    /// the command may not have loaded again.
+    pub(crate) fn may_step(&self, back: bool, steps: usize) -> Result<()> {
+        let ahead = if back { &self.undo } else { &self.redo };
+        let ahead = &ahead[ahead.len().saturating_sub(steps)..];
+        let from = ahead.iter().skip(1).map(|(project, ..)| project).chain([&self.project]);
+        ahead.iter().zip(from).try_for_each(|((to, ..), from)| self.may_bring_in(from, to.plugins().filter(|plugin| plugin.hosted.is_some())))
+    }
+
+    /// Undoes or redoes a step; whether there was one. Refused ([`Self::may_step`]), it stays.
+    pub(crate) fn step_history(&mut self, back: bool) -> Result<bool> {
+        self.may_step(back, 1)?;
         let from = if back { &mut self.undo } else { &mut self.redo };
-        let Some((mut p, label, moves_tracks, ids)) = from.pop() else { return false };
+        let Some((mut p, label, moves_tracks, ids, saved)) = from.pop() else { return Ok(false) };
         // The focus is an index: it follows its channel to where the step leaves it.
         let focus = self.project.channels.get(self.channel).map(|c| c.id);
         self.channel = p.channels.iter().position(|c| Some(c.id) == focus).unwrap_or(self.channel);
+        let pattern = self.pattern;
+        if self.pattern_ids != ids {
+            // Restore the edit's selection, unless the user has since chosen another pattern.
+            // Follow that choice by id if it still exists on the other side of the step.
+            self.pattern = if pattern == saved.leaving_pattern {
+                saved.pattern
+            } else {
+                self.pattern_ids.get(pattern).and_then(|id| ids.iter().position(|other| other == id)).unwrap_or(saved.pattern)
+            };
+        }
+        // A step that moved, added or deleted mixer tracks selects the track the user had chosen
+        // in the state it goes to: the same place may hold another track there.
+        let instances = |project: &Project| project.mixer.iter().map(|t| t.instance).collect::<Vec<_>>();
+        let selected = HistorySelection { pattern, insert: self.insert, leaving_pattern: self.pattern };
+        if instances(&self.project) != instances(&p) {
+            self.insert = saved.insert;
+        }
         // The armed track is an index too, but a step that put tracks elsewhere does not say
         // where: a take must not land on a track that was not armed. Stepping over it puts tracks
         // elsewhere again, which a command that undoes or redoes it is told by the count.
@@ -903,7 +1023,7 @@ impl Session {
         hosting::carry_states(&self.project, &mut p);
         self.project = p;
         let to = if back { &mut self.redo } else { &mut self.undo };
-        to.push((was, label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids)));
+        to.push((was, label, moves_tracks, std::mem::replace(&mut self.pattern_ids, ids), selected));
         self.last_drag = None;
         self.scripts.stepped = self.scripts.stepped.wrapping_add(1);
         // The step may hold any number of mixer track moves (a script's), and tracks alike look the
@@ -917,12 +1037,16 @@ impl Session {
         self.live.follow_patterns(&|_| None);
         // What a control was last written at may be what the step takes back: nothing holds it on.
         self.live.automation.end();
-        true
+        Ok(true)
     }
 
     /// Replaces the project (new, open): clears history and stops playback. Returns what had to be
-    /// repaired in it and which of its samples did not load.
-    pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Vec<String> {
+    /// repaired in it and which of its samples did not load. An error, before anything changes, in
+    /// a script whose failure would load a plugin of the open project again that it may not.
+    pub(crate) fn replace_project(&mut self, mut project: Project, path: Option<String>) -> Result<Vec<String>> {
+        if !self.scripts.bases.is_empty() {
+            self.may_load(self.project.plugins())?;
+        }
         // Whatever the project came from, it is held to what the commands keep true of it.
         let mut warnings = project.sanitise();
         autoedit::restore_placement_modes(&mut project);
@@ -944,6 +1068,13 @@ impl Session {
             hosting::let_go(self, &self.project.clone(), None, &project);
         }
         self.project = project;
+        warnings.extend(self.keep_out_refused());
+        // What the user pastes into this project is not of the one that an agent opened.
+        if self.grants.is_none()
+            && let Some(copied) = &mut self.effect_clip
+        {
+            copied.let_in();
+        }
         self.saved_mixer = self.project.mixer.iter().map(|t| t.instance).collect();
         self.pattern_ids = Arc::default();
         self.view.composer.render = None;
@@ -960,6 +1091,7 @@ impl Session {
         // The tool in hand is the user's, not the project's.
         self.view.arrange = self.view.arrange.kept();
         self.view.rack = steps::State::default();
+        audioedit::forget(self);
         self.live.retain_channels(&[]);
         midiio::forget_places(self);
         self.live.follow_patterns(&|_| None);
@@ -967,7 +1099,7 @@ impl Session {
         // Its reverbs' impulse responses are checked whether they are read now or were in the bank.
         let reverbs: Vec<Plugin> = self.project.plugins().filter(|p| p.kind == PluginKind::Convolution).cloned().collect();
         warnings.extend(self.load_impulses(&reverbs));
-        warnings
+        Ok(warnings)
     }
 
     /// Apply the host's command policy, including to nested commands in scripts.
@@ -976,10 +1108,228 @@ impl Session {
         self
     }
 
-    /// Holds the files a named preset reads to `roots`.
-    pub fn with_read_roots(mut self, roots: Roots) -> Self {
-        self.read_roots = Some(roots);
-        self
+    /// Holds the files that commands read and write to `grants`, and leaves recovery copies to the
+    /// user, until it is called again. What LoopCraft keeps for itself (preferences, backups) is
+    /// read and written all the same, but for the preferences that only the user changes.
+    pub fn hold_to(&mut self, grants: Option<Roots>) {
+        self.grants = grants;
+    }
+
+    /// The folders given to [`Self::hold_to`].
+    pub fn grants(&self) -> Option<&Roots> {
+        self.grants.as_ref()
+    }
+
+    /// Whether a command may read `path`, or [`Self::hold_to`] keeps it from there.
+    pub(crate) fn may_read(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        granted(self.grants(), path, Access::Read)
+    }
+
+    /// Whether there is a file at `path` that a command may read. Nothing is looked up at a path it
+    /// may not: a link in a folder can lead out of it, to another computer too.
+    pub fn finds_file(&self, path: impl AsRef<std::path::Path>) -> bool {
+        self.may_read(&path).is_ok() && path.as_ref().is_file()
+    }
+
+    /// Whether the app may look at `path` for its [`Self::viewer`].
+    pub fn may_show(&self, path: impl AsRef<std::path::Path>) -> bool {
+        granted(self.viewer(), path, Access::Read).is_ok()
+    }
+
+    /// Whether the app knows the file `path` to be gone. Of one that it may not show, nothing is known.
+    pub fn is_gone(&self, path: impl AsRef<std::path::Path>) -> bool {
+        self.may_show(&path) && !path.as_ref().is_file()
+    }
+
+    /// [`Self::finds_file`] for a folder.
+    pub fn finds_folder(&self, path: impl AsRef<std::path::Path>) -> bool {
+        self.may_read(&path).is_ok() && path.as_ref().is_dir()
+    }
+
+    /// What to show in the file manager for `path`. Its window lists the folder `path` is in, so where
+    /// [`Self::hold_to`] is in force that folder has to be readable too, with every link followed. On
+    /// Windows it comes without the `\\?\` prefix of resolved paths.
+    pub fn to_reveal(&self, path: &std::path::Path) -> Result<std::path::PathBuf> {
+        let Some(grants) = self.grants() else { return Ok(display_path(path)) };
+        let found = grants.check(path, Access::Read).map_err(|e| Error::BadParam(e.to_string()))?;
+        let found = display_path(&found);
+        self.may_read(found.parent().unwrap_or(&found))?;
+        Ok(found)
+    }
+
+    /// [`read_file`] for a file that a command was given or found.
+    pub(crate) fn read_file(&self, path: impl AsRef<std::path::Path>) -> Result<Vec<u8>> {
+        let path = path.as_ref();
+        self.may_read(path)?;
+        read_file(path).map_err(|e| Error::Io(format!("{}: {e}", path.display())))
+    }
+
+    /// Whether a command may bring the file `path` into the project, or copy it: one that may be
+    /// read, or an edit, render or take that was put in the write roots and is loaded.
+    pub(crate) fn may_use(&self, path: &str) -> Result<()> {
+        self.may_read(path).or_else(|refused| if self.has_loaded(path) && granted(self.grants(), path, Access::Write).is_ok() { Ok(()) } else { Err(refused) })
+    }
+
+    /// Whether a command may copy the file `path` of the project: [`Self::may_use`], and not left out.
+    /// (Copied from the disk, it has to be readable: what is there may not be what was loaded.)
+    pub(crate) fn may_export(&self, path: &str) -> Result<()> {
+        self.may_use(path)?;
+        if !self.has_loaded(path) && self.project.plugins().any(|plugin| plugin.kept_out.contains(path)) {
+            return Err(Error::BadParam(format!("{path}: {}", loopcraft_project::LEFT_OUT)));
+        }
+        Ok(())
+    }
+
+    /// Whether a command may have the file `path` read for `plugin`: [`Self::may_use`], but for an
+    /// installed plugin's own, which is loaded from the disk. (Named without its folder, the system
+    /// would look for that elsewhere. In a bundle, the file it loads can be a link that leads out.)
+    fn may_have(&self, plugin: &Plugin, path: &str) -> Result<()> {
+        let Some(hosted) = plugin.hosted.as_deref().filter(|hosted| hosted.path == path) else { return self.may_use(path) };
+        self.may_read(path)?;
+        if self.grants.is_some() && !std::path::Path::new(path).is_absolute() {
+            return Err(Error::BadParam(format!("{path} is outside the read roots: it names no folder")));
+        }
+        self.may_read(loopcraft_audio::hosted::file_of(hosted))
+    }
+
+    /// An error where one of `plugins` is an installed one that a command may not have loaded, for
+    /// what loads each of them anew (a render, an output at another rate). One left out is not.
+    pub(crate) fn may_load<'a>(&self, plugins: impl Iterator<Item = &'a Plugin>) -> Result<()> {
+        let installed = plugins.filter(|plugin| plugin.hosted.is_some() && self.grants.is_some());
+        installed.flat_map(|plugin| plugin.reads().map(move |path| (plugin, path))).try_for_each(|(plugin, path)| self.may_have(plugin, path))
+    }
+
+    /// Leaves out the files of the project just opened that the command may not have, whoever acts
+    /// next. Answers a warning for each installed plugin; the rest are reported as files are loaded.
+    fn keep_out_refused(&mut self) -> Vec<String> {
+        if self.grants.is_none() {
+            return Vec::new();
+        }
+        let mut project = self.project.clone();
+        let (mut files, mut warnings) = (Vec::new(), std::collections::BTreeSet::new());
+        for plugin in Arc::make_mut(&mut project).plugins_mut() {
+            for (path, why) in plugin.reads().filter_map(|path| Some((path.clone(), self.may_have(plugin, path).err()?))).collect::<Vec<_>>() {
+                if plugin.hosted.is_some() {
+                    warnings.insert(why.to_string());
+                }
+                plugin.kept_out.insert(path.clone());
+                files.push(path);
+            }
+        }
+        self.project = project;
+        self.forget_files(&files);
+        warnings.into_iter().collect()
+    }
+
+    /// An error where a file is read for `plugins` that a command may not use, and `known` does not
+    /// read it: left in the project, it would be read by whatever loads files next. An installed
+    /// plugin's own is read for each copy, so one in `known` is no leave for another.
+    pub(crate) fn may_bring_in<'a>(&self, known: &'a Project, plugins: impl Iterator<Item = &'a Plugin>) -> Result<()> {
+        if self.grants.is_none() {
+            return Ok(());
+        }
+        let copy = |plugin: &'a Plugin, path: &String| plugin.hosted.as_deref().filter(|hosted| hosted.path == *path).map(|h| (h.uid, h.format, &h.id));
+        let mut known: std::collections::BTreeSet<_> = known.plugins().flat_map(|plugin| plugin.reads().map(move |path| (copy(plugin, path), path))).collect();
+        // (Of two with one uid, one was copied just now and is given its own.)
+        let mut had = |(plugin, path): &(&'a Plugin, &'a String)| match copy(plugin, path) {
+            Some(copy) => known.remove(&(Some(copy), path)),
+            None => known.contains(&(None, path)),
+        };
+        plugins
+            .flat_map(|plugin| plugin.reads().map(move |path| (plugin, path)))
+            .filter(|read| !had(read))
+            .try_for_each(|(plugin, path)| self.may_have(plugin, path))
+    }
+
+    /// Whether a command may make new files in the folder `path`, or move or remove the file there:
+    /// not where [`Self::hold_to`] keeps it from. A file is written through [`Self::destination`].
+    pub(crate) fn may_write(&self, path: impl AsRef<std::path::Path>) -> Result<()> {
+        destination::check(path.as_ref(), self.grants())
+    }
+
+    /// The file `path` for a command to write, or an error where it may not.
+    pub(crate) fn destination(&self, path: impl Into<std::path::PathBuf>) -> Result<Destination> {
+        Destination::new(path, self.grants())
+    }
+
+    /// Whether a save over `path` may keep what is there as a backup: a command that may not read it
+    /// must not find it in the backup folder, if that is in its own folders.
+    pub(crate) fn may_back_up(&self, path: &str) -> Result<()> {
+        self.may_read(path).or_else(|refused| {
+            let kept = prefs::with(|p| p.workspace.backups_keep) > 0;
+            let within = |dir: std::path::PathBuf| self.may_read(&dir).is_ok() || self.may_write(&dir).is_ok();
+            if kept && workspace::backup_folder().is_some_and(within) { Err(refused) } else { Ok(()) }
+        })
+    }
+
+    /// File > Exit was run as a command: that it was, once, and the grants it was run under.
+    pub fn take_exit(&mut self) -> Option<Option<Roots>> {
+        std::mem::take(&mut self.view.tools.exit).then(|| self.exit_grants.take())
+    }
+
+    /// What `tools.browserFind` was asked to look for, once, and the grants it was asked under.
+    pub fn take_find(&mut self) -> Option<(String, Option<Roots>)> {
+        self.view.tools.find.take().map(|query| (query, self.find_grants.take()))
+    }
+
+    /// The folders that what the app lists has to be in: a menu or window that an agent opened still
+    /// shows once its command or click is over.
+    pub fn viewer(&self) -> Option<&Roots> {
+        self.grants().or(self.viewer.as_ref())
+    }
+
+    /// Whom the app shows its lists to from now on: an agent, or the user.
+    pub fn show_to(&mut self, agent: Option<Roots>) {
+        self.viewer = agent;
+    }
+
+    /// Runs `act`; where it changes what is on screen, the app shows its lists to `agent` from then on.
+    fn shown_to<T>(&mut self, agent: Option<Roots>, act: impl FnOnce(&mut Self) -> T) -> T {
+        let view = self.view.clone();
+        let done = act(self);
+        if self.view != view {
+            self.show_to(agent);
+        }
+        done
+    }
+
+    /// While it plays with audio recording on, what decides when a take begins: whether the song
+    /// plays, whether Record is armed, and the record markers.
+    fn recording_plan(&self) -> Option<(bool, bool, Vec<u32>)> {
+        let markers = self.project.markers.iter().filter(|marker| marker.kind == MarkerKind::Record);
+        (self.record_audio && self.with_renderer(|r| r.playing)).then(|| (self.song_mode, self.live.armed, markers.map(|marker| marker.tick).collect()))
+    }
+
+    /// The song passed a record marker: Record is armed, under the grants of the command that made
+    /// it so. A stop marker may have stopped the song since, and it stays stopped.
+    pub fn record_at_marker(&mut self) -> Result<Value> {
+        self.held_to(self.take_grants.clone(), |s| s.execute("transport.record", &json!({"on": true, "play": false})))
+    }
+
+    /// Whether the song plays with audio recording armed.
+    fn records_audio(&self) -> bool {
+        self.live.armed && self.record_audio && self.with_renderer(|r| r.playing)
+    }
+
+    /// The grants for a take that begins now: those of the command that has it recorded.
+    pub(crate) fn recording_grants(&self) -> Option<&Roots> {
+        if self.records_audio() { &self.take_grants } else { &self.grants }.as_ref()
+    }
+
+    /// An error where [`Self::hold_to`] leaves recovery copies to the user.
+    pub(crate) fn may_answer_recovery(&self) -> Result<()> {
+        match self.grants {
+            Some(_) => Err(Error::BadParam("recovery copies are outside the agent's file grants: only the user can open, recover or discard one".into())),
+            None => Ok(()),
+        }
+    }
+
+    /// What `run` answers with these grants in force, and no longer.
+    pub(crate) fn held_to<T>(&mut self, grants: Option<Roots>, run: impl FnOnce(&mut Self) -> T) -> T {
+        let own = std::mem::replace(&mut self.grants, grants);
+        let answer = run(self);
+        self.grants = own;
+        answer
     }
 
     /// Runs a command by id. A failed command leaves the project untouched. Pass `"drag": "<key>"`
@@ -988,7 +1338,11 @@ impl Session {
         if let Some(check) = &self.command_guard {
             check(id, params)?;
         }
+        let (recorded, plan) = (self.records_audio(), self.recording_plan());
         let result = self.run(id, params);
+        if !recorded && self.recording_plan().is_some_and(|now| Some(now) != plan) {
+            self.take_grants = self.grants.clone();
+        }
         if result.is_ok() {
             controllers::tweaked(self, id, params);
         }
@@ -1021,6 +1375,7 @@ impl Session {
         patterns::identify_appended(self);
         let pattern_ids = self.pattern_ids.clone();
         let track_edits = self.track_edits;
+        let editor = (self.editing.work.clone(), self.editing.clipboard.clone(), self.view.audio_editor.clone());
         let drag = gesture_key(id, params);
         // A gesture-relative command applies its totals to the project as the gesture found it: a total clamps once.
         let mut from_base = false;
@@ -1032,7 +1387,15 @@ impl Session {
             from_base = true;
         }
         autoedit::leaving(self, id, params);
-        let result = (cmd.run)(self, params);
+        let mut result = (cmd.run)(self, params);
+        // (An undo or redo is asked about before its step: [`Self::step_history`].)
+        if result.is_ok() && cmd.history && !Arc::ptr_eq(&before, &self.project) {
+            result = self.may_bring_in(&before, self.project.plugins()).and(result);
+        }
+        // A script that fails puts back what it took out: one that may not be loaded again stays.
+        if result.is_ok() && !self.scripts.bases.is_empty() && !Arc::ptr_eq(&before, &self.project) {
+            result = self.may_bring_in(&self.project, before.plugins().filter(|plugin| plugin.hosted.is_some())).and(result);
+        }
         if result.is_err() {
             // What it let go of comes back as it was.
             self.unkept.clear();
@@ -1046,6 +1409,8 @@ impl Session {
             // command made or moved before it failed. A save that failed stored nothing either.
             (self.project, (self.pattern, self.channel, self.insert), self.view.arrange.armed) = (unstored, selected, armed);
             self.pattern_ids = pattern_ids;
+            // So do the edits in the audio editor, and what was cut or copied there.
+            (self.editing.work, self.editing.clipboard, self.view.audio_editor) = editor;
             return result;
         }
         // A script running starts its one step from what was saved too, the states it loaded aside.
@@ -1100,7 +1465,8 @@ impl Session {
                     if drag.is_some() && drag.as_deref() == self.live.take_key() {
                         self.live.take_began(&before);
                     }
-                    self.undo.push((before, cmd.label, self.track_edits != track_edits, pattern_ids));
+                    let selection = HistorySelection { pattern: selected.0, insert: selected.2, leaving_pattern: self.pattern };
+                    self.undo.push((before, cmd.label, self.track_edits != track_edits, pattern_ids, selection));
                     if self.undo.len() > UNDO_LIMIT {
                         self.undo.remove(0);
                     }
@@ -1113,7 +1479,7 @@ impl Session {
                         hosting::let_go(self, &before, Some(&mut began.0), &now);
                         self.undo.push(began);
                     }
-                    if self.undo.last().is_some_and(|(began, _, _, ids)| same_project(began, &self.project) && ids == &self.pattern_ids) {
+                    if self.undo.last().is_some_and(|(began, _, _, ids, _)| same_project(began, &self.project) && ids == &self.pattern_ids) {
                         // The gesture is back where it began: its step would undo nothing. What it
                         // does next starts a step again.
                         self.undo.pop();
@@ -1130,16 +1496,18 @@ impl Session {
         result.map(|value| with_warnings(value, failed))
     }
 
-    /// The engine half of the control protocol (`engine.execute`, `engine.executeWithin`,
-    /// `engine.commands`, `engine.inspect`), shared by the running app and the headless MCP server. `None` when
+    /// The engine half of the control protocol (`engine.execute`, `engine.actWithin`,
+    /// `engine.executeWithin`, `engine.commands`, `engine.inspect`), shared by the running app and the headless MCP server. `None` when
     /// `method` isn't an engine method.
     pub fn control(&mut self, method: &str, p: &Value) -> Option<std::result::Result<Value, String>> {
         // A host with no frames of its own (the headless MCP server) carries its jobs on here.
         self.poll_jobs();
         Some(match method {
-            "engine.execute" => self.execute_request(p),
-            // The bridge's `engine.execute` for a command that names a preset, which this process
-            // looks up and reads: an app that does not know the method refuses, rather than reads unchecked.
+            "engine.execute" => self.shown_to(None, |s| s.execute_request(p)),
+            // The bridge's `engine.execute`: this process finds and names files that the bridge cannot
+            // know of. An app that does not know the method refuses, rather than runs unchecked.
+            "engine.actWithin" => self.act_within(p),
+            // An earlier bridge's, for a command that names a preset.
             "engine.executeWithin" => self.execute_within(p),
             "engine.commands" => Ok(COMMANDS
                 .iter()
@@ -1155,18 +1523,20 @@ impl Session {
         self.execute(command, p.get("params").unwrap_or(&json!({}))).map_err(|e| e.to_string())
     }
 
-    /// [`Session::execute_request`] with the request's `read_roots` in force while it runs.
+    /// [`Session::execute_request`] with the request's `read_roots` and `write_roots` in force while it runs.
+    fn act_within(&mut self, p: &Value) -> std::result::Result<Value, String> {
+        let grants = grants_in(p)?;
+        self.shown_to(Some(grants.clone()), |s| s.held_to(Some(grants), |s| s.execute_request(p)))
+    }
+
+    /// [`Session::execute_request`] with the request's `read_roots` in force while it runs: it writes nothing.
     fn execute_within(&mut self, p: &Value) -> std::result::Result<Value, String> {
-        let folders = p.get("read_roots").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
-        let folders: Vec<std::path::PathBuf> = folders.map(Into::into).collect();
+        let folders = folders(p, "read_roots")?;
         if folders.is_empty() {
             return Err("'read_roots' is required".into());
         }
         let roots = Roots::new(&folders, &[]).map_err(|e| e.to_string())?;
-        let own = self.read_roots.replace(roots);
-        let reply = self.execute_request(p);
-        self.read_roots = own;
-        reply
+        self.shown_to(Some(roots.clone()), |s| s.held_to(Some(roots), |s| s.execute_request(p)))
     }
 
     /// Why a requested half speed is temporarily inactive, if it is.
@@ -1210,6 +1580,49 @@ pub fn memory_mb() -> Option<f64> {
     Some(kb / 1024.0)
 }
 
+#[test]
+fn undo_and_redo_keep_the_selected_pattern() {
+    for (id, params) in [
+        ("pattern.remove", json!({"pattern": 0})),
+        ("pattern.remove", json!({"pattern": 3})),
+        ("pattern.moveUp", json!({})),
+        ("pattern.moveDown", json!({})),
+        ("pattern.move", json!({"to": 0})),
+        ("pattern.insert", json!({"pattern": 0})),
+        ("pattern.add", json!({})),
+        ("script.run", json!({"text": "pattern.add"})),
+    ] {
+        let mut s = Session::default();
+        s.execute("file.openDemo", &json!({})).unwrap();
+        s.execute("transport.mode", &json!({"mode": "pattern"})).unwrap();
+        s.execute("pattern.select", &json!({"pattern": 3})).unwrap();
+        let selection = |s: &Session| (s.pattern, s.project.patterns[s.pattern].name.clone(), s.play_mode());
+        let before = selection(&s);
+        s.execute(id, &params).unwrap();
+        let after = selection(&s);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(selection(&s), before, "undo {id} {params}");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(selection(&s), after, "redo {id} {params}");
+    }
+}
+
+#[test]
+fn history_follows_a_pattern_chosen_after_the_edit() {
+    let mut s = Session::default();
+    s.execute("file.openDemo", &json!({})).unwrap();
+    s.execute("pattern.remove", &json!({"pattern": 0})).unwrap();
+    s.execute("pattern.select", &json!({"pattern": 2})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.pattern, 3);
+    s.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(s.pattern, 2);
+    s.execute("transport.tempo", &json!({"bpm": 137})).unwrap();
+    s.execute("pattern.select", &json!({"pattern": 1})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.pattern, 1);
+}
+
 #[cfg(test)]
 mod bench;
 #[cfg(test)]
@@ -1218,6 +1631,8 @@ mod tests;
 mod tests_audioedit;
 #[cfg(test)]
 mod tests_extras;
+#[cfg(test)]
+mod tests_grants;
 #[cfg(test)]
 mod tests_jobs;
 #[cfg(test)]

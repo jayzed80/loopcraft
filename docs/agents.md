@@ -20,8 +20,48 @@ serves the Model Context Protocol on stdio with a headless session. Tools: `exec
 Both root options are required. Give the server the smallest input and output folders it needs.
 Use an explicit path to save. Run scripts in the headless session so that each command can be
 checked against the same grants. The bridge cannot enforce those checks inside an app script.
-A preset named over the bridge is looked up by the app, which holds the files it reads to the read
-roots; an app too old to do so refuses the command.
+Commands also read and write files that you did not name: the samples of a project, or edited audio
+in `recordings/` beside it. These are held to the roots like the files you name:
+
+- What a project you open names outside the read roots, installed plugins too, is not loaded, nor
+  packed or copied by an export, and the answer says so. Other commands that would bring such a file
+  in are refused. Edits, renders and takes that were put in a write root can be used while they are
+  loaded, and are exported as they were loaded.
+- An installed plugin outside the read roots that the user's project already plays goes on playing.
+  What would load it again is refused: a copy of it, a render, an undo that brings it back, a script
+  that takes it out, another output or input device, buffer size or sample rate. A plugin that is a
+  folder also needs the file inside it that is loaded in the read roots.
+- Only the user can add or remove folders to look for installed plugins in, or start the search
+  (`plugin.rescan`).
+- A listing or search of files leaves out what is outside the read roots, also behind a link.
+- The file manager opens only on a file or folder whose containing folder is in the read roots, since
+  its window lists that folder. It is asked for by clicks and keys alone.
+- Save the project inside a write root before a command that writes beside it.
+- Presets, templates and scripts in the user data folder are listed and read only if the folder they
+  are in is in the read roots (each plugin's presets have a folder of their own). They are saved
+  by clicks and keys alone, and changed only in a write root.
+- Recovery copies are left for the user to open, recover or discard. Nothing is written over one,
+  whatever the roots.
+- LoopCraft's own preferences, browser library and backups are still written, but only the user can
+  change `backup_folder`, `backups_keep`, `recent_projects` and `reopen_last`, also by `options.reset`.
+  What an agent opens or saves does not go on the list of recent projects. A save over a file
+  outside the read roots keeps no backup if the backup folder is in a read or write root, and the
+  answer says so.
+
+Over the bridge the app does these checks, for clicks, keys and screenshots as well; an app too old
+to do so refuses the request. While clicks and keys play, the same holds for what the user does. What waits
+for a file chooser, a question, a render or a take keeps the roots it was asked for under, and so does
+a search in the browser. What an agent holds down is let go under its roots, also when its connection
+ends, input with other roots comes or the user clicks. A file chooser is the user's to answer, and opens
+where they last chose a file. A question that one agent's command raised can be answered by the user, but
+not by an agent with other roots.
+
+After an agent has clicked, typed or changed what is on screen, the menus and windows list presets,
+templates, scripts and backups in its read roots alone, until the user clicks, types or scrolls. An
+open menu keeps the list it opened with. What is on screen can be seen, and so can the installed
+plugins the app has found, the names in LoopCraft's preferences, and the browser's folders, favourites
+and tags. The project the user has open can be played and edited, and rendered if its installed
+plugins are in the read roots.
 
 To drive the real window, start the app with a control port and bridge to it:
 
@@ -121,7 +161,7 @@ lists the built-in names, then the user's templates by file name.
 `file.newFromTemplate {"template"}` looks for the name in this order: `basic` and `empty` are
 always the built-in ones; then a template of the user's by that name (cleaned as saving cleans it);
 then a starter by its id or title. So a template of the user's saved as `Mixing` opens in place of
-the Mixing starter. With `"own": true` it opens only the user's template whose file is named
+the Mixing starter, where an agent may read it. With `"own": true` it opens only the user's template whose file is named
 exactly that, as `file.templates` lists it, even one called `basic` or `empty`: that is what the
 File menu runs for one of them.
 
@@ -212,7 +252,7 @@ worker copy.
 The editor (`view.audio_editor` in `engine.inspect`) is open on a sampler's sample or a Drum Pads
 pad's. Its edits form a chain of their own: `audio.op` adds one, nothing is written, and
 `view.audio_editor.edits` and `.undone` list the chain. `audio.commit`, or `audio.edit {open:
-false}`, or opening it on another sample, writes the chain under the gain envelope as one new
+false}`, or opening it on another sample, or **Save** in the question about unsaved work, writes the chain under the gain envelope as one new
 `<name> edit <n>.wav` and points the channel at it: one project undo step. Frames are those of the
 audio as the chain has left it.
 
@@ -298,11 +338,12 @@ along the lane to move it by bars, double-click it to type a signature, right-cl
 
 ### Performance mode
 
-`perform` in `engine.inspect`: `on`, `quantize`, `modes` (clip index to launch mode; loop when not
+`perform` in `engine.inspect`: `on`, `quantize`, `queue` (whether launches queue), `modes` (clip index to launch mode; loop when not
 listed), `take` (the song tick a take being recorded began at), `home` (where the performance began:
 the first bar line after the song), `midi` (the MIDI channel 0 to 15 whose notes launch the pads),
-and `lanes`: each track that plays or waits, `{track, playing: {clip, from, mode}, queued: {clip, at}}`
-(`clip: null` queued is a stop). The grid's slots are the playlist's pattern and audio clips: a row
+and `lanes`: each track that plays or waits, `{track, playing: {clip, from, mode}, queued: {clip, at},
+later: [{clip, at}, …]}` (`queued` is what it waits for next, `later` the launches queued after it in
+their order; `clip: null` queued is a stop). The grid's slots are the playlist's pattern and audio clips: a row
 per track that holds one, a column per tick one starts at. Every launch, stop and scene answers `at`,
 the song tick it takes effect at.
 
@@ -310,17 +351,18 @@ the song tick it takes effect at.
 |---|---|
 | `perform.toggle` | `on?`. On: song mode, the transport at `home`. Off: a take ends, every track and the transport stop |
 | `tools.performanceMode` | Every clip loops, every clip start goes to the nearest bar line (an undo step, answers `snapped`), performance mode on |
-| `perform.launch` | `clip`, or `track` and `slot` (a column). `release: true` is its pad let go: a gate clip stops at once (answers `stopped`). Starts the transport when it stands |
-| `perform.stop` | `track?` (every track when omitted). A track that only waited is called off |
-| `perform.scene` | `slot`: every clip of that column, together. Answers `clips` |
+| `perform.launch` | `clip`, or `track` and `slot` (a column). `release: true` is its pad let go: a gate clip stops at once (answers `stopped`), what was queued after it still starts. Starts the transport when it stands. With `perform.queue` on, a clip launched on a track that waits for clips queues after them for the next line; a track that already waits for 8 launches fails |
+| `perform.stop` | `track?` (every track when omitted). Calls off everything the track waited for; a track that only waited is called off |
+| `perform.scene` | `slot`: every clip of that column, together at one line, in place of what the tracks waited for. Answers `clips` |
 | `perform.quantize` | `value`: `none`, `beat`, `bar` (default), `2bars` or `4bars` |
+| `perform.queue` | `on?` (toggles when omitted). Launches on one track queue in their order instead of replacing what waits (off by default; unquantised launches never queue) |
 | `perform.mode` | `clip`, `mode`: `trigger`, `gate`, `retrigger` or `loop` |
 | `perform.record` | `on?`. Off writes the take into the playlist (one undo step) and answers `written` |
 | `perform.midi` | `channel`: 1 to 16, 0 for none. Notes on it launch pads: 36 and up, eight to a track |
 
 The window's controls are `perform.<track>.slot<n>` (a pad; right-click: `….menu.loop`, `.trigger`,
 `.gate`, `.retrigger`), `perform.<track>.stop`, `perform.scene<n>`, `perform.stopAll`,
-`perform.quantize`, `perform.record` and `perform.midi`; `ui.widgets` gives each pad's state as its
+`perform.quantize`, `perform.queue`, `perform.record` and `perform.midi`; `ui.widgets` gives each pad's state as its
 `value` (`stopped`, `queued`, `playing`). Without an audio device nothing moves until
 `harness.advance`.
 

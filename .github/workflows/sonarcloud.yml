@@ -25,4 +25,6 @@ jobs:
     # render budget reads (crates/engine/tests/fuzz/main.rs).
     with:
       sampled-rust-tests: true
+      # Same craft-fonts commit as ci.yml, so the coverage tests lay out text with the faces the gate uses.
+      fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
     secrets: inherit

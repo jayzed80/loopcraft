@@ -25,11 +25,17 @@ transport stops every track and goes back to that bar line.
 - **Press a pad** to launch its clip. It waits for the next line of the launch quantisation (an amber
   outline blinks while it waits), then plays from its own start, round and round, in time with
   everything else; a ring on the pad goes round with it and the pad is outlined in green. Launching
-  another clip on the same track switches to it at the next line. If the transport stands, a launch
-  starts it.
+  another clip on the same track switches to it at the next line, in place of any clip the track
+  still waited for. If the transport stands, a launch starts it.
 - **The keys above the columns** are scenes: one launches every clip of its column, on every track,
   at the same line. Tracks with nothing in that column play on.
-- **The square key** left of a track stops it at the next line; **Stop all** stops every track.
+- **Queue** makes launches on one track wait their turn: a clip launched while the track still waits
+  for clips starts at the line after the last of them, so the clips play in the order you pressed
+  them, one line after another (up to eight waiting at once). Scenes still start every track at the
+  same line, in place of what the tracks waited for.
+- **The square key** left of a track stops it at the next line and calls off every clip it still
+  waited for; **Stop all** stops every track. Letting go of a gate clip's pad stops it at once; the
+  clips queued after it still start at their lines.
 - **Launch** sets the quantisation: none (at once), 1 beat, 1 bar (the default), 2 bars or 4 bars.
   Bars are counted from the start of the song, so 2 and 4 bars fall on even bar lines.
 - **Right-click a pad** for its launch mode:
@@ -41,7 +47,7 @@ transport stops every track and goes back to that bar line.
 | Trigger | Plays once to its end; launched again, it starts over |
 | Gate | Repeats while its pad is held down, and stops the moment it is let go |
 
-The launch modes, the quantisation and what plays belong to this session: they are not saved with
+The launch modes, the quantisation, Queue and what plays belong to this session: they are not saved with
 the project.
 
 ## Recording a performance

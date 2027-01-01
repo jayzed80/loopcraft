@@ -9,7 +9,7 @@ use craft::ui::contract::{Props as _, Show as _, ShowContainer as _, Trigger};
 use craft::ui::menu::{Menu, MenuItem};
 use craft::ui::runtime::env::Env;
 use egui::{Response, Ui};
-use loopcraft_engine::library;
+use loopcraft_engine::{Session, library};
 use serde_json::json;
 
 use super::TABS;
@@ -136,10 +136,13 @@ pub(super) fn menu(app: &mut LoopcraftApp, ui: &mut Ui, list: &Response, node: &
     }
 }
 
-/// Reads a folder into the tree and reports whether its listing was truncated. An unreadable folder closes.
+/// Reads a folder into the tree and reports whether its listing was truncated. An unreadable folder closes,
+/// but not for an agent that may not read what the user has open.
 fn list(app: &mut LoopcraftApp, path: &str) -> bool {
     let Some(listed) = app.exec("browser.list", json!({"path": path})) else {
-        app.browser.listing.remove(path);
+        if app.session.grants().is_none() {
+            app.browser.listing.remove(path);
+        }
         return false;
     };
     app.browser.listing.set(path.to_string(), &listed);
@@ -157,7 +160,7 @@ fn reread(app: &mut LoopcraftApp, within: impl Fn(&str) -> bool) {
 
 /// Extend a truncated listing with the playable or loadable files immediately around the target.
 /// Keep only the closest file on each side while scanning, regardless of the folder's size.
-fn neighbours(listed: &mut Vec<Entry>, target: &Path) {
+fn neighbours(session: &Session, listed: &mut Vec<Entry>, target: &Path) {
     let Some(parent) = target.parent() else { return };
     let Ok(files) = std::fs::read_dir(parent) else { return };
     let target_name = target.file_name().unwrap_or_default().to_string_lossy();
@@ -173,7 +176,7 @@ fn neighbours(listed: &mut Vec<Entry>, target: &Path) {
         };
         let path = file.path();
         let kind = library::kind_of(&path);
-        if !order.1.starts_with('.') && kind != "other" && path.is_file() {
+        if !order.1.starts_with('.') && kind != "other" && session.finds_file(&path) {
             *slot = Some((order, (path.to_string_lossy().into_owned(), kind.to_owned())));
         }
     }
@@ -212,8 +215,8 @@ fn browse(app: &mut LoopcraftApp, path: &str) {
         let full = match listed.iter().find(|(_, full, _)| Path::new(full) == next) {
             Some((_, full, _)) => full.clone(),
             // Past the end of a long folder's listing: the step is added in its place among the rest.
-            None if next.exists() => {
-                let folder = next.is_dir();
+            None if app.session.finds_folder(&next) || app.session.finds_file(&next) => {
+                let folder = app.session.finds_folder(&next);
                 let full = next.to_string_lossy().into_owned();
                 let entry = (file_name(&full).to_string(), full.clone(), if folder { "folder" } else { library::kind_of(&next) }.to_string());
                 let order = |(name, _, kind): &Entry| (kind != "folder", name.to_lowercase());
@@ -224,11 +227,11 @@ fn browse(app: &mut LoopcraftApp, path: &str) {
             None => break None,
         };
         if next == target {
-            if !next.is_file() {
+            if !app.session.finds_file(&next) {
                 break None;
             }
             if truncated && listed.last().is_some_and(|(name, _, _)| name.to_lowercase() == file_name(&full).to_lowercase()) {
-                neighbours(listed, &next);
+                neighbours(&app.session, listed, &next);
             }
             break Some(full);
         }
@@ -339,7 +342,7 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &Ui, node: &Node, act: Act) {
 /// Asks the host for a folder to add; the answer runs `browser.addFolder` with its path a pass
 /// later.
 fn add_folder(app: &mut LoopcraftApp) {
-    app.pick(FileDialog::ExportFolder, Then::Run("browser.addFolder", json!({}), false));
+    app.pick(FileDialog::ExportFolder, Then::Run("browser.addFolder", json!({}), None));
 }
 
 /// What the requests other parts of the app left for the browser ask of this pass.
@@ -359,10 +362,10 @@ pub(super) fn search_requests(app: &mut LoopcraftApp) -> Asked {
     let mut asked = Asked::default();
     // Tools ▸ Browser find puts the caret in the search field, over everything, with what it was
     // asked to look for.
-    if let Some(query) = app.session.view.tools.find.take() {
+    if let Some((query, asked_by)) = app.session.take_find() {
         app.browser.tab = Tab::All;
         if !query.is_empty() {
-            *app.browser.query = query;
+            (*app.browser.query, app.browser.asked_by) = (query, asked_by);
         }
         asked.focus = true;
     }

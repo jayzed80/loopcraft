@@ -348,7 +348,7 @@ fn run() -> Result<(), String> {
         use craft::window::policy::{self, Backend, Desktop, DesktopKind, Os, Runtime, TitleBarPref, WindowKind};
         let desktop = Desktop { kind: DesktopKind::Other, ssd: None, gtk_theme: None, icon_theme: None };
         let frame = policy::decide(Os::Linux, Runtime::Native, Backend::X11, &desktop, WindowKind::Main, TitleBarPref::Integrated, None);
-        let app = match LoopcraftApp::new(session).install_framed(cc, loopcraft_ui_egui::SystemReader::unwatched(), frame) {
+        let app = match LoopcraftApp::new(session).install_framed(cc, loopcraft_ui_egui::SystemReader::unwatched(), Backend::X11, frame) {
             Ok(app) => app,
             Err(e) => fail(&format!("the framework does not install: {e}")),
         };

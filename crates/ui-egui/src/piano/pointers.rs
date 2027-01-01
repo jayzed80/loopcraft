@@ -1,6 +1,7 @@
 //! Project-specific gestures on the shared roll. Resolve each press against the notes
 //! it actually touched. Craft handles the ordinary note edits, keyboard and audition.
 use super::*;
+use craft::behavior::{CursorIcon, CursorPriority};
 use craft::ui::value_drag::Slider;
 use loopcraft_engine::pianoroll::stretched;
 
@@ -78,6 +79,14 @@ pub(super) struct EdgePress {
     /// The channel (by id) and all its notes in the pattern as the press found them: the
     /// snapshot of the resize it begins.
     notes: (u32, Vec<Note>),
+}
+
+/// How far into a note from its right end a press resizes it rather than moves it, in points.
+const EDGE: f32 = 5.;
+
+/// Whether `x` lies on the right edge of the note drawn in `rect`, where a press resizes it.
+fn on_edge(rect: Rect, x: f32) -> bool {
+    x > rect.right() - EDGE
 }
 
 /// A drag of the stretch handle at the end of the selection, as the press found the notes.
@@ -363,7 +372,7 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
                 continue;
             }
             let Some((index, n)) = live.iter().enumerate().rev().find(|(_, n)| note_rect(n).contains(at)) else { continue };
-            if at.x <= note_rect(n).right() - 5. {
+            if !on_edge(note_rect(n), at.x) {
                 app.piano.move_anchor = Some((index as u64, n.key));
                 continue;
             }
@@ -443,6 +452,26 @@ pub(super) fn apply(app: &mut LoopcraftApp, ui: &mut Ui, out: &mut PianoRollOutp
         })
     {
         app.piano.drag = Some(Drag::Resize);
+    }
+    // Where a press would resize (a note's right edge, with Draw, Paint or Select and without
+    // Ctrl, which selects), the pointer is the left-right arrow, and it stays so while held.
+    // The roll's own hover and drag pointers (the hand) give way to it.
+    let hovered_edge = || {
+        let Some(at) = ui.input(|i| i.pointer.hover_pos().filter(|_| !i.pointer.any_down())) else { return false };
+        let live = shown(&app.session.project, pattern, ch.id).map_or(&[][..], Vec::as_slice);
+        matches!(tool, Tool::Draw | Tool::Paint | Tool::Select)
+            && !modifiers.command
+            && grid.intersect(ui.clip_rect()).contains(at)
+            && ui.ctx().layer_id_at(at) == Some(resp.layer_id)
+            && live.iter().rev().find(|n| note_rect(n).contains(at)).is_some_and(|n| on_edge(note_rect(n), at.x))
+    };
+    let priority = if app.piano.edge_press.as_ref().is_some_and(|press| !press.ctrl) {
+        Some(CursorPriority::Drag)
+    } else {
+        hovered_edge().then_some(CursorPriority::Part)
+    };
+    if let Some(priority) = priority {
+        craft::ui::runtime::cursor::request(ui.ctx(), CursorIcon::ResizeHorizontal.into(), priority);
     }
     // Keep the additive box live for shortcuts while held. Discard only its
     // saved indexes if the note list changes underneath the pointer.

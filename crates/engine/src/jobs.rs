@@ -263,23 +263,26 @@ pub(crate) fn replace_name(file: &std::path::Path, bytes: &[u8]) -> std::io::Res
 
 impl RenderJob {
     /// A job that writes each of `parts` as `write` says (into `folder`, when they are the files of a split export).
-    pub(crate) fn export(source: Source, write: RenderOptions, parts: Vec<Part>, folder: Option<String>) -> Self {
-        Self::new(source, Some(write), parts, folder)
+    pub(crate) fn export(s: &Session, source: Source, write: RenderOptions, parts: Vec<Part>, folder: Option<String>) -> Result<Self> {
+        Self::new(s, source, Some(write), parts, folder)
     }
 
     /// A job that hands back the audio as rendered.
-    pub(crate) fn audio(source: Source) -> Self {
-        Self::new(source, None, vec![Part::default()], None)
+    pub(crate) fn audio(s: &Session, source: Source) -> Result<Self> {
+        Self::new(s, source, None, vec![Part::default()], None)
     }
 
-    pub(crate) fn recordings(source: Source, options: RenderOptions, parts: Vec<Part>, folder: String, place: bool, render_limit: usize) -> Self {
-        let mut job = Self::export(source, options, parts, Some(folder));
-        job.recording_options = Some(RecordingOptions { place, remaining_frames: render_limit });
-        job
+    pub(crate) fn recordings(s: &Session, source: Source, options: RenderOptions, parts: Vec<Part>, folder: String, place: bool) -> Result<Self> {
+        let mut job = Self::export(s, source, options, parts, Some(folder))?;
+        job.recording_options = Some(RecordingOptions { place, remaining_frames: s.render_limit });
+        Ok(job)
     }
-    fn new(source: Source, write: Option<RenderOptions>, parts: Vec<Part>, folder: Option<String>) -> Self {
+
+    /// A render loads a copy of its own of each installed plugin: an error where a command may not.
+    fn new(s: &Session, source: Source, write: Option<RenderOptions>, parts: Vec<Part>, folder: Option<String>) -> Result<Self> {
+        s.may_load(source.project.plugins())?;
         let expected = ((source.seconds.max(0.0) + f64::from(source.tail.max(0.0))) * f64::from(source.sample_rate)) as usize + 1;
-        RenderJob {
+        Ok(RenderJob {
             count: (parts.len(), 0, expected),
             source,
             write,
@@ -295,7 +298,7 @@ impl RenderJob {
             files: Vec::new(),
             unloaded: Vec::new(),
             out: Output::default(),
-        }
+        })
     }
 
     pub fn progress(&self) -> Progress {
@@ -550,8 +553,8 @@ struct Running {
     label: String,
     /// The command that places what the job rendered, and its parameters.
     then: Option<(&'static str, Value)>,
-    /// The read roots the job was started under: they hold for that command too.
-    read_roots: Option<Roots>,
+    /// The read and write roots the job was started under: they hold for that command too.
+    grants: Option<Roots>,
     shared: Arc<Shared>,
     /// The job itself, where no thread has it.
     local: Option<Box<dyn Job>>,
@@ -660,8 +663,8 @@ pub(crate) fn run<J: Job + 'static>(
     let local = if thread.is_none() { take(&slot) } else { None };
     let mut params = p.clone();
     params["job"] = json!(id);
-    let (then, read_roots) = (then.map(|command| (command, params)), s.read_roots.clone());
-    s.jobs.running.push(Running { id, label: label.clone(), then, read_roots, shared, local, thread });
+    let (then, grants) = (then.map(|command| (command, params)), s.grants().cloned());
+    s.jobs.running.push(Running { id, label: label.clone(), then, grants, shared, local, thread });
     Ok(Output { value: json!({"job": id, "label": label}), ..Output::default() })
 }
 
@@ -700,9 +703,7 @@ impl Session {
             let result = match (result, job.then) {
                 (Ok(out), Some((command, params))) if !out.audio.is_empty() || out.recordings.is_some() => {
                     self.jobs.ready = Some((id, out));
-                    let own = std::mem::replace(&mut self.read_roots, job.read_roots);
-                    let placed = self.execute(command, &params);
-                    self.read_roots = own;
+                    let placed = self.held_to(job.grants, |s| s.execute(command, &params));
                     self.jobs.ready = None;
                     placed
                 }

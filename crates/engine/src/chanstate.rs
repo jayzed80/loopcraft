@@ -46,15 +46,14 @@ fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
     let unkept = crate::hosting::copied(s, &mut src.plugin, "file");
     adopt(&mut state, src);
     let json = serde_json::to_vec_pretty(&state).map_err(|e| Error::Io(e.to_string()))?;
-    // Atomic: a failed save never truncates the file that was there.
-    craft_atomic::atomic_write(std::path::Path::new(&path), &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    s.destination(&path)?.write(&json)?;
     Ok(crate::with_warnings(json!({"path": path}), unkept.into_iter().collect()))
 }
 
 fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
     let not_a_state = |why: String| Error::Io(format!("{path} is not a channel state: {why}"));
-    let bytes = crate::read_file(path).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let bytes = s.read_file(path)?;
     let json: Value = serde_json::from_slice(&bytes).map_err(|e| not_a_state(e.to_string()))?;
     // Every field has a default, so any JSON object would load: a state is known by its instrument.
     if !json.get("plugin").is_some_and(Value::is_object) {
@@ -68,6 +67,7 @@ fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = Project { channels: vec![state], ..Project::default() };
     scratch.sanitise();
     let state = scratch.channels.pop().ok_or_else(|| not_a_state("it holds no channel".into()))?;
+    s.may_bring_in(&s.project, std::iter::once(&state.plugin))?;
     let i = index(p, "channel", s.channel)?;
     let channel = s.edit().channels.get_mut(i).ok_or_else(|| missing("channel", i))?;
     let (id, was, kind) = (channel.id, channel.plugin.kind, state.plugin.kind);

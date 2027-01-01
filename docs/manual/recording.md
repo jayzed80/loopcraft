@@ -19,7 +19,10 @@ recording was checked against a scripted clock; what needs a device was not.
   keyboard C5 is the bottom-left key printed <kbd>Y</kbd>, and A6 is the top-row key printed
   <kbd>Z</kbd>. A key the piano plays is the piano's even when your layout prints a shortcut's
   letter on it. Keys with <kbd>Ctrl</kbd>, <kbd>Shift</kbd> or <kbd>Alt</kbd> held stay
-  shortcuts, and typing in a text field plays nothing.
+  shortcuts, and typing in a text field plays nothing. A note lasts until its key comes up, even
+  with one of those down or in a text field by then. It also ends when you go to another window,
+  switch the typing keyboard off or start composing text with an input method. A sustain pedal that
+  is down holds it on.
 - **Touch controller** (**View ▸ Touch controller**): sixteen pads and a two-octave keyboard to
   click. On the keys, lower on the key is harder.
 
@@ -151,7 +154,9 @@ take away without writing a file.
   region or loop marker, a song with an End marker goes round the whole song, and each pass through
   it is a take the same way. A clip's
   menu then has **Use this take**, **Use next take**, **Use previous take** and **Delete other
-  takes**; the take that plays is drawn on top. With Loop record off, a loop region or loop marker
+  takes**; the take that plays is drawn on top. A clip's takes are the clips of its group that lie
+  over it on its track, so after cutting the stack each part keeps its own choice of take, and
+  neither item touches the other parts or clips grouped with it elsewhere. With Loop record off, a loop region or loop marker
   keeps only its first pass, while going round the whole song keeps the recording whole as one
   clip, as does a song with no End marker, which plays on.
   A sliver of a pass after the last wrap (under a quarter of a second) is not kept; at most the

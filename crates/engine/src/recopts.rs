@@ -764,16 +764,16 @@ fn as_step(s: &mut Session, event: &Value, pass: Option<&mut Pass>, played: Opti
 /// Stops, and takes back what the take in progress recorded: its notes by undoing its one step
 /// (redo has them), its audio by telling the frontend to let the take go.
 fn cancel(s: &mut Session, _: &Value) -> Result<Value> {
-    s.with_renderer(Renderer::stop);
-    s.live.cancelled = true;
     // Only a take whose step is still in the history can be undone. The steps are counted first: a
     // step may bring the project back as a copy (with the plugin settings stored since), not as `before`.
-    let before = s.live.pass.take().and_then(|pass| pass.before);
-    let at = before.and_then(|before| s.undo.iter().rposition(|(old, ..)| Arc::ptr_eq(old, &before)));
-    for _ in 0..at.map_or(0, |at| s.undo.len() - at) {
-        s.step_history(true);
-    }
-    Ok(json!({"notes": at.is_some()}))
+    let before = s.live.pass.as_ref().and_then(|pass| pass.before.as_ref());
+    let steps = before.and_then(|before| s.undo.iter().rposition(|(old, ..)| Arc::ptr_eq(old, before))).map_or(0, |at| s.undo.len() - at);
+    s.may_step(true, steps)?;
+    s.with_renderer(Renderer::stop);
+    s.live.cancelled = true;
+    s.live.pass = None;
+    let undone = steps > 0 && (0..steps).all(|_| matches!(s.step_history(true), Ok(true)));
+    Ok(json!({"notes": undone}))
 }
 
 /// Arms the audio input and Record and plays, in song mode: audio is recorded into the playlist.

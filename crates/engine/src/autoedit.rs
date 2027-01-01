@@ -1134,7 +1134,13 @@ pub(crate) fn follow(s: &mut Session, id: &str, p: &Value, before: &Arc<Project>
     }
     if before.automation.len() != s.project.automation.len() {
         let (project, state) = (&s.project, &mut s.view.automation);
+        // Identical curves are distinct clips. A direct deletion tells us exactly which one went.
+        let removed = if id == "automation.remove" { crate::commands::need_index(p, "automation").ok() } else { None };
         for shown in [&mut state.clip, &mut state.props] {
+            if let Some(removed) = removed {
+                *shown = shown.filter(|&i| i != removed).map(|i| i - usize::from(i > removed));
+                continue;
+            }
             // (A clip the project did not have before is one the command made and opened itself.)
             *shown = shown.and_then(|i| match before.automation.get(i) {
                 Some(clip) => project.automation.iter().position(|now| now == clip),
@@ -2206,6 +2212,30 @@ mod tests {
         run(&mut s, "automation.edit", json!({"automation": 0}));
         run(&mut s, "file.new", json!({}));
         assert_eq!(s.view.automation.clip, None);
+    }
+
+    #[test]
+    fn deleting_automation_keeps_identical_clips_distinct() {
+        let mut s = Session::default();
+        let volume = json!({"type": "channel-volume", "channel": 1});
+        for target in [json!({"type": "tempo"}), volume.clone(), volume, json!({"type": "tempo"})] {
+            run(&mut s, "automation.add", json!({"target": target}));
+        }
+        run(&mut s, "automation.edit", json!({"automation": 2}));
+        run(&mut s, "automation.props", json!({"automation": 2}));
+        run(&mut s, "automation.remove", json!({"automation": 3}));
+        assert_eq!((s.view.automation.clip, s.view.automation.props), (Some(2), Some(2)));
+        run(&mut s, "automation.remove", json!({"automation": 0}));
+        assert_eq!((s.view.automation.clip, s.view.automation.props), (Some(1), Some(1)));
+
+        let untouched = points(&s);
+        run(&mut s, "automation.draw", json!({"points": [[0, 0.1], [96, 0.9]]}));
+        assert_eq!(points(&s), untouched);
+        assert_eq!(s.project.automation[1].points[0].value, 0.1);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.project.automation[0], s.project.automation[1]);
+        run(&mut s, "automation.remove", json!({"automation": 1}));
+        assert_eq!((s.view.automation.clip, s.view.automation.props), (None, None));
     }
 
     #[test]

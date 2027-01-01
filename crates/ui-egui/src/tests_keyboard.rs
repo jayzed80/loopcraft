@@ -581,6 +581,163 @@ fn the_grid_keys_are_commands_one_undo_step_each_rebound_like_any_and_the_grids_
     assert!(rig.app().transport.tick < 768.0, "the song position went back to the marker");
 }
 
+#[test]
+fn note_starts_are_trimmed_with_alt_equals_and_alt_minus_on_the_piano_roll() {
+    let mut rig = rig();
+    let (none, alt) = (Modifiers::NONE, Modifiers::ALT);
+    let tick = |ticks: u32| crate::grid::tick(ticks as f32);
+    let steps = |rig: &Rig| rig.app().session.history().0.len();
+    rig.run("view.pianoRoll", json!({"open": true}));
+    rig.send("ui.focus", json!({"id": "piano"}));
+    rig.frames(3);
+    // Write a 3-step note starting at step 1 (tick 24), ending at tick 96.
+    press(&mut rig, none, Key::ArrowRight);
+    press(&mut rig, none, Key::Insert);
+    press(&mut rig, none, Key::Equals);
+    assert_eq!(notes(&rig), [(TICKS, 60, 3 * TICKS)]);
+    // Deselect so Alt+- and Alt+= act on the note under the cursor and follow its start.
+    rig.h.state_mut().piano.selected.clear();
+    rig.frames(2);
+    let before = steps(&rig);
+    press(&mut rig, alt, Key::Minus);
+    assert_eq!(steps(&rig), before + 1);
+    assert_eq!((notes(&rig), rig.app().piano.cursor), (vec![(2 * TICKS, 60, 2 * TICKS)], (tick(2 * TICKS), 60)));
+    press(&mut rig, alt, Key::Minus);
+    assert_eq!((notes(&rig), rig.app().piano.cursor), (vec![(3 * TICKS, 60, TICKS)], (tick(3 * TICKS), 60)));
+    // Stops at 1 step without changing end.
+    press(&mut rig, alt, Key::Minus);
+    assert_eq!(notes(&rig), [(3 * TICKS, 60, TICKS)]);
+    // Alt+= and Alt++ move the start earlier while preserving the note end (tick 96), stopping at 0.
+    press(&mut rig, alt, Key::Equals);
+    assert_eq!(notes(&rig), [(2 * TICKS, 60, 2 * TICKS)]);
+    press(&mut rig, alt, Key::Plus);
+    press(&mut rig, alt, Key::Plus);
+    assert_eq!(notes(&rig), [(0, 60, 4 * TICKS)]);
+    press(&mut rig, alt, Key::Equals);
+    assert_eq!(notes(&rig), [(0, 60, 4 * TICKS)]);
+    // Undo restores the previous trim step (the no-op Alt+= added none).
+    rig.run("edit.undo", json!({}));
+    assert_eq!(notes(&rig), [(TICKS, 60, 3 * TICKS)]);
+    // Multi-note selection trims all selected notes without moving the cursor.
+    rig.run("note.add", json!({"start": 6 * TICKS, "key": 64, "len": 2 * TICKS}));
+    rig.h.state_mut().piano.selected = vec![0, 1];
+    rig.h.state_mut().piano.cursor = (tick(0), 60);
+    rig.frames(2);
+    press(&mut rig, alt, Key::Minus);
+    assert_eq!(notes(&rig), [(2 * TICKS, 60, 2 * TICKS), (7 * TICKS, 64, TICKS)]);
+    assert_eq!(rig.app().piano.cursor, (tick(0), 60));
+    // Rebinding pianoRoll.startLater disables Alt+- and enables the new binding.
+    rig.run("options.shortcut", json!({"command": "pianoRoll.startLater", "shortcut": "Ctrl+K"}));
+    press(&mut rig, alt, Key::Minus);
+    assert_eq!(notes(&rig), [(2 * TICKS, 60, 2 * TICKS), (7 * TICKS, 64, TICKS)]);
+    press(&mut rig, Modifiers::COMMAND, Key::K);
+    assert_eq!(notes(&rig), [(3 * TICKS, 60, TICKS), (7 * TICKS, 64, TICKS)]);
+    rig.run("options.resetShortcuts", json!({}));
+}
+
+#[test]
+fn repeated_start_trims_stay_on_the_same_overlapping_note() {
+    let mut rig = rig();
+    let alt = Modifiers::ALT;
+    let tick = |ticks: u32| crate::grid::tick(ticks as f32);
+    rig.run("view.pianoRoll", json!({"open": true}));
+    rig.send("ui.focus", json!({"id": "piano"}));
+    rig.frames(3);
+    // bflatastic's case 1: two unselected key-60 notes at 0..96 and 24..72; Alt+- once then
+    // Delete keeps the trimmed note unselected so Delete removes the later-drawn note (24..72).
+    rig.run("note.add", json!({"start": 0, "key": 60, "len": 96}));
+    rig.run("note.add", json!({"start": 24, "key": 60, "len": 48}));
+    rig.h.state_mut().piano.selected.clear();
+    rig.h.state_mut().piano.cursor = (tick(0), 60);
+    rig.frames(2);
+    press(&mut rig, alt, Key::Minus);
+    assert!(rig.app().piano.selected.is_empty());
+    assert_eq!(notes(&rig), [(24, 60, 48), (24, 60, 72)]);
+    assert_eq!(rig.app().piano.cursor, (tick(24), 60));
+    press(&mut rig, Modifiers::NONE, Key::Delete);
+    assert_eq!(notes(&rig), [(24, 60, 72)]);
+
+    // bflatastic's case 2: two consecutive Alt+- presses from tick 0 trim only the first note to
+    // 48..96 without selecting it.
+    rig.run("note.clear", json!({}));
+    rig.run("note.add", json!({"start": 0, "key": 60, "len": 96}));
+    rig.run("note.add", json!({"start": 24, "key": 60, "len": 48}));
+    rig.h.state_mut().piano.selected.clear();
+    rig.h.state_mut().piano.cursor = (tick(0), 60);
+    rig.frames(2);
+    press(&mut rig, alt, Key::Minus);
+    press(&mut rig, alt, Key::Minus);
+    assert!(rig.app().piano.selected.is_empty());
+    assert_eq!(notes(&rig), [(24, 60, 48), (48, 60, 48)]);
+    assert_eq!(rig.app().piano.cursor, (tick(48), 60));
+
+    // CodeRabbit's interior-cursor case: one unselected note spanning 10..130, cursor at 48;
+    // Alt+- twice moves the cursor to 34 then 58 while keeping selection empty.
+    rig.run("note.clear", json!({}));
+    rig.run("note.add", json!({"start": 10, "key": 60, "len": 120}));
+    rig.h.state_mut().piano.selected.clear();
+    rig.h.state_mut().piano.cursor = (tick(48), 60);
+    rig.frames(2);
+    press(&mut rig, alt, Key::Minus);
+    assert!(rig.app().piano.selected.is_empty());
+    assert_eq!((notes(&rig), rig.app().piano.cursor), (vec![(34, 60, 96)], (tick(34), 60)));
+    press(&mut rig, alt, Key::Minus);
+    assert!(rig.app().piano.selected.is_empty());
+    assert_eq!((notes(&rig), rig.app().piano.cursor), (vec![(58, 60, 72)], (tick(58), 60)));
+
+    // CodeRabbit's overlapping Alt+= case: two unselected key-60 notes at 72..144 and 60..108;
+    // Alt+= twice from tick 72 extends only the first note to 24..144 without selecting it.
+    rig.run("note.clear", json!({}));
+    rig.run("note.add", json!({"start": 72, "key": 60, "len": 72}));
+    rig.run("note.add", json!({"start": 60, "key": 60, "len": 48}));
+    rig.h.state_mut().piano.selected.clear();
+    rig.h.state_mut().piano.cursor = (tick(72), 60);
+    rig.frames(2);
+    press(&mut rig, alt, Key::Equals);
+    press(&mut rig, alt, Key::Equals);
+    assert!(rig.app().piano.selected.is_empty());
+    let mut got = notes(&rig);
+    got.sort_unstable();
+    assert_eq!(got, [(24, 60, 120), (60, 60, 48)]);
+    assert_eq!(rig.app().piano.cursor, (tick(24), 60));
+
+    // bflatastic's cursor-return case: Alt+-, Up, Down, Alt+- clears the repeat-trim target on
+    // navigation so the final press trims the later-drawn note (24..72 -> 48..72) at tick 24.
+    rig.run("note.clear", json!({}));
+    rig.run("note.add", json!({"start": 0, "key": 60, "len": 96}));
+    rig.run("note.add", json!({"start": 24, "key": 60, "len": 48}));
+    rig.h.state_mut().piano.selected.clear();
+    rig.h.state_mut().piano.cursor = (tick(0), 60);
+    rig.frames(2);
+    press(&mut rig, alt, Key::Minus);
+    press(&mut rig, Modifiers::NONE, Key::ArrowUp);
+    press(&mut rig, Modifiers::NONE, Key::ArrowDown);
+    press(&mut rig, alt, Key::Minus);
+    assert!(rig.app().piano.selected.is_empty());
+    assert_eq!(notes(&rig), [(24, 60, 72), (48, 60, 24)]);
+
+    // bflatastic's single-batch case: Up, Down, and Alt+- arrive in one input batch; trim_target
+    // clears before keyed commands dispatch so the final press trims the second note (24..72 -> 48..72).
+    rig.run("note.clear", json!({}));
+    rig.run("note.add", json!({"start": 0, "key": 60, "len": 96}));
+    rig.run("note.add", json!({"start": 24, "key": 60, "len": 48}));
+    rig.h.state_mut().piano.selected.clear();
+    rig.h.state_mut().piano.cursor = (tick(0), 60);
+    rig.frames(2);
+    press(&mut rig, alt, Key::Minus);
+    let tap = |rig: &mut Rig, modifiers: Modifiers, key: Key| {
+        for pressed in [true, false] {
+            rig.h.event(Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers });
+        }
+    };
+    tap(&mut rig, Modifiers::NONE, Key::ArrowUp);
+    tap(&mut rig, Modifiers::NONE, Key::ArrowDown);
+    tap(&mut rig, alt, Key::Minus);
+    rig.frames(8);
+    assert!(rig.app().piano.selected.is_empty());
+    assert_eq!(notes(&rig), [(24, 60, 72), (48, 60, 24)]);
+}
+
 /// The pattern picker lies beside the grid in the same playlist. Select All there acts on the
 /// arrangement, even when the clips lie on different tracks.
 #[test]

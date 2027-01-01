@@ -36,11 +36,31 @@ pub struct Queued {
     pub at: f64,
 }
 
+/// The most launches a lane waits for at once ([`Renderer::enqueue`]); those past them are not taken.
+/// shortcut: a fixed list, so that a lane stays a plain value; make it longer if a performer ever queues more.
+pub const MAX_QUEUED: usize = 8;
+
 /// A playlist track as it is performed.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Lane {
     pub playing: Option<Play>,
+    /// What the lane waits for next.
     pub queued: Option<Queued>,
+    /// What it waits for after that, in the order it was launched, each at a later line.
+    pub later: [Option<Queued>; MAX_QUEUED - 1],
+}
+
+impl Lane {
+    /// Everything the lane waits for, in the order it comes.
+    pub fn waits(&self) -> impl Iterator<Item = Queued> {
+        self.queued.into_iter().chain(self.later.iter().flatten().copied())
+    }
+
+    /// Waits for `waits`, in their order, instead of what it waited for; those past [`MAX_QUEUED`] are dropped.
+    pub(crate) fn wait_for(&mut self, mut waits: impl Iterator<Item = Queued>) {
+        self.queued = waits.next();
+        self.later = std::array::from_fn(|_| waits.next());
+    }
 }
 
 /// A clip as it was performed on its track: launched at song tick `origin`, played until `to`.
@@ -92,9 +112,10 @@ impl Renderer {
 
     /// Queues `clip` (one of the project's clips, on track `track`), or with `None` a stop, on
     /// lane `track` for the first line `quantize` names from where the song is now, and answers
-    /// that line. A clip launched while it plays, in a mode that does not start it over, plays
-    /// on, and what the lane waited for is called off. `None` when there is no such lane or the
-    /// clip is not on its track.
+    /// that line. It takes the place of everything the lane waited for, and a stop calls it all
+    /// off. A clip launched while it plays and no clip waits, in a mode that does not start it
+    /// over, plays on, and a stop the lane waited for is called off. `None` when there is no such
+    /// lane, or the clip is not on its track.
     pub fn launch(&mut self, track: usize, clip: Option<usize>, mode: LaunchMode, quantize: Quantize) -> Option<f64> {
         if clip.is_some_and(|clip| self.project.clips.get(clip).is_none_or(|c| c.track != track)) {
             return None;
@@ -103,17 +124,33 @@ impl Renderer {
         let lane = self.perform.lanes.get_mut(track)?;
         let plays_on = lane.playing.is_some_and(|play| Some(play.clip) == clip && !mode.restarts());
         // A lane with nothing playing has nothing to stop: a stop only calls off what it waited for.
-        lane.queued = (!plays_on && (clip.is_some() || lane.playing.is_some())).then_some(Queued { clip, mode, at });
+        lane.wait_for((!plays_on && (clip.is_some() || lane.playing.is_some())).then_some(Queued { clip, mode, at }).into_iter());
+        Some(at)
+    }
+
+    /// Launches `clip` as [`Renderer::launch`] does, but in queue mode: when lane `track` already
+    /// waits for clips, quantised, it queues behind them for the line after the last one's, so
+    /// launches play in the order they were made, line after line. `None` as for `launch`, and
+    /// when the lane already waits for [`MAX_QUEUED`] launches.
+    pub fn enqueue(&mut self, track: usize, clip: usize, mode: LaunchMode, quantize: Quantize) -> Option<f64> {
+        let old = *self.perform.lanes.get(track)?;
+        let Some(last) = old.waits().last().filter(|last| last.clip.is_some() && quantize != Quantize::None) else {
+            return self.launch(track, Some(clip), mode, quantize);
+        };
+        if old.waits().count() >= MAX_QUEUED || self.project.clips.get(clip).is_none_or(|c| c.track != track) {
+            return None;
+        }
+        let at = quantize.next(&self.bars, last.at + 1.0);
+        self.perform.lanes.get_mut(track)?.wait_for(old.waits().chain([Queued { clip: Some(clip), mode, at }]));
         Some(at)
     }
 
     /// The pad of a gate clip is let go: the clip stops at once, if lane `track` plays it or waits
-    /// for it. Another clip the lane waits for still starts at its line.
+    /// for it. The other clips the lane waits for still start at their lines.
     pub fn release(&mut self, track: usize, clip: usize) {
         let Some(lane) = self.perform.lanes.get_mut(track) else { return };
-        if lane.queued.is_some_and(|queued| queued.clip == Some(clip)) {
-            lane.queued = None;
-        }
+        let old = *lane;
+        lane.wait_for(old.waits().filter(|queued| queued.clip != Some(clip)));
         if lane.playing.is_some_and(|play| play.clip == clip) {
             // Ended here rather than queued as a stop, which would take the waiting clip's place:
             // cut at the next block's first frame, as a stop on the line would be.
@@ -133,7 +170,7 @@ impl Renderer {
         for track in 0..self.perform.lanes.len() {
             self.end_lane(track, at, None);
             if let Some(lane) = self.perform.lanes.get_mut(track) {
-                lane.queued = None;
+                lane.wait_for(std::iter::empty());
             }
         }
         // A slide from a pad must not bend a song voice after leaving performance mode.
@@ -211,15 +248,22 @@ impl Renderer {
                     self.end_lane(track, end, None);
                 }
             }
-            let Some(queued) = lane.queued else { continue };
-            if queued.at > at {
-                next = Some(next.map_or(queued.at, |next| next.min(queued.at)));
-                continue;
-            }
-            self.end_lane(track, queued.at, Some(frame));
-            if let Some(lane) = self.perform.lanes.get_mut(track) {
-                lane.playing = queued.clip.map(|clip| Play { clip, origin: queued.at, mode: queued.mode });
-                lane.queued = None;
+            // What is due happens in its order, the last of it left playing, so the line answered is a later one.
+            while let Some(lane) = self.perform.lanes.get_mut(track) {
+                let Some(queued) = lane.queued else { break };
+                if queued.at > at {
+                    next = Some(next.map_or(queued.at, |next| next.min(queued.at)));
+                    break;
+                }
+                let old = *lane;
+                lane.wait_for(old.waits().skip(1));
+                if lane.playing.is_some_and(|play| Some(play.clip) == queued.clip && !queued.mode.restarts()) {
+                    continue;
+                }
+                self.end_lane(track, queued.at, Some(frame));
+                if let Some(lane) = self.perform.lanes.get_mut(track) {
+                    lane.playing = queued.clip.map(|clip| Play { clip, origin: queued.at, mode: queued.mode });
+                }
             }
         }
         next
