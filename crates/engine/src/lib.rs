@@ -1050,7 +1050,8 @@ impl Session {
         // Whatever the project came from, it is held to what the commands keep true of it.
         let mut warnings = project.sanitise();
         autoedit::restore_placement_modes(&mut project);
-        self.perform = perform::State::default();
+        // What a switch of arrangement in the script running took of a take stays, should it fail.
+        self.perform = perform::State { held: self.perform.held.take(), ..perform::State::default() };
         self.live.start = 0.0;
         self.with_renderer(|r| {
             r.perform(false, 0.0);

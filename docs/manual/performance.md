@@ -58,8 +58,9 @@ track it played on: one clip for every time round, the last one cut where you st
 in one arrangement is one undo step. Because the performance runs after the end of the song, the take
 lands after it: move it where you want it, or keep the song and the jam side by side. Switching to
 another [arrangement](playlist.md#arrangements) during a take writes what you played so far into the
-arrangement you played it in, as part of the switch's undo step, and the take goes on in the one you
-switched to: what you play there is written, in an undo step of its own, when the take ends or at
+arrangement you played it in, as part of the switch's undo step. The clips that were playing, and
+those waiting to start, stop at the switch, and the take goes on in the one you switched to: launch
+its clips there. What you play there is written, in an undo step of its own, when the take ends or at
 the next switch. Undoing the switch takes back what it wrote.
 
 ## With the keyboard

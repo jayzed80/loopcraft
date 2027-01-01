@@ -526,6 +526,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     s.scripts.bases.push(before.clone());
     // What a switch of arrangement takes of a performance take is kept until the script is over.
     let held = s.perform.held.take();
+    let performing = s.perform.clone();
     let outcome = runner.block(s, &script.lines);
     let split = std::mem::replace(&mut s.perform.held, held);
     s.scripts.depth -= 1;
@@ -563,7 +564,7 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             }
             s.sync();
             // What was played before a switch it rolled back is recorded again with the take.
-            crate::perform::restored(s, split);
+            crate::perform::rolled_back(s, performing, split);
             return Err(failed(s, fault));
         }
     };

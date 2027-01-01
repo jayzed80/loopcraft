@@ -165,6 +165,11 @@ impl Renderer {
         std::mem::replace(&mut self.perform.passes, fresh)
     }
 
+    /// Every lane stops where the song is now, and what each waited for is called off.
+    pub fn stop_lanes_now(&mut self) {
+        self.stop_lanes(self.pos);
+    }
+
     /// Every lane stops at song tick `at`, and what each waited for is called off.
     pub(crate) fn stop_lanes(&mut self, at: f64) {
         for track in 0..self.perform.lanes.len() {
