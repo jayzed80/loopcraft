@@ -4585,6 +4585,13 @@ mod tests {
         rig.click("confirm.cancel");
         let session = &rig.app().session;
         assert!(std::fs::read_to_string(&dotted).unwrap() == "theirs" && session.path.is_none() && session.dirty, "Cancel writes nothing");
+        // A project changed while it asked does not replace the file it asked about.
+        answer(&rig, &dir.join("My Song v1.2"));
+        chord(&mut rig, "ctrl", "S");
+        rig.run("channel.step", json!({"step": 2}));
+        rig.click("confirm.replace");
+        let session = &rig.app().session;
+        assert!(std::fs::read_to_string(&dotted).unwrap() == "theirs" && session.path.is_none() && session.dirty, "{}", rig.app().status);
         // A save the unsaved question asked for is not followed by what waited for it after Cancel.
         let worked = rig.app().session.project.clone();
         rig.click("menu.file");
@@ -4595,6 +4602,18 @@ mod tests {
         rig.click("confirm.cancel");
         let session = &rig.app().session;
         assert!(std::fs::read_to_string(&plain).unwrap() == "theirs" && session.dirty && *session.project == *worked, "nothing went on");
+        // Nor when another save leaves the project clean while it asks.
+        let elsewhere = dir.join("Elsewhere.loopproj");
+        rig.click("menu.file");
+        rig.click("menu.file.new");
+        answer(&rig, &dir.join("Other"));
+        rig.click("confirm.save");
+        rig.run("file.saveAs", json!({"path": elsewhere.to_str().unwrap()}));
+        assert!(rig.has("confirm.replace") && rig.app().session.path.as_deref() == elsewhere.to_str(), "File > New waits: {}", rig.app().status);
+        rig.click("confirm.cancel");
+        assert!(rig.app().session.path.as_deref() == elsewhere.to_str(), "File > New went on after Cancel");
+        rig.run("file.new", json!({}));
+        rig.click("rack.0.step1");
         // Replace writes the project there, and what waited for the save goes on.
         rig.click("menu.file");
         rig.click("menu.file.new");
@@ -4606,6 +4625,14 @@ mod tests {
         // Saving again to the project's own file, named without its extension, asks nothing.
         rig.run("file.open", json!({"path": plain.to_str().unwrap()}));
         rig.click("rack.0.step1");
+        answer(&rig, &dir.join("Other"));
+        rig.click("menu.file");
+        rig.click("menu.file.saveAs");
+        assert!(!rig.has("confirm.replace") && !rig.app().session.dirty, "{}", rig.app().status);
+        // Nor when it was opened by a path spelled otherwise.
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        rig.run("file.open", json!({"path": dir.join("sub").join("..").join("Other.loopproj").to_str().unwrap()}));
+        rig.click("rack.0.step2");
         answer(&rig, &dir.join("Other"));
         rig.click("menu.file");
         rig.click("menu.file.saveAs");

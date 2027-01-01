@@ -420,6 +420,11 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
     if let Some(result) = app.dialogs.take::<StandardPrompt>() {
         let choice = result.ok().map(|answer| answer.choice);
         let (jobs, replace) = (app.pending.jobs.take(), app.pending.replace.take());
+        // A file save asked about ([`save_to`]) that is not made takes what waited for it along.
+        let file_save = replace.as_ref().is_some_and(|(command, ..)| !matches!(*command, "preset.save" | "file.saveAsTemplate"));
+        if file_save && !matches!(choice, Some(PromptChoice::Proceed)) {
+            app.pending.after_save = None;
+        }
         match (choice, jobs, replace) {
             // The command runs once the renders have ended (`jobs::show` sees to it), or now without them.
             (Some(PromptChoice::Proceed), Some(then), _) => app.jobs.after = Some(then),
@@ -433,6 +438,13 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
                 if command == "file.saveAsTemplate" && !std::sync::Arc::ptr_eq(&asked, &app.session.project) =>
             {
                 app.status = "The project changed while you were asked: the template was not saved".into();
+            }
+            // A file is replaced only with the project that was open when the user was asked, too.
+            (Some(PromptChoice::Proceed), None, Some((command, _, asked, _)))
+                if command != "preset.save" && !std::sync::Arc::ptr_eq(&asked, &app.session.project) =>
+            {
+                app.pending.after_save = None;
+                app.status = "The project changed while you were asked: the file was not replaced".into();
             }
             // The file it named went while it asked: it is not made anew, and one spelled otherwise
             // (`Mixing.loopproj` for `Mixing.LOOPPROJ`) is not replaced.
@@ -545,18 +557,20 @@ fn answer_pick(app: &mut LoopcraftApp, ui: &Ui) {
             }
             _ => None,
         };
-        if let Some(path) = path {
-            run_then(app, then, path);
+        match path {
+            Some(path) => run_then(app, then, path),
+            // A save pick that ended without a path saved nothing, whatever left the project clean.
+            None => app.pending.after_save = None,
         }
     }
-    // (A save asked about replacing a file goes on once answered Replace, and not after Cancel.)
+    // What waited for the save stays put while its pick or replace question is open, goes on once
+    // it has left the project clean, and is dropped when it did not.
     let waiting = app.pick.is_some() || app.pending.ask.is_some() || app.pending.replace.is_some();
-    if !app.session.dirty {
-        if let Some((id, params)) = app.pending.after_save.take() {
-            after_saved(app, &id, params);
-        }
-    } else if !waiting {
-        app.pending.after_save = None;
+    if !waiting
+        && let Some((id, params)) = app.pending.after_save.take()
+        && !app.session.dirty
+    {
+        after_saved(app, &id, params);
     }
 }
 
@@ -603,7 +617,9 @@ pub(crate) fn with_extension(path: &Path, extension: &str, also: &[&str]) -> Pat
 /// another name, of a file there is already, and not the open project's own, the user is asked
 /// first; Cancel writes nothing.
 pub(crate) fn save_to(app: &mut LoopcraftApp, command: &'static str, params: Value, picked: &Path, file: &Path) {
-    let own = app.session.path.as_deref().is_some_and(|own| Path::new(own) == file);
+    // The project's own file, however its path was spelled when it was opened ("song.loopproj").
+    let same = |own: &Path| own == file || std::fs::canonicalize(own).ok().zip(std::fs::canonicalize(file).ok()).is_some_and(|(a, b)| a == b);
+    let own = app.session.path.as_deref().is_some_and(|own| same(Path::new(own)));
     if file != picked && file.symlink_metadata().is_ok() && !own {
         let name = file.file_name().unwrap_or(file.as_os_str()).to_string_lossy().into_owned();
         ask_replace(app, command, params, name, None);
