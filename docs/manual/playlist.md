@@ -384,6 +384,7 @@ lane under the ruler for both.
 | To | Do this |
 |---|---|
 | Add a signature change | Right-click the lane, **Add signature change here…**, and type it (`3/4`, `7/8`). It goes to the nearest bar line |
+| Add a signature change at the playhead | Press **Shift+Alt+T** and type it. At the start of the song it changes the project's own signature |
 | Move a signature change | Drag its flag. It moves by whole bars, and stops before the next change |
 | Type another signature for it | Double-click its flag, or right-click it and choose **Change…** |
 | Delete a signature change | Right-click its flag, **Delete** |

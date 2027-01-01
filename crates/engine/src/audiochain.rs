@@ -15,12 +15,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use craft_mcp::roots::{Access, Roots};
 use loopcraft_audio::FxRender;
 use loopcraft_audiofile::{WavFormat, encode_wav};
 use loopcraft_dsp::AudioBuffer;
 use loopcraft_dsp::edit::{self, Edit};
 use serde_json::{Value, json};
 
+use crate::audioedit::fits_file;
 use crate::jobs::{Job, Output, Progress, Stage};
 use crate::{Error, Result};
 
@@ -76,6 +78,7 @@ impl Op {
 /// The editor's markers and gain envelope (frames and decibels), as they were before a step.
 pub(crate) type Marks = (Vec<usize>, Vec<(usize, f32)>);
 
+#[derive(Clone)]
 pub(crate) struct Step {
     pub label: String,
     pub op: Op,
@@ -109,12 +112,14 @@ impl Regions {
 
 /// Once the oldest edit falls out of undo, Revert still needs the original
 /// markers and Apply still needs the changes to the sampler's regions.
+#[derive(Clone)]
 struct Folded {
     markers: Vec<usize>,
     regions: Regions,
 }
 
 /// The edits made to one open sample.
+#[derive(Clone)]
 pub(crate) struct Work {
     /// The channel (by id), the pad and the file the edits are of.
     pub channel: u32,
@@ -129,6 +134,8 @@ pub(crate) struct Work {
     /// Bumped on every change: a render that started on other audio cannot be placed in this one.
     pub version: u64,
     budget: usize,
+    /// [`Editing::most_frames`].
+    pub(crate) most_frames: usize,
 }
 
 fn size(audio: &AudioBuffer) -> usize {
@@ -143,7 +150,18 @@ fn next_version() -> u64 {
 
 impl Work {
     pub fn new(channel: u32, pad: usize, file: String, base: Arc<AudioBuffer>, budget: usize) -> Self {
-        Work { channel, pad, file, base, folded: None, steps: Vec::new(), redo: Vec::new(), version: next_version(), budget }
+        Work {
+            channel,
+            pad,
+            file,
+            base,
+            folded: None,
+            steps: Vec::new(),
+            redo: Vec::new(),
+            version: next_version(),
+            budget,
+            most_frames: loopcraft_audiofile::MAX_FRAMES,
+        }
     }
 
     /// Revert returns to the opened sample, even when undo can no longer reach it.
@@ -178,13 +196,14 @@ impl Work {
 
     /// Runs `op` on the audio as it is and keeps it as the next step (the steps undone are gone).
     /// Returns the new audio and whether it moved audio in time; an error, and nothing changed,
-    /// when it would leave no audio at all.
+    /// when it would leave no audio at all, or more than a file is loaded with again.
     pub fn push(&mut self, label: String, op: Op, marks: Marks) -> Result<(Arc<AudioBuffer>, bool)> {
         let before = self.current();
         let after = op.run(&before);
         if after.frames() == 0 {
             return Err(Error::BadParam("that would leave no audio at all".into()));
         }
+        fits_file(&after, self.most_frames)?;
         let moved = after.frames() != before.frames() || matches!(op, Op::Edit(e, ..) if e.changes_length());
         let after = Arc::new(after);
         self.steps.push(Step { label, op, moved, marks, after: Some(after.clone()) });
@@ -255,16 +274,27 @@ impl Work {
 
 /// The audio editor's working state beside the serde view: the open sample's edits and the clipboard.
 pub struct Editing {
-    pub(crate) work: Option<Work>,
+    /// (Shared, so that what a command found is kept while it runs, for if it fails.)
+    pub(crate) work: Option<Arc<Work>>,
     /// What Cut or Copy took, from whichever sample: Paste puts it into any.
     pub(crate) clipboard: Option<Arc<AudioBuffer>>,
     /// [`BUDGET`], but for tests.
     pub(crate) budget: usize,
+    /// The most frames an edited sample may have: what a file is loaded with, but for tests.
+    pub(crate) most_frames: usize,
+}
+
+/// What tells the edits of the audio editor, not applied yet, from any others.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PendingEdits {
+    /// Of the work they are in: no other has it.
+    pub(crate) version: u64,
+    pub(crate) envelope: Vec<(usize, f32)>,
 }
 
 impl Default for Editing {
     fn default() -> Self {
-        Editing { work: None, clipboard: None, budget: BUDGET }
+        Editing { work: None, clipboard: None, budget: BUDGET, most_frames: loopcraft_audiofile::MAX_FRAMES }
     }
 }
 
@@ -294,6 +324,8 @@ pub(crate) struct BatchJob {
     pub files: Vec<PathBuf>,
     pub out: PathBuf,
     pub edits: Vec<Edit>,
+    /// Those of the command: a file in the folder can be a link to elsewhere.
+    grants: Option<Roots>,
     done: usize,
     written: Vec<String>,
     skipped: Vec<Value>,
@@ -302,13 +334,14 @@ pub(crate) struct BatchJob {
 }
 
 impl BatchJob {
-    pub fn new(files: Vec<PathBuf>, out: PathBuf, edits: Vec<Edit>) -> Self {
-        BatchJob { files, out, edits, done: 0, written: Vec::new(), skipped: Vec::new(), made_out: false, finished: false }
+    pub fn new(files: Vec<PathBuf>, out: PathBuf, edits: Vec<Edit>, grants: Option<Roots>) -> Self {
+        BatchJob { files, out, edits, grants, done: 0, written: Vec::new(), skipped: Vec::new(), made_out: false, finished: false }
     }
 
     /// One file read, edited and written; why not, when it is not.
     fn process(&self, file: &Path) -> std::result::Result<String, String> {
         let ext = file.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+        crate::granted(self.grants.as_ref(), file, Access::Read).map_err(|e| e.to_string())?;
         let bytes = crate::read_file(file).map_err(|e| e.to_string())?;
         let mut audio = loopcraft_audiofile::decode(bytes, ext.as_deref()).map_err(|e| e.to_string())?;
         for e in &self.edits {
@@ -319,7 +352,7 @@ impl BatchJob {
         }
         let stem = file.file_stem().and_then(|s| s.to_str()).filter(|s| !s.is_empty()).unwrap_or("audio");
         let name = |n: usize| self.out.join(if n == 1 { format!("{stem}.wav") } else { format!("{stem} {n}.wav") });
-        let path = (1..=999).map(name).find(|path| !path.exists()).ok_or("no free file name in the output folder")?;
+        let path = (1..=999).map(name).find(|path| crate::recording::is_free(path)).ok_or("no free file name in the output folder")?;
         if let Err(e) = std::fs::write(&path, encode_wav(&audio, WavFormat::Pcm24)) {
             // A full disk leaves no half-written file behind.
             let _ = std::fs::remove_file(&path);

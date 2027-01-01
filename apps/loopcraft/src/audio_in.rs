@@ -40,7 +40,7 @@ enum Msg {
     /// Interleaved frames from the device, while a take runs.
     Data(Vec<f32>),
     /// A take begins into its file, and ends: the file goes back over the sender.
-    Begin(TakeFile),
+    Begin(Box<TakeFile>),
     End(Sender<Option<TakeFile>>),
     Close,
 }
@@ -205,7 +205,7 @@ fn run(tx: Sender<Msg>, rx: &Receiver<Msg>, ready: &Sender<Result<(u16, u32), St
             }
             Msg::Begin(mut file) => {
                 file.begin(channels, rate);
-                take = Some(file);
+                take = Some(*file);
             }
             Msg::End(reply) => drop(reply.send(take.take())),
             Msg::Close => break,
@@ -268,7 +268,7 @@ impl AudioRecorder for CpalIn {
             self.open(None)?;
         }
         let open = self.open.as_ref().ok_or("the audio input could not be opened")?;
-        open.tx.send(Msg::Begin(file)).map_err(|_| "the audio input stopped unexpectedly".to_string())?;
+        open.tx.send(Msg::Begin(Box::new(file))).map_err(|_| "the audio input stopped unexpectedly".to_string())?;
         // Each take is heard afresh.
         open.shared.peak.store(0, Ordering::Relaxed);
         self.clock.begin(self.clock.now());

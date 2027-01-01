@@ -209,7 +209,28 @@ fn check_finds_what_would_go_wrong_and_runs_nothing() {
     assert_eq!(errors[1], "line 2: transport.tempo: no variable $later is set before this line");
     assert!(errors[2].as_str().unwrap().starts_with("line 5: transport.tempo: ${i}"));
     assert!(bad["warnings"][0].as_str().unwrap().starts_with("line 4: channel.step takes no 'stp' (it takes channel?, pattern?, step"), "{bad}");
+    for (script, why) in [
+        ("stop if $missing == 1", "no variable $missing is set before this line"),
+        ("stop if $i == 1", "${i} counts the turns of a repeat"),
+        ("repeat 2 {\n  stop if $missing/${i} == 2\n}", "no variable $missing is set before this line"),
+        ("$step1 = 7\nstop if $step${missing} == 7", "no variable $missing is set before this line"),
+    ] {
+        let checked = check(&mut s, script);
+        let errs = checked["errors"].as_array().unwrap();
+        assert_eq!(checked["ok"], false, "{script}: {checked}");
+        assert!(errs.iter().any(|e| e.as_str().is_some_and(|e| e.contains(why))), "{script}: {checked}");
+    }
+    for script in [
+        "repeat 2 {\n  stop if $i == 1\n}",
+        "$x = 1\nstop if $x == 1",
+        "$steps = [1, 2]\nrepeat ${steps} {\n  stop if $steps/${i} == 2\n}",
+        "$n = 1\n$step1 = 7\nstop if $step${n} == 7",
+    ] {
+        assert_eq!(check(&mut s, script), json!({"ok": true, "errors": [], "warnings": []}), "{script}");
+    }
     assert!(Arc::ptr_eq(&project, &s.project) && s.scripts().entries().is_empty());
+    let dynamic = run(&mut Session::default(), "$n = 1\n$step1 = 7\nstop if $step${n} == 7");
+    assert_eq!(dynamic["stopped"], true);
     assert!(matches!(s.execute("script.check", &json!({})), Err(Error::BadParam(_))));
 }
 
@@ -278,6 +299,34 @@ fn typed_lines_keep_their_history_variables_and_draft() {
     command(&mut s, "script.save", json!({"name": "typed"}));
     assert_eq!(command(&mut s, "script.run", json!({"name": "typed"}))["commands"], 1);
     assert!(s.execute("script.save", &json!({"name": "empty", "text": " "})).is_err());
+}
+
+#[test]
+fn typed_scripts_roll_back_variables_on_failure_and_clear_loop_index() {
+    let mut s = Session::default();
+    let typed = |s: &mut Session, text: &str| s.execute("script.run", &json!({"text": text, "typed": true}));
+    for script in ["repeat 3 {\n  stop if $i == 1\n}", "repeat 2 {\n  repeat 3 {\n    stop if $i == 1\n  }\n}"] {
+        typed(&mut s, script).unwrap();
+        let err = typed(&mut s, "transport.tempo {\"bpm\": ${i}}").unwrap_err().to_string();
+        assert!(err.contains("${i} counts the turns of a repeat"), "{script}: {err}");
+    }
+
+    typed(&mut s, "$x = 120").unwrap();
+    assert!(typed(&mut s, "$x = 140\n$y = 1\nchannel.select {\"channel\": 99}").is_err());
+    typed(&mut s, "transport.tempo {\"bpm\": ${x}}").unwrap();
+    assert_eq!(s.project.tempo, 120.0);
+    let err = typed(&mut s, "transport.tempo {\"bpm\": ${y}}").unwrap_err().to_string();
+    assert!(err.contains("no variable $y is set"), "{err}");
+
+    assert!(typed(&mut s, "repeat 2 {\n  $z = 1\n  channel.select {\"channel\": 99}\n}").is_err());
+    let err = typed(&mut s, "transport.tempo {\"bpm\": ${i}}").unwrap_err().to_string();
+    assert!(err.contains("${i} counts the turns of a repeat"), "{err}");
+    let err = typed(&mut s, "transport.tempo {\"bpm\": ${z}}").unwrap_err().to_string();
+    assert!(err.contains("no variable $z is set"), "{err}");
+
+    typed(&mut s, "transport.tempo {\"bpm\": 128}").unwrap();
+    let nested = typed(&mut s, r#"script.run {"text": "stop if $result == null\ntransport.tempo {\"bpm\": 140}", "typed": true}"#).unwrap();
+    assert_eq!((s.project.tempo, &nested["result"]["stopped"]), (128.0, &json!(true)));
 }
 
 /// The fenced `loopscript` blocks of a manual page.

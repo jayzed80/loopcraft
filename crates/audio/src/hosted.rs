@@ -11,6 +11,7 @@
 //! state, say) sits out that block.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use loopcraft_project::{Format, Hosted as Entry, Project};
@@ -225,6 +226,10 @@ pub trait Loader: Send + Sync {
     /// A copy of `entry`, running at `sample_rate` in blocks of at most `max_block` frames, its
     /// state set to `state` (its defaults for none).
     fn load(&self, entry: &Entry, state: &[u8], sample_rate: f32, max_block: usize) -> Result<Box<dyn Plugin>, String>;
+    /// The file whose code [`Loader::load`] runs for `entry`: of a bundle (a folder), one inside it.
+    fn file(&self, entry: &Entry) -> PathBuf {
+        PathBuf::from(&entry.path)
+    }
 }
 
 static LOADER: OnceLock<Box<dyn Loader>> = OnceLock::new();
@@ -245,6 +250,11 @@ pub fn set_live(hosts: &Arc<Hosts>) -> Option<Arc<Hosts>> {
 /// Sets what loads installed plugins, once for the process; `false` when one was set before.
 pub fn set_loader(loader: Box<dyn Loader>) -> bool {
     LOADER.set(loader).is_ok()
+}
+
+/// The file whose code is loaded for `entry` ([`Loader::file`]).
+pub fn file_of(entry: &Entry) -> PathBuf {
+    LOADER.get().map_or_else(|| PathBuf::from(&entry.path), |loader| loader.file(entry))
 }
 
 /// The longest block the render asks of a plugin: the real-time callback's blocks are cut to it.
@@ -321,8 +331,12 @@ impl Hosts {
     /// new rate) or else in the state the project keeps. Never call it from the audio callback.
     pub fn build(project: &Project, rate: f32, old: &Hosts) -> Hosts {
         let mut hosts = Hosts { rate, ..Hosts::default() };
-        for entry in project.hosted() {
+        for (plugin, entry) in project.plugins().filter_map(|plugin| Some((plugin, plugin.hosted.as_deref()?))) {
             let identity = Identity::of(entry);
+            if plugin.kept_out.contains(&entry.path) {
+                hosts.failed.insert(entry.uid, (identity, loopcraft_project::LEFT_OUT.to_string()));
+                continue;
+            }
             let kept = old.live.get(&entry.uid).filter(|(was, _)| *was == identity);
             if let Some((_, shared)) = kept.filter(|_| old.rate == rate) {
                 hosts.live.insert(entry.uid, (identity, shared.clone()));

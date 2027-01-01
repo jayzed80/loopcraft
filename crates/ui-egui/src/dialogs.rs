@@ -5,6 +5,7 @@
 //! they gave, the file pick to send and the pick answered. Each result is taken once from the host and
 //! each pick answer once from the file service, so a second pass in the same frame applies nothing again.
 
+use std::io::Write as _;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -21,8 +22,10 @@ use craft::ui::runtime::windows::{WindowAction, WindowHost};
 use craft::ui::sections::{DialogRole, FooterButton};
 use craft::ui::shell::embed::CloseDecision;
 use craft::ui::text::TextField;
+use craft_mcp::roots::Roots;
 use egui::{Context, Ui};
-use loopcraft_engine::{CHANNEL_STATE_EXTENSION, LINKS, MIXER_STATE_EXTENSION, PROJECT_EXTENSION};
+use loopcraft_engine::bounce::template_file_taken;
+use loopcraft_engine::{CHANNEL_STATE_EXTENSION, LINKS, MIXER_STATE_EXTENSION, PROJECT_EXTENSION, PendingEdits};
 use serde_json::{Value, json};
 
 use crate::{LoopcraftApp, export};
@@ -114,9 +117,9 @@ impl FileDialog {
 pub(crate) enum Then {
     /// Sets `params["path"]` and runs the command again through `invoke_with`, so the dirty guard
     /// and the commands that ask more (`file.importMidi`) run as for a path given at once. The
-    /// `bool` is `confirmed`: the guard (jobs, unsaved work) was passed before the pick, so the
-    /// run is not asked twice.
-    Run(&'static str, Value, bool),
+    /// work is what the user let go or saved before the pick, if that was asked: it is not
+    /// asked about twice, and any other is.
+    Run(&'static str, Value, Option<Work>),
     /// Sets the named field of the parameters (a command that names its file otherwise than
     /// `path`: `mixer.effect`'s `sample`) to the picked file and runs the command.
     Set(&'static str, Value, &'static str),
@@ -128,36 +131,86 @@ pub(crate) enum Then {
     SoundFont(Value),
 }
 
+/// What waits for an answer, a pick or renders, and the grants in force when it was asked for: it
+/// can run long after the input that asked is done with.
+pub(crate) struct Waiting<T = (String, Value)> {
+    pub(crate) then: T,
+    grants: Option<Roots>,
+}
+
+impl<T> Waiting<T> {
+    pub(crate) fn new(app: &LoopcraftApp, then: T) -> Self {
+        Waiting { then, grants: app.session.grants().cloned() }
+    }
+
+    /// What was asked for under `grants`, by a command that left it to the app.
+    pub(crate) fn asked_under(grants: Option<Roots>, then: T) -> Self {
+        Waiting { then, grants }
+    }
+
+    /// Runs it with `run`, held as it was asked for.
+    pub(crate) fn run(self, app: &mut LoopcraftApp, run: impl FnOnce(&mut LoopcraftApp, T)) {
+        let in_force = app.session.grants().cloned();
+        app.session.hold_to(self.grants);
+        run(app, self.then);
+        app.session.hold_to(in_force);
+    }
+
+    /// It is answered now: where the user asked, it is held as that answer is. What an agent asked for
+    /// is not for another one, with other grants, to answer: it is let go.
+    fn answered(self, app: &mut LoopcraftApp) -> Option<Self> {
+        let answering = app.session.grants().cloned();
+        if self.grants.is_some() && answering.is_some() && self.grants != answering {
+            app.status = "Another agent, with other file grants, asked for this: nothing was done".into();
+            return None;
+        }
+        Some(Waiting { grants: self.grants.or(answering), ..self })
+    }
+}
+
+/// The work there was at one moment ([`LoopcraftApp::work`]): equal as long as nothing was done since.
+#[derive(Clone, Default, PartialEq)]
+pub(crate) struct Work {
+    pub(crate) revision: u64,
+    pub(crate) edits: Option<PendingEdits>,
+}
+
 /// What the open dialogs go on to run, and the chosen exit. The dialogs themselves are on
 /// `app.dialogs`; one of each kind is open at a time, so each holds one continuation.
 #[derive(Default)]
 pub(crate) struct Pending {
     /// The command (with its parameters) that unsaved work stands in the way of.
-    unsaved: Option<(String, Value)>,
+    unsaved: Option<Waiting>,
+    /// The work that question is about.
+    asked_at: Work,
+    /// The last one plugins alone changed since the user let the rest go.
+    pub(crate) plugins_asked_at: Option<Work>,
     /// The command that waits for Save to leave the project clean: a save that asks for its path
     /// finishes in a later pass.
-    after_save: Option<(String, Value)>,
+    after_save: Option<Waiting>,
     /// The command that closes the project renders still run for.
-    jobs: Option<(String, Value)>,
+    jobs: Option<Waiting>,
     /// The save (`preset.save` or `file.saveAsTemplate`) and its parameters while the user is asked
     /// whether to replace their preset or template of that name, with the project open then and,
     /// for a template, the file asked about, extension and all.
-    replace: Option<(&'static str, Value, std::sync::Arc<loopcraft_project::Project>, Option<String>)>,
+    replace: Option<Waiting<(&'static str, Value, std::sync::Arc<loopcraft_project::Project>, Option<String>)>>,
     /// The command the open prompt runs with the typed `name`.
-    prompt: Option<(&'static str, Value)>,
+    prompt: Option<Waiting<(&'static str, Value)>>,
     /// The pick asked for since the last pass, sent through the frame's host by [`show`].
-    ask: Option<(FileDialog, Then)>,
+    ask: Option<(FileDialog, Waiting<Then>)>,
     /// The user already answered the unsaved-changes question for the next command.
     confirmed: bool,
     /// File ▸ Exit ran: the window closes at the end of this root pass.
     exit: bool,
     /// The close the app sent itself, which the close guard lets through.
-    leaving: bool,
+    pub(crate) leaving: bool,
+    /// The unsaved work the user let go by that exit (`work_let_go`).
+    let_go: Option<Work>,
 }
 
 /// An import behind a question must still be the one shown in its dialog.
 pub(crate) fn check_midi_import(app: &mut LoopcraftApp, shown: Option<&Value>) {
-    let stale = |(id, params): &(String, Value)| id == "file.importMidi" && Some(params) != shown;
+    let stale = |waiting: &Waiting| waiting.then.0 == "file.importMidi" && Some(&waiting.then.1) != shown;
     let mut close = false;
     for pending in [&mut app.pending.jobs, &mut app.pending.unsaved] {
         if pending.take_if(|p| stale(p)).is_some() {
@@ -177,27 +230,36 @@ impl Pending {
         std::mem::take(&mut self.confirmed)
     }
 
-    /// File ▸ Exit ran: the window closes at the end of the pass.
-    pub(crate) fn request_exit(&mut self) {
-        self.exit = true;
+    /// File ▸ Exit ran: the window closes at the end of the pass. `let_go`: the work the user
+    /// answered Don't Save for, if that was asked.
+    pub(crate) fn request_exit(&mut self, let_go: Option<Work>) {
+        (self.exit, self.let_go) = (true, let_go);
     }
 
     /// Asks for a file for `dialog`; the next root pass sends the request, and a pick asked for
     /// before then replaces this one.
-    pub(crate) fn ask_file(&mut self, dialog: FileDialog, then: Then) {
+    pub(crate) fn ask_file(&mut self, dialog: FileDialog, then: Waiting<Then>) {
         self.ask = Some((dialog, then));
     }
+}
+
+/// Opens the question `dialog`. The one of its kind that it replaces is cancelled, which is no answer
+/// to this one.
+fn open_question<D: StackDialog>(app: &mut LoopcraftApp, dialog: D) {
+    app.dialogs.open(dialog);
+    let _replaced = app.dialogs.take::<D>();
 }
 
 /// Opens the one-line prompt; OK runs `command` with `params` plus the typed `name`.
 pub(crate) fn ask(app: &mut LoopcraftApp, title: &str, text: &str, command: &'static str, params: Value) {
     // The same question twice (a node's double click is two activations, each of which asks) is one prompt: the
     // second would replace the first's typed text.
-    if app.dialogs.get_mut::<AskDialog>().is_some() && app.pending.prompt.as_ref().is_some_and(|(asked, with)| *asked == command && *with == params) {
+    let same = |asked: &Waiting<_>| asked.then == (command, params.clone()) && asked.grants.as_ref() == app.session.grants();
+    if app.pending.prompt.as_ref().is_some_and(same) && app.dialogs.get_mut::<AskDialog>().is_some() {
         return;
     }
-    app.dialogs.open(AskDialog { title: title.to_owned(), text: text.to_owned(), select: true });
-    app.pending.prompt = Some((command, params));
+    open_question(app, AskDialog { title: title.to_owned(), text: text.to_owned(), select: true });
+    app.pending.prompt = Some(Waiting::new(app, (command, params)));
 }
 
 /// Asks about the renders still running before `id` closes their project.
@@ -211,8 +273,8 @@ pub(crate) fn ask_jobs(app: &mut LoopcraftApp, id: &str, params: Value) {
         .answer_key(PromptChoice::Proceed, "wait")
         .answer_key(PromptChoice::Alternate, "canceljob")
         .answer_key(PromptChoice::Cancel, "keepworking");
-    app.dialogs.open(prompt);
-    (app.pending.jobs, app.pending.replace) = (Some((id.to_owned(), params)), None);
+    open_question(app, prompt);
+    (app.pending.jobs, app.pending.replace) = (Some(Waiting::new(app, (id.to_owned(), params))), None);
 }
 
 /// Asks about unsaved work before `id` throws it away: Save, Don't Save or Cancel.
@@ -220,15 +282,15 @@ pub(crate) fn ask_unsaved(app: &mut LoopcraftApp, id: &str, params: Value) {
     let scope = if id == "file.exit" { CloseScope::Quit } else { CloseScope::Close };
     let name = project_name(app);
     let question = UnsavedChangesDialog::new(scope, name).message("This project has changes that are not saved.").automation_key("confirm");
-    app.dialogs.open(HostedUnsavedChangesDialog::new(question));
-    app.pending.unsaved = Some((id.to_owned(), params));
+    open_question(app, HostedUnsavedChangesDialog::new(question));
+    (app.pending.unsaved, app.pending.asked_at) = (Some(Waiting::new(app, (id.to_owned(), params))), app.work());
 }
 
-/// Offers the work a session that ended badly left behind.
+/// Offers the work left behind by a session that crashed or was closed without asking.
 pub(crate) fn offer_recovery(app: &mut LoopcraftApp) {
     let Some((project, age)) = app.session.offer_recovery() else { return };
     let name = if project.title.trim().is_empty() { "Untitled project".to_owned() } else { project.title.clone() };
-    let document = RecoveredDocument::new("recovery", name, age).note("LoopCraft did not close cleanly last time. The work that was not saved has been kept.");
+    let document = RecoveredDocument::new("recovery", name, age).note("LoopCraft closed last time with work that was not saved. That work has been kept.");
     app.dialogs.open(RecoveryDialog::new(document));
 }
 
@@ -236,7 +298,8 @@ pub(crate) fn offer_recovery(app: &mut LoopcraftApp) {
 pub(crate) fn autosave(app: &mut LoopcraftApp, ctx: &Context) {
     let every = app.settings.autosave_secs;
     let now = ctx.input(|i| i.time);
-    if now - app.last_autosave >= every {
+    // Not in the frame between the answer and the close: `settle_recovery` sees to the copy then.
+    if now - app.last_autosave >= every && !app.pending.leaving {
         app.last_autosave = now;
         if let Err(e) = app.session.autosave() {
             app.status = e.to_string();
@@ -247,13 +310,68 @@ pub(crate) fn autosave(app: &mut LoopcraftApp, ctx: &Context) {
     }
 }
 
+/// Whether the user agreed to leave with the project as it is now. A quit by macOS (⌘Q, the Dock,
+/// logging out) reaches `on_exit` without asking.
+fn work_let_go(app: &LoopcraftApp) -> bool {
+    app.pending.let_go == Some(app.work())
+}
+
+/// Ends a running take at exit, and says on the terminal what the hint bar can't any more: why it
+/// could not be kept in full, and where it is.
+pub(crate) fn end_last_take(app: &mut LoopcraftApp) {
+    let taking = app.take.is_some();
+    app.end_take();
+    if taking && !app.status.is_empty() {
+        tell_terminal(&app.status);
+    }
+}
+
+/// The recovery copy at exit: kept for the next start, with the last changes to the project, while
+/// there is unsaved work the user did not let go, else removed.
+pub(crate) fn settle_recovery(app: &mut LoopcraftApp) {
+    // First all that is not in the project yet, so that what came after the answer shows. After an
+    // answer, what goes on by itself is no work to keep: the end of a take with nothing played that
+    // waits for it, and a plugin that changes without the user.
+    let asked = work_let_go(app);
+    let plugins_move = app.transport.playing || app.pending.plugins_asked_at.is_some();
+    app.finish_work_under_way();
+    if !asked {
+        app.end_note_take();
+    }
+    let unkept = if asked && plugins_move { Vec::new() } else { app.session.take_in_plugin_edits() };
+    if work_let_go(app) || !app.has_unsaved_work() {
+        app.session.clear_autosave();
+    } else {
+        keep_unsaved_work(app);
+    }
+    if !work_let_go(app) {
+        unkept.iter().for_each(|warning| tell_terminal(warning));
+    }
+}
+
+/// Writes the recovery copy, with the audio editor's edits applied: the editor goes with the window.
+fn keep_unsaved_work(app: &mut LoopcraftApp) {
+    let edits = if app.session.editor_pending() { app.session.keep_editor_edits() } else { Ok(()) };
+    // Without a new copy, an earlier timed one stays.
+    let copy = app.session.autosave().map(|_| ());
+    for e in [edits, copy].into_iter().filter_map(Result::err) {
+        tell_terminal(&format!("the unsaved work could not be kept in full: {e}"));
+    }
+}
+
+/// Says `message` on the terminal, now that the window is gone. One that takes nothing (a closed
+/// pipe) must not end the exit, as it would with `eprintln!`.
+fn tell_terminal(message: &str) {
+    let _ = writeln!(std::io::stderr().lock(), "loopcraft: {message}");
+}
+
 /// Runs once per root pass: the update flow, the dialogs, then their answers and the
 /// continuations, the pick to send and the pick answered, and last the chosen exit.
 pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         app.updates.tick(ui.ctx());
-        let can_start = !app.session.dirty && !app.session.jobs.busy() && !app.transport.playing;
+        let can_start = !app.has_unsaved_work() && !app.session.jobs.busy() && !app.transport.playing;
         match app.updates.run(&mut app.dialogs, can_start) {
             craft::update::updater::Action::Close => close_window(app, ui.ctx()),
             craft::update::updater::Action::OpenUrl(url) => request_open(ui.ctx(), OpenRequest::url(url, true)),
@@ -283,10 +401,9 @@ pub(crate) fn close_requested(app: &mut LoopcraftApp) -> CloseDecision {
         return CloseDecision::Close;
     }
     if !app.session.jobs.busy() {
-        // What a take has captured is in the project, and so unsaved work, only once it ends.
-        app.end_take();
+        app.take_in_work();
     }
-    if app.session.dirty || app.session.jobs.busy() {
+    if app.has_unsaved_work() || app.session.jobs.busy() {
         app.invoke("file.exit");
         return CloseDecision::Hold;
     }
@@ -377,41 +494,23 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
     }
     if let Some(result) = app.dialogs.take::<AskDialog>() {
         let prompt = app.pending.prompt.take();
-        if let (Some(text), Some((command, mut params))) = (result.ok(), prompt) {
-            set_param(&mut params, "name", json!(text.trim()));
-            // Saving over a preset or a template of one's own is asked about first.
-            let replaces = match command {
-                "preset.save" => replaces_preset(app, &params).then(|| (params["name"].as_str().unwrap_or_default().to_owned(), None)),
-                "file.saveAsTemplate" => params["name"]
-                    .as_str()
-                    .filter(|name| !name.is_empty())
-                    .and_then(loopcraft_engine::bounce::template_file_taken)
-                    .map(|file| (file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned(), Some(file))),
-                _ => None,
-            };
-            match replaces {
-                Some((shown, file)) => ask_replace(app, command, params, shown, file),
-                None => drop(app.exec(command, params)),
-            }
+        if let (Some(text), Some(waiting)) = (result.ok(), prompt.and_then(|waiting| waiting.answered(app))) {
+            waiting.run(app, |app, (command, params)| name_given(app, command, params, &text));
         }
     }
     if let Some(result) = app.dialogs.take::<HostedUnsavedChangesDialog>() {
         let then = app.pending.unsaved.take();
         match (result.ok().map(|answer| answer.answer), then) {
-            (Some(CloseAnswer::Save), Some((id, params))) => {
-                // What the save says, and only that, is in the hint bar once it has run.
-                app.status.clear();
-                app.invoke("file.save");
-                // A save that asks for its path goes on once the pick has saved; a failed save stays put.
-                if app.session.dirty {
-                    app.pending.after_save = Some((id, params));
-                } else {
-                    after_saved(app, &id, params);
+            (Some(CloseAnswer::Save), Some(waiting)) => {
+                if let Some(waiting) = waiting.answered(app) {
+                    save_first(app, waiting);
                 }
             }
-            (Some(CloseAnswer::DontSave), Some((id, params))) => {
-                app.pending.confirmed = true;
-                app.invoke_with(&id, params);
+            (Some(CloseAnswer::DontSave), Some(waiting)) => {
+                let asked_at = std::mem::take(&mut app.pending.asked_at);
+                if let Some(waiting) = waiting.answered(app) {
+                    waiting.run(app, |app, (id, params)| go_on(app, &id, params, &asked_at));
+                }
             }
             _ => {}
         }
@@ -421,41 +520,75 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
         let (jobs, replace) = (app.pending.jobs.take(), app.pending.replace.take());
         match (choice, jobs, replace) {
             // The command runs once the renders have ended (`jobs::show` sees to it), or now without them.
-            (Some(PromptChoice::Proceed), Some(then), _) => app.jobs.after = Some(then),
-            (Some(PromptChoice::Alternate), Some((id, params)), _) => {
-                let _ = app.session.cancel_jobs(None);
-                app.invoke_with(&id, params);
+            (Some(PromptChoice::Proceed), Some(waiting), _) => {
+                if let Some(waiting) = waiting.answered(app) {
+                    app.jobs.after = Some(waiting);
+                }
+            }
+            (Some(PromptChoice::Alternate), Some(waiting), _) => {
+                if let Some(waiting) = waiting.answered(app) {
+                    let _ = app.session.cancel_jobs(None);
+                    waiting.run(app, |app, (id, params)| app.invoke_with(&id, params));
+                }
             }
             // A template is replaced only when the command is told to, and only with the project
             // that was open when the user was asked; a preset's save replaces as it is.
-            (Some(PromptChoice::Proceed), None, Some((command, _, asked, _)))
+            (Some(PromptChoice::Proceed), None, Some(Waiting { then: (command, _, asked, _), .. }))
                 if command == "file.saveAsTemplate" && !std::sync::Arc::ptr_eq(&asked, &app.session.project) =>
             {
                 app.status = "The project changed while you were asked: the template was not saved".into();
             }
             // The file it named went while it asked: it is not made anew, and one spelled otherwise
             // (`Mixing.loopproj` for `Mixing.LOOPPROJ`) is not replaced.
-            (Some(PromptChoice::Proceed), None, Some((command, params, _, file)))
-                if command == "file.saveAsTemplate" && params["name"].as_str().map(loopcraft_engine::bounce::template_file_taken).as_ref() != Some(&file) =>
+            (Some(PromptChoice::Proceed), None, Some(Waiting { then: (command, ref params, _, ref file), .. }))
+                if command == "file.saveAsTemplate"
+                    && params["name"].as_str().is_some_and(|name| template_file_taken(name, app.session.grants()).is_ok_and(|now| now != *file)) =>
             {
                 app.status = "The template you were asked about is gone: the template was not saved".into();
             }
-            (Some(PromptChoice::Proceed), None, Some((command, mut params, _, _))) => {
-                if command == "file.saveAsTemplate" {
-                    set_param(&mut params, "replace", json!(true));
+            (Some(PromptChoice::Proceed), None, Some(waiting)) => {
+                if let Some(waiting) = waiting.answered(app) {
+                    waiting.run(app, |app, (command, mut params, _, _)| {
+                        if command == "file.saveAsTemplate" {
+                            set_param(&mut params, "replace", json!(true));
+                        }
+                        drop(app.exec(command, params));
+                    });
                 }
-                drop(app.exec(command, params));
             }
             _ => {}
         }
     }
     if let Some(result) = app.dialogs.take::<RecoveryDialog>() {
-        match result.ok().map(|choice| choice.answer) {
-            Some(RecoveryAnswer::Recover) => drop(app.exec("file.recover", json!({}))),
-            Some(RecoveryAnswer::Discard) => drop(app.exec("file.discardRecovery", json!({}))),
+        let command = match result.ok().map(|choice| choice.answer) {
+            Some(RecoveryAnswer::Recover) => "file.recover",
+            Some(RecoveryAnswer::Discard) => "file.discardRecovery",
             // Dismissed: the copy stays, and is offered again at the next start.
-            _ => {}
+            _ => return,
+        };
+        // An answer that is not the agent's to give leaves the question to the user.
+        if app.exec(command, json!({})).is_none() {
+            offer_recovery(app);
         }
+    }
+}
+
+/// Runs `command` with `params` and the name the prompt was answered with.
+fn name_given(app: &mut LoopcraftApp, command: &'static str, mut params: Value, text: &str) {
+    set_param(&mut params, "name", json!(text.trim()));
+    // Saving over a preset or a template of one's own is asked about first.
+    let replaces = match command {
+        "preset.save" => replaces_preset(app, &params).then(|| (params["name"].as_str().unwrap_or_default().to_owned(), None)),
+        "file.saveAsTemplate" => params["name"]
+            .as_str()
+            .filter(|name| !name.is_empty())
+            .and_then(|name| template_file_taken(name, app.session.grants()).ok().flatten())
+            .map(|file| (file.rsplit_once('.').map_or(file.as_str(), |(stem, _)| stem).to_owned(), Some(file))),
+        _ => None,
+    };
+    match replaces {
+        Some((shown, file)) => ask_replace(app, command, params, shown, file),
+        None => drop(app.exec(command, params)),
     }
 }
 
@@ -476,8 +609,8 @@ fn ask_replace(app: &mut LoopcraftApp, command: &'static str, mut params: Value,
         .automation_key("confirm")
         .answer_key(PromptChoice::Proceed, "replace")
         .answer_key(PromptChoice::Cancel, "cancel");
-    app.dialogs.open(prompt);
-    (app.pending.replace, app.pending.jobs) = (Some((command, params, app.session.project.clone(), file)), None);
+    open_question(app, prompt);
+    (app.pending.replace, app.pending.jobs) = (Some(Waiting::new(app, (command, params, app.session.project.clone(), file))), None);
 }
 
 /// Whether `preset.save` with these parameters would replace a preset the user has.
@@ -489,7 +622,7 @@ fn replaces_preset(app: &LoopcraftApp, p: &Value) -> bool {
     } else {
         project.channels.get(at("channel", session.channel)).map(|channel| &channel.plugin)
     };
-    plugin.zip(p["name"].as_str()).is_some_and(|(plugin, name)| loopcraft_engine::userpresets::find(plugin.kind, name).is_some())
+    plugin.zip(p["name"].as_str()).is_some_and(|(plugin, name)| loopcraft_engine::userpresets::find(plugin.kind, name, session.grants()).is_some())
 }
 
 /// Sets `params[key]`, making `params` an object first when it is none.
@@ -526,7 +659,7 @@ fn answer_pick(app: &mut LoopcraftApp, ui: &Ui) {
         _ => None,
     };
     if let Some(picked) = answered
-        && let Some((_, then)) = app.pick.take()
+        && let Some((_, waiting)) = app.pick.take()
     {
         let path = match picked {
             Picked::Paths(paths) => paths.into_iter().next(),
@@ -542,16 +675,34 @@ fn answer_pick(app: &mut LoopcraftApp, ui: &Ui) {
             _ => None,
         };
         if let Some(path) = path {
-            run_then(app, then, path);
+            waiting.run(app, |app, then| run_then(app, then, path));
         }
     }
     let waiting = app.pick.is_some() || app.pending.ask.is_some();
     if !app.session.dirty {
-        if let Some((id, params)) = app.pending.after_save.take() {
-            after_saved(app, &id, params);
+        if let Some(waiting) = app.pending.after_save.take() {
+            waiting.run(app, after_saved);
         }
     } else if !waiting {
         app.pending.after_save = None;
+    }
+}
+
+/// Applies the audio editor's edits and saves, then goes on to `waiting`. Where either fails, the project stays
+/// open with the reason in the hint bar.
+fn save_first(app: &mut LoopcraftApp, waiting: Waiting) {
+    // What the save says, and only that, is in the hint bar once it has run.
+    app.status.clear();
+    app.pending.plugins_asked_at = None;
+    if app.exec("audio.commit", json!({})).is_none() {
+        return;
+    }
+    app.invoke("file.save");
+    // A save that asks for its path goes on once the pick has saved.
+    if app.session.dirty {
+        app.pending.after_save = Some(waiting);
+    } else {
+        waiting.run(app, after_saved);
     }
 }
 
@@ -559,23 +710,56 @@ fn answer_pick(app: &mut LoopcraftApp, ui: &Ui) {
 /// the project clean; but not where the save warned (a plugin whose current settings it could not
 /// keep): the warning stays in the hint bar and the project stays open, so that it is read before
 /// what it warns about is gone. The command run again goes on, with nothing unsaved to ask about.
-fn after_saved(app: &mut LoopcraftApp, id: &str, params: Value) {
+/// A plugin's state that moves on right after the save is no reason to ask again; a take that began
+/// while the question or the pick was up is.
+fn after_saved(app: &mut LoopcraftApp, (id, params): (String, Value)) {
     if app.status.is_empty() {
-        app.invoke_with(id, params);
+        app.finish_work_under_way();
+        app.pending.confirmed = !app.has_unsaved_work();
+        app.invoke_with(&id, params);
     } else {
         app.status = format!("{} (saved; the project stays open so this can be read: choose the command again to go on)", app.status);
     }
+}
+
+/// Runs `id`, for which the user let the work up to `let_go` go: work done since is asked about in
+/// its turn.
+fn go_on(app: &mut LoopcraftApp, id: &str, params: Value, let_go: &Work) {
+    let still = is_still_let_go(app, let_go);
+    if !still && app.has_unsaved_work() {
+        ask_unsaved(app, id, params);
+    } else {
+        // `invoke_with` takes this word once, for this call only.
+        app.pending.confirmed = still;
+        app.invoke_with(id, params);
+    }
+}
+
+/// Whether the project is still at `let_go`, with the work done since taken in. What plugins
+/// changed is asked about only once more: one that automation moves, or whose settings never read
+/// the same, would bring the question up for ever.
+fn is_still_let_go(app: &mut LoopcraftApp, let_go: &Work) -> bool {
+    app.finish_work_under_way();
+    let without_plugins = app.work();
+    app.session.take_in_plugin_edits();
+    let work = app.work();
+    if work == without_plugins {
+        return without_plugins == *let_go;
+    }
+    let asked_at = app.pending.plugins_asked_at.replace(work);
+    without_plugins == *let_go && asked_at.as_ref() == Some(let_go)
 }
 
 /// Runs what waited for `path`.
 fn run_then(app: &mut LoopcraftApp, then: Then, path: PathBuf) {
     let text = path.to_string_lossy().into_owned();
     match then {
-        Then::Run(id, mut params, confirmed) => {
+        Then::Run(id, mut params, let_go) => {
             set_param(&mut params, "path", json!(text));
-            // `invoke_with` takes this word once, for this call only.
-            app.pending.confirmed = confirmed;
-            app.invoke_with(id, params);
+            match let_go {
+                Some(work) => go_on(app, id, params, &work),
+                None => app.invoke_with(id, params),
+            }
         }
         Then::Set(id, mut params, field) => {
             set_param(&mut params, field, json!(text));

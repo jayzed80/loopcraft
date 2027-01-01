@@ -44,6 +44,10 @@ pub const COMMANDS: &[Command] = &[
     cmd("pianoRoll.moveDown", "Move notes down", "", "Alt+Down", at!(", semitones? (default 1)"), |s, p| nudge(s, p, 0, -1)),
     cmd("pianoRoll.lengthen", "Lengthen notes", "", "Equals", at!(", grid? (ticks, default a step)"), |s, p| stretch(s, p, 1)),
     cmd("pianoRoll.shorten", "Shorten notes", "", "Minus", at!(", grid? (ticks, default a step; never shorter than that)"), |s, p| stretch(s, p, -1)),
+    cmd("pianoRoll.startEarlier", "Lengthen notes at the start", "", "Alt+Equals", at!(", grid? (ticks, default a step)"), |s, p| trim_start(s, p, -1)),
+    cmd("pianoRoll.startLater", "Shorten notes at the start", "", "Alt+Minus", at!(", grid? (ticks, default a step; never shorter than that)"), |s, p| {
+        trim_start(s, p, 1)
+    }),
     cmd("pianoRoll.deleteNotes", "Delete notes at cursor", "", "Delete", at!(""), remove),
 ];
 
@@ -78,7 +82,13 @@ pub fn bindings(shortcut_of: impl Fn(&str) -> String) -> Vec<(String, &'static s
         .map(|(keys, id, _)| (format!("Ctrl+{keys}"), *id, true))
         .collect();
     let own = |id: &str| COMMANDS.iter().any(|c| c.id == id && shortcut_of(id) == c.shortcut);
-    let also = [("Plus", "pianoRoll.lengthen"), ("Shift+Plus", "pianoRoll.lengthen"), ("Backspace", "pianoRoll.deleteNotes")];
+    let also = [
+        ("Plus", "pianoRoll.lengthen"),
+        ("Shift+Plus", "pianoRoll.lengthen"),
+        ("Alt+Plus", "pianoRoll.startEarlier"),
+        ("Shift+Alt+Plus", "pianoRoll.startEarlier"),
+        ("Backspace", "pianoRoll.deleteNotes"),
+    ];
     let also = also.into_iter().filter(|(_, id)| own(id)).map(|(keys, id)| (keys.to_string(), id, false));
     bound.into_iter().chain(far).chain(also).collect()
 }
@@ -194,6 +204,44 @@ fn stretch(s: &mut Session, p: &Value, by: i64) -> Result<Value> {
     let lens: Vec<u32> = picked.iter().filter_map(|i| notes.get(*i)).map(|n| n.len).collect();
     // `changed`: how many of them are another length now (none, at the shortest or the end of the grid).
     Ok(json!({"indexes": picked, "lens": lens, "changed": changed}))
+}
+
+/// Moves each note's start a grid earlier (`way` < 0) or later (`way` > 0), keeping its end fixed.
+/// Earlier stops at tick 0; later stops at a grid's length (leaving a note shorter than a grid as
+/// it is). When acting on the note under the cursor (no `indexes`), the returned `cursor` follows
+/// a trimmed start so the next press finds the same note.
+fn trim_start(s: &mut Session, p: &Value, way: i64) -> Result<Value> {
+    let at = point(p)?;
+    let follow = p.get("indexes").is_none_or(Value::is_null);
+    let step = grid(p);
+    let notes = notes_mut(s, p)?;
+    let picked = group(notes, p)?;
+    let (mut changed, mut cursor) = (0usize, at.0);
+    for &i in &picked {
+        let Some(n) = notes.get_mut(i) else { continue };
+        if way < 0 {
+            let delta = n.start.min(step).min(MAX_TICK.saturating_sub(n.len));
+            n.start -= delta;
+            n.len += delta;
+            changed += usize::from(delta > 0);
+            if follow && delta > 0 {
+                cursor = n.start;
+            }
+        } else {
+            let min_len = n.len.min(step);
+            let max_trim = n.len.saturating_sub(min_len);
+            let delta = step.min(max_trim).min(MAX_TICK.saturating_sub(n.start));
+            n.start += delta;
+            n.len -= delta;
+            changed += usize::from(delta > 0);
+            if follow && cursor < n.start {
+                cursor = n.start;
+            }
+        }
+    }
+    let starts: Vec<u32> = picked.iter().filter_map(|i| notes.get(*i)).map(|n| n.start).collect();
+    let lens: Vec<u32> = picked.iter().filter_map(|i| notes.get(*i)).map(|n| n.len).collect();
+    Ok(json!({"indexes": picked, "starts": starts, "lens": lens, "changed": changed, "cursor": cursor}))
 }
 
 /// Deletes the selection, or what sounds at the cursor.
@@ -325,19 +373,24 @@ mod tests {
     fn the_grid_bindings_are_the_shortcuts_then_ctrl_moves_then_the_second_keys() {
         let own = |id: &str| COMMANDS.iter().find(|c| c.id == id).map_or(String::new(), |c| c.shortcut.to_string());
         let all = bindings(own);
-        assert_eq!(all.len(), COMMANDS.len() + 4 + 3);
+        assert_eq!(all.len(), COMMANDS.len() + 4 + 5);
         assert!(all.contains(&("Ctrl+Alt+Right".into(), "pianoRoll.moveRight", true)) && all.contains(&("Backspace".into(), "pianoRoll.deleteNotes", false)));
-        // Rebound, deleting loses its second key; a move already with Ctrl has no Ctrl variant.
+        assert!(
+            all.contains(&("Alt+Plus".into(), "pianoRoll.startEarlier", false)) && all.contains(&("Shift+Alt+Plus".into(), "pianoRoll.startEarlier", false))
+        );
+        // Rebound, deleting and start-earlier lose their second keys; a move already with Ctrl has no Ctrl variant.
         let rebound = bindings(|id| {
             if id == "pianoRoll.deleteNotes" {
                 "D".into()
+            } else if id == "pianoRoll.startEarlier" {
+                "Alt+B".into()
             } else if id == "pianoRoll.moveLeft" {
                 "Ctrl+J".into()
             } else {
                 own(id)
             }
         });
-        assert!(!rebound.iter().any(|(keys, ..)| keys == "Backspace" || keys == "Ctrl+Ctrl+J"));
+        assert!(!rebound.iter().any(|(keys, ..)| matches!(keys.as_str(), "Backspace" | "Alt+Plus" | "Shift+Alt+Plus" | "Ctrl+Ctrl+J")));
         assert_eq!((reserved("Tab").is_some(), reserved("Shift+Tab").is_some(), reserved("Ctrl+Tab")), (true, true, None));
     }
 
@@ -381,5 +434,64 @@ mod tests {
         let frac_down = run(&mut s, "pianoRoll.moveDown", json!({"start": 192, "key": 61, "semitones": 0.5}));
         assert_eq!((frac_down["moved"].clone(), frac_down["dkey"].clone()), (json!(true), json!(-1)));
         assert_eq!(s.project.patterns[s.pattern].notes[&id][0].key, 60);
+    }
+
+    #[test]
+    fn trim_start_keeps_the_note_end_follows_the_cursor_and_stops_at_boundaries() {
+        let mut s = Session::default();
+        // A 3-step note starting at step 1 (tick 24), ending at tick 96.
+        run(&mut s, "pianoRoll.addNote", json!({"start": 24, "key": 60, "len": 72}));
+        // Trim start later twice from cursor at tick 24: end stays 96, cursor advances with start.
+        let out = run(&mut s, "pianoRoll.startLater", json!({"start": 24, "key": 60}));
+        assert_eq!((out["changed"].clone(), out["lens"].clone(), out["cursor"].clone()), (json!(1), json!([48]), json!(48)));
+        assert_eq!(notes(&s), [(48, 60, 48)]);
+        let out = run(&mut s, "pianoRoll.startLater", json!({"start": 48, "key": 60}));
+        assert_eq!((out["changed"].clone(), out["lens"].clone(), out["cursor"].clone()), (json!(1), json!([24]), json!(72)));
+        assert_eq!(notes(&s), [(72, 60, 24)]);
+        // Stops at one step.
+        let undo = s.undo.len();
+        let out = run(&mut s, "pianoRoll.startLater", json!({"start": 72, "key": 60}));
+        assert_eq!((out["changed"].clone(), out["lens"].clone(), out["cursor"].clone()), (json!(0), json!([24]), json!(72)));
+        assert_eq!(notes(&s), [(72, 60, 24)]);
+        assert_eq!(s.undo.len(), undo);
+        // Extend start earlier back to tick 0, cursor follows, then stop at tick 0.
+        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 72, "key": 60}));
+        assert_eq!((out["changed"].clone(), out["starts"].clone(), out["cursor"].clone()), (json!(1), json!([48]), json!(48)));
+        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 48, "key": 60}));
+        assert_eq!((out["changed"].clone(), out["starts"].clone(), out["cursor"].clone()), (json!(1), json!([24]), json!(24)));
+        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 24, "key": 60}));
+        assert_eq!((out["changed"].clone(), out["starts"].clone(), out["cursor"].clone()), (json!(1), json!([0]), json!(0)));
+        assert_eq!(notes(&s), [(0, 60, 96)]);
+        let undo = s.undo.len();
+        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 0, "key": 60}));
+        assert_eq!((out["changed"].clone(), out["lens"].clone(), out["cursor"].clone()), (json!(0), json!([96]), json!(0)));
+        assert_eq!(s.undo.len(), undo);
+        // Selection mode trims longer notes while leaving shorter notes alone and keeping cursor fixed.
+        run(&mut s, "pianoRoll.addNote", json!({"start": 120, "key": 64, "len": 12}));
+        let out = run(&mut s, "pianoRoll.startLater", json!({"start": 0, "key": 60, "indexes": [0, 1]}));
+        assert_eq!((out["changed"].clone(), out["lens"].clone(), out["cursor"].clone()), (json!(1), json!([72, 12]), json!(0)));
+        assert_eq!(notes(&s), [(24, 60, 72), (120, 64, 12)]);
+        // Selection mode startEarlier also keeps cursor fixed.
+        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 96, "key": 60, "indexes": [0]}));
+        assert_eq!((out["changed"].clone(), out["starts"].clone(), out["cursor"].clone()), (json!(1), json!([0]), json!(96)));
+        assert_eq!(notes(&s), [(0, 60, 96), (120, 64, 12)]);
+    }
+
+    #[test]
+    fn start_earlier_clamps_note_length_to_max_tick() {
+        let mut s = Session::default();
+        run(&mut s, "pianoRoll.addNote", json!({"start": 24, "key": 60, "len": MAX_TICK}));
+        let undo = s.undo.len();
+        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 24, "key": 60}));
+        assert_eq!((out["changed"].clone(), out["lens"].clone()), (json!(0), json!([MAX_TICK])));
+        assert_eq!(notes(&s), [(24, 60, MAX_TICK)]);
+        assert_eq!(s.undo.len(), undo);
+        run(&mut s, "pianoRoll.addNote", json!({"start": 24, "key": 62, "len": MAX_TICK - 10}));
+        let out = run(&mut s, "pianoRoll.startEarlier", json!({"start": 24, "key": 62}));
+        assert_eq!(
+            (out["changed"].clone(), out["starts"].clone(), out["lens"].clone(), out["cursor"].clone()),
+            (json!(1), json!([14]), json!([MAX_TICK]), json!(14))
+        );
+        assert_eq!(notes(&s), [(24, 60, MAX_TICK), (14, 62, MAX_TICK)]);
     }
 }

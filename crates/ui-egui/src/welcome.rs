@@ -24,7 +24,7 @@ use craft::ui::runtime::env::Env;
 use craft::ui::runtime::open::{OpenRequest, request_open};
 use craft::ui::style::TypeRole;
 use egui::Ui;
-use loopcraft_engine::{LINKS, prefs, songs, templates};
+use loopcraft_engine::{LINKS, Session, prefs, songs, templates};
 use serde_json::{Value, json};
 
 use crate::{LoopcraftApp, widgets};
@@ -60,13 +60,13 @@ fn entry(name: impl Into<Cow<'static, str>>, detail: impl Into<Cow<'static, str>
     Entry { name: name.into(), detail: detail.into(), tall: false, dim: false, go }
 }
 
-fn columns() -> [Vec<Entry>; 3] {
+fn columns(session: &Session) -> [Vec<Entry>; 3] {
     let mut start = vec![entry("New empty project", "", Go::Run("file.new", json!({})))];
     start.extend(templates::TEMPLATES.iter().map(|template| entry(template.title, "", Go::Run("file.newFromTemplate", json!({"template": template.id})))));
     start.push(entry("Open…", "", Go::Run("file.open", json!({}))));
 
     let recent = prefs::recent_projects().into_iter().enumerate().map(|(n, path)| {
-        let (file, there) = (std::path::Path::new(&path), std::path::Path::new(&path).is_file());
+        let (file, there) = (std::path::Path::new(&path), !session.is_gone(&path));
         let name = file.file_stem().map_or_else(|| path.clone(), |name| name.to_string_lossy().into_owned());
         let folder = file.parent().map_or_else(String::new, |folder| folder.to_string_lossy().into_owned());
         Entry { dim: !there, ..entry(name, if there { folder } else { "no longer there".into() }, Go::Recent(n, there)) }
@@ -122,7 +122,7 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
         return;
     }
     let mut leads = app.welcome_leads;
-    let columns = columns();
+    let columns = columns(&app.session);
     let chosen: Cell<Option<(usize, usize)>> = Cell::new(None);
     let shows_on_start = prefs::welcome(false);
     let switched: Cell<Option<bool>> = Cell::new(None);
@@ -241,6 +241,26 @@ mod tests {
         rig.click_at(step.center(), json!({}));
         assert_ne!(notes(&rig), before, "the exposed step takes the click");
         assert!(rig.app().session.view.welcome, "editing a step keeps the modeless window open");
+    }
+
+    /// Nor does the window look for a project where the agent whose click it answers may not read.
+    #[test]
+    fn a_recent_project_is_looked_for_only_where_it_may_be_read() {
+        let dir = crate::rig::sandbox("welcome");
+        std::fs::create_dir_all(dir.join("inside")).unwrap();
+        let mut session = Session::default();
+        session.keep_recent = true;
+        for name in ["inside/near", "far"] {
+            session.execute("file.save", &json!({"path": dir.join(name)})).unwrap();
+            std::fs::remove_file(dir.join(format!("{name}.loopproj"))).unwrap();
+        }
+        let there = |session: &Session| super::columns(session)[1].iter().map(|entry| !entry.dim).collect::<Vec<_>>();
+        assert_eq!(there(&session), [false, false]);
+        session.show_to(Some(craft_mcp::roots::Roots::new(&[dir.join("inside")], &[]).unwrap()));
+        assert_eq!(there(&session), [true, false]);
+        session.show_to(None);
+        session.execute("file.recent", &json!({"clear": true})).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

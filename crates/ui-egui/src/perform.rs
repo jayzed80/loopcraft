@@ -3,14 +3,15 @@
 //! playlist track that holds clips, a column per place the clips start; each pad is a clip in its
 //! pattern's or channel's colour, with a ring that goes round as it plays and an outline that
 //! blinks while it waits for its line. Above the columns are the scenes, left of the rows each
-//! track's stop key, and on top Stop all, the launch quantisation, Record (the performance written
-//! into the playlist) and the MIDI channel whose notes launch the pads.
+//! track's stop key, and on top Stop all, the launch quantisation, Queue (launches on a track wait
+//! one after another), Record (the performance written into the playlist) and the MIDI channel
+//! whose notes launch the pads.
 //!
 //! A pad launches while it is pressed and is let go as it is released (which stops a gate clip);
 //! a right-click picks its launch mode. To the keyboard the pads are one Tab stop: the arrows go
 //! from pad to pad and Enter or Space launch. Ids: `perform.<track>.slot<n>` (a pad, by playlist
 //! track and column), `perform.<track>.stop`, `perform.scene<n>`, `perform.stopAll`,
-//! `perform.quantize`, `perform.record`, `perform.midi`.
+//! `perform.quantize`, `perform.queue`, `perform.record`, `perform.midi`.
 
 use std::collections::HashMap;
 
@@ -69,6 +70,13 @@ pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
             .show(ui);
         if let Some(value) = picked.value().copied() {
             asked.push(("perform.quantize", json!({"value": value})));
+        }
+        let queue = ToggleButton::new("Queue", Bind::given(perform.queue))
+            .automation_key("perform.queue")
+            .tooltip("Queue launches: a clip launched on a track that waits for clips starts after them, at the next line, instead of in their place")
+            .show(ui);
+        if let Some(on) = queue.value() {
+            asked.push(("perform.queue", json!({"on": on})));
         }
         let face = if on { "Recording" } else { "Record" };
         // Keep the MIDI selector in place when Record changes to Recording.
@@ -129,16 +137,19 @@ pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
                         let (name, rgb) = playlist::clip_name(&project, &c.source);
                         let mode = perform.mode(clip);
                         let playing = lane.playing.filter(|play| play.clip == clip);
-                        let waiting = lane.queued.filter(|queued| queued.clip == Some(clip) || queued.clip.is_none() && playing.is_some());
+                        let waiting = lane.waits().find(|queued| queued.clip == Some(clip) || queued.clip.is_none() && playing.is_some());
                         let along = |origin: f64| {
                             let along = (app.heard.tick - origin) / f64::from(c.len.max(1));
                             (if mode.loops() { along.rem_euclid(1.0) } else { along }) as f32
                         };
-                        let (state, word) = match (playing, waiting.is_some()) {
-                            (Some(play), true) => (SlotState::Stopping { along: along(play.origin) }, "playing, stopping at the next line"),
-                            (Some(play), false) => (SlotState::Playing { along: along(play.origin) }, "playing"),
-                            (None, true) => (SlotState::Queued, "queued"),
-                            (None, false) => (SlotState::Stopped, "stopped"),
+                        let (state, word) = match (playing, waiting) {
+                            (Some(play), Some(q)) if q.clip.is_none() => {
+                                (SlotState::Stopping { along: along(play.origin) }, "playing, stopping at the next line")
+                            }
+                            (Some(play), Some(_)) => (SlotState::Playing { along: along(play.origin) }, "playing, queued to return"),
+                            (Some(play), None) => (SlotState::Playing { along: along(play.origin) }, "playing"),
+                            (None, Some(_)) => (SlotState::Queued, "queued"),
+                            (None, None) => (SlotState::Stopped, "stopped"),
                         };
                         Some(LauncherSlot {
                             key: clip,
@@ -178,7 +189,9 @@ pub(crate) fn body(app: &mut LoopcraftApp, ui: &mut Ui) {
         for event in &out.events {
             match event {
                 LauncherEvent::Press(clip) => asked.push(("perform.launch", json!({"clip": clip}))),
-                LauncherEvent::Release(clip) => asked.push(("perform.launch", json!({"clip": clip, "release": true}))),
+                LauncherEvent::Release(clip) if perform.mode(*clip) == LaunchMode::Gate => {
+                    asked.push(("perform.launch", json!({"clip": clip, "release": true})))
+                }
                 LauncherEvent::Scene(column) => asked.push(("perform.scene", json!({"slot": column}))),
                 LauncherEvent::StopTrack(track) => asked.push(("perform.stop", json!({"track": track}))),
                 _ => {}
@@ -278,6 +291,8 @@ mod tests {
         rig.click("perform.quantize");
         rig.click("perform.quantize.4");
         assert_eq!(rig.app().session.perform.quantize, Quantize::Bars4);
+        rig.click("perform.queue");
+        assert!(rig.app().session.perform.queue);
         let pad = rig.rect("perform.2.slot0").center();
         rig.pick(pad, "perform.2.slot0.menu", "gate");
         assert_eq!(rig.app().session.perform.mode(2), LaunchMode::Gate);
@@ -293,6 +308,30 @@ mod tests {
         // Closing the window (Escape, while it is in front) leaves performance mode.
         rig.key("Escape");
         assert!(!rig.app().session.perform.on && !rig.has("perform.0.slot0"));
+    }
+
+    #[test]
+    fn playing_pad_reports_a_queued_return_and_an_explicit_stop() {
+        let mut rig = rig();
+        rig.click("perform.queue");
+        rig.click("perform.0.slot0");
+        rig.app().session.with_renderer(|r| r.render(&mut [0.0; 512]));
+        rig.click("perform.0.slot1");
+        rig.click("perform.0.slot0");
+        assert_eq!(told(&mut rig, "perform.0.slot0"), "playing, queued to return");
+        rig.click("perform.0.stop");
+        assert_eq!(told(&mut rig, "perform.0.slot0"), "playing, stopping at the next line");
+    }
+
+    #[test]
+    fn releasing_a_loop_pad_keeps_the_queue_full_hint() {
+        let mut rig = rig();
+        rig.click("perform.queue");
+        for _ in 0..loopcraft_audio::perform::MAX_QUEUED {
+            rig.run("perform.launch", json!({"clip": 0}));
+        }
+        rig.click("perform.0.slot1");
+        assert!(rig.rendered_hint().contains("already waits for"), "{}", rig.rendered_hint());
     }
 
     #[test]

@@ -23,7 +23,7 @@ use craft::ui::runtime::focus::Initial;
 use craft::ui::runtime::focus::KeyUse;
 use craft::ui::runtime::pointer::press_state;
 use craft::ui::style::{StyleCx, SurfaceKind};
-use egui::{Pos2, Rect, Response, Ui};
+use egui::{Id, Pos2, Rect, Response, Ui};
 use loopcraft_engine::views::Snap;
 use loopcraft_project::Rgb;
 use serde_json::{Value, json};
@@ -153,6 +153,16 @@ pub(crate) fn form_surface(ui: &Ui) -> SurfaceKind {
 /// The choice face in a form. High contrast also covers the system preference.
 pub(crate) fn form_choice(ui: &Ui) -> SelectLook {
     if StyleCx::of_env(ui.ctx(), &Env::of(ui)).contrast() == Contrast::High { SelectLook::Field } else { SelectLook::Filled }
+}
+
+/// What `list` gives as the menu keyed `menu` opens, kept until it closes: its rows stay where they are
+/// while someone picks one.
+pub(crate) fn listed_once(ui: &Ui, menu: &str, list: impl FnOnce() -> Vec<String>) -> Vec<String> {
+    let (id, frame) = (Id::unique(("listed once", menu)), ui.ctx().cumulative_frame_nr());
+    let kept: Option<(u64, Vec<String>)> = ui.data(|data| data.get_temp(id));
+    let names = kept.filter(|(seen, _)| frame.abs_diff(*seen) <= 1).map_or_else(list, |(_, names)| names);
+    ui.data_mut(|data| data.insert_temp(id, (frame, names.clone())));
+    names
 }
 
 /// A menu label as the item part of its automation id: `Rotate left` → `rotateLeft`.

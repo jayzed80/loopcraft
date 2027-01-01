@@ -311,6 +311,17 @@ pub(super) struct CopiedEffect {
     effect: EffectSlot,
     // The clipboard survives edits and undo. Resolve the effect's current slot on each paste.
     target_instance: Option<u64>,
+    /// Copied by an agent: what is left out of it stays so.
+    by_agent: bool,
+}
+
+impl CopiedEffect {
+    /// Files of the one that the user copied are no longer left out ([`loopcraft_project::Plugin::kept_out`]).
+    pub(super) fn let_in(&mut self) {
+        if !self.by_agent {
+            self.effect.plugin.kept_out.clear();
+        }
+    }
 }
 
 fn copy_effect(s: &mut Session, p: &Value) -> Result<Value> {
@@ -320,7 +331,7 @@ fn copy_effect(s: &mut Session, p: &Value) -> Result<Value> {
     let mut effect = fx.clone();
     let unkept = crate::hosting::copied(s, &mut effect.plugin, "copy");
     let target_instance = effect.link.as_mut().and_then(target_effect).and_then(|(i, n)| s.project.mixer.get(*i)?.effects.get(*n)).map(|fx| fx.instance);
-    s.effect_clip = Some(CopiedEffect { effect, target_instance });
+    s.effect_clip = Some(CopiedEffect { effect, target_instance, by_agent: s.grants().is_some() });
     Ok(crate::with_warnings(json!({"kind": kind}), unkept.into_iter().collect()))
 }
 
@@ -634,6 +645,7 @@ fn adopt(dst: &mut Insert, src: Insert) {
     dst.color = src.color;
     dst.volume = within(src.volume, 0.0, 2.0, 1.0);
     dst.pan = within(src.pan, -1.0, 1.0, 0.0);
+    dst.bypass = src.bypass;
     dst.invert = src.invert;
     dst.swap = src.swap;
     dst.width = within(src.width, 0.0, 2.0, 1.0);
@@ -684,21 +696,21 @@ fn save_state(s: &mut Session, p: &Value) -> Result<Value> {
     let (src, unkept) = copied(s, i, "file")?;
     adopt(&mut state, src);
     let json = serde_json::to_vec_pretty(&state).map_err(|e| Error::Io(e.to_string()))?;
-    // Atomic: a failed save never truncates the file that was there.
-    craft_atomic::atomic_write(std::path::Path::new(&path), &json).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    s.destination(&path)?.write(&json)?;
     Ok(crate::with_warnings(json!({"path": path}), unkept))
 }
 
 fn load_state(s: &mut Session, p: &Value) -> Result<Value> {
     let path = path_of(p)?;
     let not_a_state = |why: String| Error::Io(format!("{path} is not a mixer track state: {why}"));
-    let bytes = crate::read_file(path).map_err(|e| Error::Io(format!("{path}: {e}")))?;
+    let bytes = s.read_file(path)?;
     let json: Value = serde_json::from_slice(&bytes).map_err(|e| not_a_state(e.to_string()))?;
     // Every field has a default, so any JSON object would load: a state is known by its effects.
     if !json.get("effects").is_some_and(Value::is_array) {
         return Err(not_a_state("it lists no effects".into()));
     }
     let state: Insert = serde_json::from_value(json).map_err(|e| not_a_state(e.to_string()))?;
+    s.may_bring_in(&s.project, state.effects.iter().map(|slot| &slot.plugin))?;
     let effects = state.effects.len().min(MAX_EFFECTS);
     let at = index(p, "insert", s.insert)?;
     // What named the effects the track had goes with them; the links of the effects it gets name
@@ -1214,7 +1226,7 @@ mod tests {
         run(
             &mut s,
             "mixer.set",
-            json!({"insert": 1, "name": "Drums", "volume": 0.5, "pan": -0.25, "color": "#102030", "muted": true, "invert": true, "swap": true, "width": 0.5}),
+            json!({"insert": 1, "name": "Drums", "volume": 0.5, "pan": -0.25, "color": "#102030", "muted": true, "bypass": true, "invert": true, "swap": true, "width": 0.5}),
         );
         assert!(s.project.mixer[1].invert && s.project.mixer[1].swap && s.project.mixer[1].width == 0.5);
         run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": "delay"}));
@@ -1225,6 +1237,7 @@ mod tests {
 
         run(&mut s, "mixer.duplicate", json!({"insert": 1, "to": 2}));
         let (from, to) = (&s.project.mixer[1], &s.project.mixer[2]);
+        assert!(to.bypass);
         assert_eq!(
             (&to.name, to.color, to.volume, to.pan, to.invert, to.swap, to.width, &to.effects),
             (&from.name, from.color, from.volume, from.pan, true, true, 0.5, &from.effects)
@@ -1243,12 +1256,18 @@ mod tests {
         s.insert = 6;
         assert_eq!(run(&mut s, "mixer.loadState", json!({"path": path})), json!({"effects": 1, "warnings": []}));
         let (from, to) = (&s.project.mixer[1], &s.project.mixer[6]);
+        assert!(to.bypass);
         assert_eq!(
             (&to.name, to.volume, to.invert, to.swap, &to.effects, to.muted, &to.sends),
             (&from.name, from.volume, true, true, &from.effects, false, &Vec::new())
         );
         run(&mut s, "edit.undo", json!({}));
         assert_eq!(s.project.mixer[6], Insert::default());
+
+        run(&mut s, "mixer.set", json!({"insert": 1, "bypass": false}));
+        run(&mut s, "mixer.saveState", json!({"insert": 1, "path": path}));
+        run(&mut s, "mixer.loadState", json!({"insert": 2, "path": path}));
+        assert!(!s.project.mixer[2].bypass);
 
         // What a file says is brought into range; a file that is no state changes nothing.
         let wild = dir.join("wild.loopmix");
@@ -1316,7 +1335,7 @@ mod tests {
         // And a project opened with such a response in the bank says so too.
         let mut opened = Session::default();
         opened.add_sample("silent.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.0; 10]] });
-        let warnings = opened.replace_project((*cached.project).clone(), None);
+        let warnings = opened.replace_project((*cached.project).clone(), None).unwrap();
         assert!(warnings.iter().filter(|w| w.starts_with("silent.wav: ") && w.contains("silence")).count() == 1, "{warnings:?}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

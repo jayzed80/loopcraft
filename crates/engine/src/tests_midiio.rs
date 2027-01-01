@@ -109,6 +109,32 @@ fn reversed_hold_exports_the_tempo_inside_the_stretch() {
 }
 
 #[test]
+fn the_song_ends_at_its_end_marker_in_a_midi_file_as_it_does_in_audio() {
+    let mut s = Session::default();
+    for (start, len) in [(0, 96), (384, 768), (1536, 96)] {
+        run(&mut s, "note.add", json!({"channel": 0, "start": start, "key": 60, "len": len}));
+    }
+    run(&mut s, "playlist.addClip", json!({"pattern": 0, "track": 0, "start": 0, "len": 1920}));
+    // A second placement that starts past the end is never heard.
+    run(&mut s, "playlist.addClip", json!({"pattern": 0, "track": 1, "start": 2304, "len": 384}));
+    run(&mut s, "marker.add", json!({"tick": 768, "kind": "end"}));
+    assert_eq!(s.project.song_len(), 768);
+    let dir = folder("end-marker");
+    for expand in [false, true] {
+        let path = dir.join(format!("end-{expand}.mid"));
+        run(&mut s, "file.exportMidi", json!({"path": path, "what": "song", "expand": expand}));
+        let smf = midi::read(&std::fs::read(path).unwrap()).unwrap();
+        let notes: Vec<_> = smf.tracks.iter().flat_map(|t| t.notes.iter().map(|n| (n.start, n.len))).collect();
+        assert_eq!(notes, [(0, 96), (384, 384)], "as heard: {expand}");
+    }
+    // A pattern has no end marker: it keeps every note.
+    let path = dir.join("pattern.mid");
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "pattern"}));
+    let smf = midi::read(&std::fs::read(path).unwrap()).unwrap();
+    assert_eq!(smf.tracks.iter().map(|t| t.notes.len()).sum::<usize>(), 3);
+}
+
+#[test]
 fn reversed_pulse_exports_each_tempo_change() {
     let mut s = Session::default();
     run(&mut s, "automation.add", json!({"target": {"type": "tempo"}, "points": [[0, 50.0 / 512.0], [24, 170.0 / 512.0]]}));
@@ -2166,7 +2192,7 @@ fn a_previewed_file_plays_its_notes_at_its_timing_and_changes_nothing() {
     };
     let path = saved(&dir, "two.mid", &two);
 
-    let (audio, info) = preview(&path).unwrap();
+    let (audio, info) = preview(&Session::default(), &path).unwrap();
     assert_eq!(info["notes"], 2);
     let rate = f64::from(audio.sample_rate);
     let span = |from: f64, to: f64| &audio.channels[0][(from * rate) as usize..(to * rate) as usize];
@@ -2212,9 +2238,9 @@ fn preview_keeps_sub_project_tick_notes_and_tempo_changes() {
             tracks: vec![Track { notes: vec![note(0, 120, 69, 100, 0)], ..Track::default() }],
             ..Smf::default()
         };
-        let (first, _) = preview(&saved(&dir, "first.mid", &smf)).unwrap();
+        let (first, _) = preview(&Session::default(), &saved(&dir, "first.mid", &smf)).unwrap();
         smf.tracks[0].notes.push(note(second, 120, 81, 100, 0));
-        let (both, _) = preview(&saved(&dir, "both.mid", &smf)).unwrap();
+        let (both, _) = preview(&Session::default(), &saved(&dir, "both.mid", &smf)).unwrap();
         // 120 BPM up to the change, then 60. The second tone starts with a zero sample.
         let onset = ((0.5 * f64::from(change) + f64::from(second - change)) / f64::from(ppq) * f64::from(PREVIEW_RATE)) as usize;
         assert_eq!(&first.channels[0][..=onset], &both.channels[0][..=onset]);
@@ -2719,4 +2745,597 @@ fn an_as_heard_layered_arpeggio_that_plays_off_the_keyboard_stays_silent_through
     run(&mut s, "playlist.sliceClip", json!({"clip": 0, "tick": 12}));
     assert_eq!(keys(&mut s), whole, "the cut starts nothing the unsliced chord does not play");
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn add_hold_curve(p: &mut Project, track: usize, start: u32, len: u32, target: Target, points: &[(u32, f32)]) -> usize {
+    let index = p.automation.len();
+    let pts = points.iter().map(|&(tick, value)| AutoPoint { mode: CurveMode::Hold, ..AutoPoint::at(tick, value) }).collect();
+    p.automation.push(AutomationClip { name: "Curve".into(), target, points: pts, ..AutomationClip::default() });
+    p.clips.push(clip(track, start, len, ClipSource::Automation { index }));
+    index
+}
+
+fn track_events(track: &Track, what: What) -> Vec<(u32, i16)> {
+    track.changes.iter().filter(|c| c.what == what).map(|c| (c.tick, c.value)).collect()
+}
+
+#[test]
+fn song_export_writes_controllers_and_pitch_bend_and_round_trips() {
+    let dir = folder("export-controllers-rt");
+    let path = dir.join("song.mid").to_str().unwrap().to_string();
+    let mut s = Session::default();
+    let wave = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "Wave"}))["channel"].as_u64().unwrap() as usize;
+    let strs = run(&mut s, "channel.add", json!({"kind": "strings", "name": "Strings"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "note.add", json!({"channel": wave, "start": 0, "key": 60, "len": 384}));
+    run(&mut s, "note.add", json!({"channel": strs, "start": 0, "key": 64, "len": 384}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 384}));
+
+    let p = s.edit();
+    let (wave_id, strs_id) = (p.channels[wave].id, p.channels[strs].id);
+    let pitch_level = |semi: f32| Scale::linear(-PITCH_RANGE, PITCH_RANGE).level(semi);
+    let pan_level = |pan: f32| Scale::linear(-1.0, 1.0).level(pan);
+    add_hold_curve(p, 1, 0, 384, Target::ChannelVolume { channel: wave_id }, &[(0, 0.5), (96, 1.0), (192, 0.25)]);
+    add_hold_curve(p, 2, 0, 384, Target::ChannelPan { channel: wave_id }, &[(0, pan_level(-0.5)), (192, pan_level(0.5))]);
+    add_hold_curve(p, 3, 0, 384, Target::ChannelParam { channel: wave_id, param: wavetable::LFO_DEPTH }, &[(0, 0.2), (144, 0.8)]);
+    add_hold_curve(p, 4, 0, 384, Target::ChannelPitch { channel: wave_id }, &[(0, pitch_level(12.0)), (192, pitch_level(-6.0))]);
+
+    add_hold_curve(p, 5, 0, 384, Target::ChannelParam { channel: strs_id, param: strings::VIBRATO }, &[(0, 0.0), (96, 1.0)]);
+    add_hold_curve(p, 6, 0, 384, Target::ChannelPitch { channel: strs_id }, &[(0, pitch_level(0.0)), (96, pitch_level(1.5)), (240, pitch_level(-1.0))]);
+
+    let out = run(&mut s, "file.exportMidi", json!({"path": path, "what": "song"}));
+    assert_eq!(out["dropped"], json!({}));
+    let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(smf.tracks.len(), 2);
+
+    let wt = &smf.tracks[0];
+    // No duplicate tick-0 CC 7 or CC 10 when automation covers tick 0.
+    assert_eq!(track_events(wt, What::Control(cc::VOLUME)), [(0, 64), (96, 127), (192, 32)]);
+    assert_eq!(track_events(wt, What::Control(cc::PAN)), [(0, 33), (192, 96)]);
+    assert_eq!(track_events(wt, What::Control(cc::MODULATION)), [(0, 25), (144, 102)]);
+    // Wide ±12 semitone pitch bend emits RPN 0 = 12 at tick 0 before the tick-0 Bend event.
+    assert_eq!(track_events(wt, What::Bend), [(0, 8191), (192, -4096)]);
+    let rpn_pos = wt.changes.iter().position(|c| c.tick == 0 && c.what == What::Control(RPN) && c.value == 0).unwrap();
+    let data_pos = wt.changes.iter().position(|c| c.tick == 0 && c.what == What::Control(DATA_ENTRY) && c.value == 12).unwrap();
+    let null_pos = wt.changes.iter().position(|c| c.tick == 0 && c.what == What::Control(RPN) && c.value == 127).unwrap();
+    let bend_pos = wt.changes.iter().position(|c| c.tick == 0 && c.what == What::Bend).unwrap();
+    assert!(rpn_pos < data_pos && data_pos < null_pos && null_pos < bend_pos, "{:?}", wt.changes);
+
+    let st = &smf.tracks[1];
+    assert_eq!(track_events(st, What::Control(cc::MODULATION)), [(0, 0), (96, 127)]);
+    // Narrow ±1.5 semitone bend stays within default ±2 range: no RPN emitted.
+    assert!(st.changes.iter().all(|c| !matches!(c.what, What::Control(RPN | RPN_FINE | DATA_ENTRY | DATA_ENTRY_FINE))));
+    assert_eq!(track_events(st, What::Bend), [(96, 6143), (240, -4096)]);
+
+    // Round-trip back via file.importMidi: no dropped events, matching automation curves.
+    let mut back = Session::default();
+    let read = run(&mut back, "file.importMidi", json!({"path": path, "mode": "newProject"}));
+    assert_eq!(read["dropped"], json!({}), "{read}");
+    let bp = &*back.project;
+    let curve_of = |ch_idx: usize, match_fn: fn(&Target, u32) -> bool| -> Vec<(u32, f32)> {
+        let id = bp.channels[ch_idx].id;
+        bp.automation.iter().find(|a| match_fn(&a.target, id)).map(|a| a.points.iter().map(|pt| (pt.tick, pt.value)).collect()).unwrap_or_default()
+    };
+    let vol_pts = curve_of(0, |t, id| matches!(t, Target::ChannelVolume { channel } if *channel == id));
+    assert_eq!(vol_pts.iter().map(|&(t, _)| t).collect::<Vec<_>>(), [0, 96, 192]);
+    assert!((vol_pts[0].1 - 64.0 / 127.0).abs() < 0.01 && (vol_pts[1].1 - 1.0).abs() < 0.01 && (vol_pts[2].1 - 32.0 / 127.0).abs() < 0.01);
+    let pan_pts = curve_of(0, |t, id| matches!(t, Target::ChannelPan { channel } if *channel == id));
+    assert_eq!(pan_pts.iter().map(|&(t, _)| t).collect::<Vec<_>>(), [0, 192]);
+    let mod_pts = curve_of(0, |t, id| matches!(t, Target::ChannelParam { channel, param } if *channel == id && *param == wavetable::LFO_DEPTH));
+    assert_eq!(mod_pts.iter().map(|&(t, _)| t).collect::<Vec<_>>(), [0, 144]);
+    let bend_pts = bend_of(bp, 0).unwrap();
+    assert_eq!(bend_pts.iter().map(|&(t, _)| t).collect::<Vec<_>>(), [0, 192]);
+    assert!((bend_pts[0].1 - 12.0).abs() < 0.05 && (bend_pts[1].1 + 6.0).abs() < 0.05, "{bend_pts:?}");
+
+    let st_mod = curve_of(1, |t, id| matches!(t, Target::ChannelParam { channel, param } if *channel == id && *param == strings::VIBRATO));
+    assert_eq!(st_mod.iter().map(|&(t, _)| t).collect::<Vec<_>>(), [0, 96]);
+    let st_bend = bend_of(bp, 1).unwrap();
+    assert_eq!(st_bend.iter().map(|&(t, _)| t).collect::<Vec<_>>(), [0, 96, 240]);
+    assert!((st_bend[1].1 - 1.5).abs() < 0.05 && (st_bend[2].1 + 1.0).abs() < 0.05, "{st_bend:?}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn controller_export_handles_shapes_lfo_gaps_overlaps_and_muting() {
+    let dir = folder("export-controllers-shapes");
+    let path = dir.join("song.mid").to_str().unwrap().to_string();
+    let mut s = Session::default();
+    let ch = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "Pad"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 384}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 384}));
+
+    let p = s.edit();
+    let id = p.channels[ch].id;
+    p.channels[ch].volume = 0.5;
+    // Continuous ramp 0..192 followed by a gap 192..384 that restores stored volume (64).
+    let ramp = p.automation.len();
+    p.automation.push(AutomationClip {
+        name: "Vol ramp".into(),
+        target: Target::ChannelVolume { channel: id },
+        points: vec![AutoPoint::at(0, 0.0), AutoPoint::at(192, 1.0)],
+        ..AutomationClip::default()
+    });
+    p.clips.push(clip(1, 0, 192, ClipSource::Automation { index: ramp }));
+
+    // Overlapping pan clips: later clip on track 3 overrides track 2; muted clip and muted track are ignored.
+    add_hold_curve(p, 2, 0, 384, Target::ChannelPan { channel: id }, &[(0, 0.0), (96, 1.0)]);
+    add_hold_curve(p, 3, 96, 96, Target::ChannelPan { channel: id }, &[(0, 0.5)]);
+    let muted_auto = add_hold_curve(p, 4, 0, 384, Target::ChannelPan { channel: id }, &[(0, 0.25)]);
+    if let Some(last) = p.clips.last_mut() {
+        last.muted = true;
+    }
+    let _ = muted_auto;
+    add_hold_curve(p, 5, 0, 384, Target::ChannelPan { channel: id }, &[(0, 0.75)]);
+    p.tracks[5].muted = true;
+
+    // Stepped Stairs/Pulse curve on CC 1 keeps its exact steps.
+    let mod_idx = p.automation.len();
+    p.automation.push(AutomationClip {
+        name: "Mod pulse".into(),
+        target: Target::ChannelParam { channel: id, param: wavetable::LFO_DEPTH },
+        points: vec![AutoPoint { mode: CurveMode::Pulse, steps: 2, ..AutoPoint::at(0, 0.0) }, AutoPoint::at(192, 1.0)],
+        ..AutomationClip::default()
+    });
+    p.clips.push(clip(6, 0, 192, ClipSource::Automation { index: mod_idx }));
+
+    // LFO on a flat base curve emits moving values.
+    let lfo_auto = p.automation.len();
+    p.automation.push(AutomationClip {
+        name: "Pitch LFO".into(),
+        target: Target::ChannelPitch { channel: id },
+        points: vec![AutoPoint::at(0, 0.5), AutoPoint::at(192, 0.5)],
+        lfo: loopcraft_project::Lfo { on: true, beats: 0.5, depth: 0.25, ..Default::default() },
+        ..AutomationClip::default()
+    });
+    p.clips.push(clip(7, 0, 192, ClipSource::Automation { index: lfo_auto }));
+
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "song"}));
+    let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    let track = &smf.tracks[0];
+
+    let vol = track_events(track, What::Control(cc::VOLUME));
+    assert!(vol.len() > 10, "continuous ramp should be sampled: {vol:?}");
+    assert_eq!(vol.first().copied(), Some((0, 0)));
+    assert_eq!(vol.last().copied(), Some((192, 64)), "gap restores stored volume");
+
+    // Pan: 0 at tick 0 (track 2), 64 at tick 96 (track 3 override), 127 at tick 192 (back to track 2).
+    assert_eq!(track_events(track, What::Control(cc::PAN)), [(0, 1), (96, 64), (192, 127)]);
+
+    // Pulse of 2 steps over 0..192 transitions at 48, 96, 144, then restores 0 at 192.
+    assert_eq!(track_events(track, What::Control(cc::MODULATION)), [(0, 0), (48, 127), (96, 0), (144, 127), (192, 0)]);
+
+    // LFO bends move across the clip, then settle back to 0 at tick 192.
+    let bends = track_events(track, What::Bend);
+    assert!(bends.len() > 4, "LFO should emit multiple pitch bend events: {bends:?}");
+    assert_eq!(bends.last().copied(), Some((192, 0)));
+
+    // Full-song clip emits no spurious trailing restore at tick 384.
+    let p2 = s.edit();
+    p2.clips.retain(|c| c.track == 0);
+    p2.automation.clear();
+    add_hold_curve(p2, 1, 0, 384, Target::ChannelVolume { channel: id }, &[(0, 0.25), (192, 0.9)]);
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "song"}));
+    let vol2 = track_events(&midi::read(&std::fs::read(&path).unwrap()).unwrap().tracks[0], What::Control(cc::VOLUME));
+    assert_eq!(vol2, [(0, 32), (192, 114)]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn controller_export_respects_end_marker_static_pitch_single_track_expand_and_pattern_mode() {
+    let dir = folder("export-controllers-modes");
+    let path = dir.join("song.mid").to_str().unwrap().to_string();
+    let mut s = Session::default();
+    let ch = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "Lead"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 384}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 384}));
+
+    let p = s.edit();
+    let id = p.channels[ch].id;
+    p.channels[ch].pitch = 7.0;
+    add_hold_curve(p, 1, 0, 768, Target::ChannelVolume { channel: id }, &[(0, 0.8), (192, 0.4), (384, 0.1)]);
+    add_hold_curve(p, 2, 0, 768, Target::ChannelParam { channel: id, param: wavetable::LFO_DEPTH }, &[(0, 0.5), (384, 1.0)]);
+    p.markers.push(Marker { tick: 288, name: "End".into(), kind: MarkerKind::End, ..Marker::default() });
+
+    // Song mode: end marker stops controller changes before 288; static pitch 7 emits RPN 0 = 7 and Bend at tick 0.
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "song"}));
+    let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    let t = &smf.tracks[0];
+    assert_eq!(track_events(t, What::Control(cc::VOLUME)), [(0, 102), (192, 51)]);
+    assert_eq!(track_events(t, What::Control(cc::MODULATION)), [(0, 64)]);
+    assert_eq!(track_events(t, What::Bend), [(0, 8191)]);
+    assert_eq!(track_events(t, What::Control(DATA_ENTRY)), [(0, 7)]);
+
+    // split: single (format 0) and expand: true preserve controller and bend curves.
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "song", "split": "single", "expand": true}));
+    let single = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(single.format, 0);
+    assert_eq!(track_events(&single.tracks[0], What::Control(cc::VOLUME)), [(0, 102), (192, 51)]);
+    assert_eq!(track_events(&single.tracks[0], What::Bend), [(0, 8191)]);
+
+    // Pattern and channel score exports omit playlist controller/bend curves.
+    for what in ["pattern", "channel"] {
+        run(&mut s, "file.exportMidi", json!({"path": path, "what": what}));
+        let pat = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+        let pt = &pat.tracks[0];
+        assert_eq!(track_events(pt, What::Control(cc::VOLUME)).len(), 1, "{what}");
+        assert!(track_events(pt, What::Control(cc::MODULATION)).is_empty(), "{what}");
+        assert!(track_events(pt, What::Bend).is_empty(), "{what}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn oversized_controller_export_preserves_the_destination() {
+    let dir = folder("controller-limit");
+    let path = dir.join("existing.mid");
+    std::fs::write(&path, b"existing").unwrap();
+    let mut s = Session::default();
+    let ch = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "Dense"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 96}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 96}));
+    let p = s.edit();
+    let id = p.channels[ch].id;
+    let points: Vec<AutoPoint> = (0..MAX_POINTS).map(|i| AutoPoint { mode: CurveMode::Hold, ..AutoPoint::at(i as u32, (i % 2) as f32) }).collect();
+    let index = p.automation.len();
+    p.automation.push(AutomationClip { name: "Dense".into(), target: Target::ChannelVolume { channel: id }, points, ..AutomationClip::default() });
+    let span = MAX_POINTS as u32;
+    let count = (midi::MAX_EVENTS / MAX_POINTS) + 2;
+    for i in 0..count {
+        p.clips.push(clip(1, i as u32 * span, span, ClipSource::Automation { index }));
+    }
+    let err = s.execute("file.exportMidi", &json!({"path": path, "what": "song"})).unwrap_err();
+    assert!(err.to_string().contains("events"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn shared_midi_channel_omits_conflicting_automation_and_keeps_agreeing_curves() {
+    let dir = folder("shared-channel-automation");
+    let path = dir.join("drums.mid").to_str().unwrap().to_string();
+
+    // Case 1: Kick has static +7 pitch and a volume fade; Snare has 0 pitch and no volume curve.
+    let mut s = Session::default();
+    let kick = run(&mut s, "channel.add", json!({"kind": "drum-synth", "name": "Kick"}))["channel"].as_u64().unwrap() as usize;
+    let snare = run(&mut s, "channel.add", json!({"kind": "drum-synth", "name": "Snare"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "note.add", json!({"channel": kick, "start": 0, "key": 60, "len": 96}));
+    run(&mut s, "note.add", json!({"channel": snare, "start": 96, "key": 60, "len": 96}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 192}));
+    let p = s.edit();
+    p.channels[kick].pitch = 7.0;
+    p.channels[kick].volume = 0.8;
+    p.channels[snare].volume = 0.6;
+    let kick_id = p.channels[kick].id;
+    add_hold_curve(p, 1, 0, 192, Target::ChannelVolume { channel: kick_id }, &[(0, 0.9), (96, 0.3)]);
+
+    let out = run(&mut s, "file.exportMidi", json!({"path": path, "what": "song"}));
+    assert_eq!(out["dropped"]["pitch bends on a shared MIDI channel"], json!(1), "{out}");
+    assert_eq!(out["dropped"]["controller curves on a shared MIDI channel"], json!(1), "{out}");
+    assert!(out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("share a MIDI channel")), "{out}");
+
+    let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(smf.tracks.len(), 2);
+    for t in &smf.tracks {
+        assert!(track_events(t, What::Bend).is_empty(), "{:?}", t.changes);
+        assert!(track_events(t, What::Control(DATA_ENTRY)).is_empty(), "{:?}", t.changes);
+        assert_eq!(track_events(t, What::Control(cc::VOLUME)).len(), 1, "{:?}", t.changes);
+    }
+    assert_eq!(track_events(&smf.tracks[0], What::Control(cc::VOLUME)), [(0, 102)]);
+    assert_eq!(track_events(&smf.tracks[1], What::Control(cc::VOLUME)), [(0, 76)]);
+
+    // Re-importing gives no bend on either channel (Snare never inherits Kick's +7 bend).
+    let mut back = Session::default();
+    run(&mut back, "file.importMidi", json!({"path": path, "mode": "newProject"}));
+    for ch in 0..back.project.channels.len() {
+        assert!(bend_of(&back.project, ch).is_none(), "channel {ch} inherited a bend");
+    }
+
+    // Case 2: Different pitch-bend RPN ranges (±12 vs ±5) on shared channel 10 are both omitted.
+    let mut s2 = Session::default();
+    let d1 = run(&mut s2, "channel.add", json!({"kind": "drum-synth", "name": "D1"}))["channel"].as_u64().unwrap() as usize;
+    let d2 = run(&mut s2, "channel.add", json!({"kind": "drum-synth", "name": "D2"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s2, "note.add", json!({"channel": d1, "start": 0, "key": 60, "len": 96}));
+    run(&mut s2, "note.add", json!({"channel": d2, "start": 96, "key": 60, "len": 96}));
+    run(&mut s2, "playlist.addClip", json!({"start": 0, "len": 192}));
+    let p2 = s2.edit();
+    let (d1_id, d2_id) = (p2.channels[d1].id, p2.channels[d2].id);
+    let pitch_level = |semi: f32| Scale::linear(-PITCH_RANGE, PITCH_RANGE).level(semi);
+    add_hold_curve(p2, 1, 0, 192, Target::ChannelPitch { channel: d1_id }, &[(0, pitch_level(0.0)), (96, pitch_level(12.0))]);
+    add_hold_curve(p2, 2, 0, 192, Target::ChannelPitch { channel: d2_id }, &[(0, pitch_level(0.0)), (96, pitch_level(5.0))]);
+    let out2 = run(&mut s2, "file.exportMidi", json!({"path": path, "what": "song"}));
+    assert_eq!(out2["dropped"]["pitch bends on a shared MIDI channel"], json!(2), "{out2}");
+    let smf2 = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    for t in &smf2.tracks {
+        assert!(track_events(t, What::Bend).is_empty());
+        assert!(track_events(t, What::Control(DATA_ENTRY)).is_empty());
+    }
+
+    // Case 3: Identical pitch-bend curves (±12 at tick 96) emit RPN 0 and Bend once on the first track only.
+    let mut s3 = Session::default();
+    let a = run(&mut s3, "channel.add", json!({"kind": "drum-synth", "name": "A"}))["channel"].as_u64().unwrap() as usize;
+    let b = run(&mut s3, "channel.add", json!({"kind": "drum-synth", "name": "B"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s3, "note.add", json!({"channel": a, "start": 0, "key": 60, "len": 96}));
+    run(&mut s3, "note.add", json!({"channel": b, "start": 96, "key": 60, "len": 96}));
+    run(&mut s3, "playlist.addClip", json!({"start": 0, "len": 192}));
+    let p3 = s3.edit();
+    let (a_id, b_id) = (p3.channels[a].id, p3.channels[b].id);
+    add_hold_curve(p3, 1, 0, 192, Target::ChannelPitch { channel: a_id }, &[(0, pitch_level(0.0)), (96, pitch_level(12.0))]);
+    add_hold_curve(p3, 2, 0, 192, Target::ChannelPitch { channel: b_id }, &[(0, pitch_level(0.0)), (96, pitch_level(12.0))]);
+    let out3 = run(&mut s3, "file.exportMidi", json!({"path": path, "what": "song"}));
+    assert_eq!(out3["dropped"], json!({}), "{out3}");
+    let smf3 = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(track_events(&smf3.tracks[0], What::Control(DATA_ENTRY)), [(0, 12)]);
+    assert_eq!(track_events(&smf3.tracks[0], What::Bend), [(96, 8191)]);
+    assert!(track_events(&smf3.tracks[1], What::Control(DATA_ENTRY)).is_empty());
+    assert!(track_events(&smf3.tracks[1], What::Bend).is_empty());
+
+    // Case 4: Agreeing volume/pan curves that change before the first note preserve the tick-48
+    // setup value on every track, so both drum channels re-import at the tick-48 settings.
+    let mut s4 = Session::default();
+    let k4 = run(&mut s4, "channel.add", json!({"kind": "drum-synth", "name": "K4"}))["channel"].as_u64().unwrap() as usize;
+    let sn4 = run(&mut s4, "channel.add", json!({"kind": "drum-synth", "name": "SN4"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s4, "note.add", json!({"channel": k4, "start": 96, "key": 60, "len": 96}));
+    run(&mut s4, "note.add", json!({"channel": sn4, "start": 96, "key": 60, "len": 96}));
+    run(&mut s4, "playlist.addClip", json!({"start": 0, "len": 192}));
+    let p4 = s4.edit();
+    let (k4_id, sn4_id) = (p4.channels[k4].id, p4.channels[sn4].id);
+    for (track_base, id) in [(1, k4_id), (3, sn4_id)] {
+        add_hold_curve(p4, track_base, 0, 192, Target::ChannelVolume { channel: id }, &[(0, 0.8), (48, 0.4), (144, 0.9)]);
+        add_hold_curve(p4, track_base + 1, 0, 192, Target::ChannelPan { channel: id }, &[(0, 0.25), (48, 0.75), (144, 0.5)]);
+    }
+    let out4 = run(&mut s4, "file.exportMidi", json!({"path": path, "what": "song"}));
+    assert_eq!(out4["dropped"], json!({}), "{out4}");
+    let smf4 = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(track_events(&smf4.tracks[0], What::Control(cc::VOLUME)), [(0, 102), (48, 51), (144, 114)]);
+    assert_eq!(track_events(&smf4.tracks[1], What::Control(cc::VOLUME)), [(48, 51)]);
+    assert_eq!(track_events(&smf4.tracks[0], What::Control(cc::PAN)), [(0, 33), (48, 96), (144, 64)]);
+    assert_eq!(track_events(&smf4.tracks[1], What::Control(cc::PAN)), [(48, 96)]);
+    let mut back4 = Session::default();
+    let read4 = run(&mut back4, "file.importMidi", json!({"path": path, "mode": "newProject"}));
+    assert_eq!(read4["dropped"], json!({}), "{read4}");
+    for ch in 0..2 {
+        assert!((back4.project.channels[ch].volume - 51.0 / 127.0).abs() < 0.01, "ch {ch} vol={}", back4.project.channels[ch].volume);
+        assert!((back4.project.channels[ch].pan - (96.0 - 64.0) / 63.0).abs() < 0.02, "ch {ch} pan={}", back4.project.channels[ch].pan);
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn controller_restores_stored_value_in_gap_before_later_automation_or_end_marker() {
+    let dir = folder("gap-restore-horizon");
+    let path = dir.join("song.mid").to_str().unwrap().to_string();
+    for with_end_marker in [false, true] {
+        let mut s = Session::default();
+        let ch = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "Lead"}))["channel"].as_u64().unwrap() as usize;
+        // Note ends at tick 96; volume clip ends at tick 192; pan changes at tick 240 inside 0..384.
+        run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 96}));
+        run(&mut s, "playlist.addClip", json!({"start": 0, "len": 96}));
+        let p = s.edit();
+        let id = p.channels[ch].id;
+        p.channels[ch].volume = 0.8;
+        add_hold_curve(p, 1, 0, 192, Target::ChannelVolume { channel: id }, &[(0, 0.25)]);
+        add_hold_curve(p, 2, 0, 384, Target::ChannelPan { channel: id }, &[(0, 0.5), (240, 1.0)]);
+        if with_end_marker {
+            p.markers.push(Marker { tick: 384, name: "End".into(), kind: MarkerKind::End, ..Marker::default() });
+        }
+        run(&mut s, "file.exportMidi", json!({"path": path, "what": "song"}));
+        let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+        let vol = track_events(&smf.tracks[0], What::Control(cc::VOLUME));
+        assert_eq!(vol, [(0, 32), (192, 102)], "with_end_marker={with_end_marker}: {vol:?}");
+        let pan = track_events(&smf.tracks[0], What::Control(cc::PAN));
+        assert_eq!(pan, [(0, 64), (240, 127)], "with_end_marker={with_end_marker}: {pan:?}");
+    }
+
+    // Later time-signature change alone (no later automation, no end marker) also extends the horizon.
+    let mut s = Session::default();
+    let ch = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "Lead"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 96}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 96}));
+    run(&mut s, "marker.signature", json!({"bar": 2, "name": "3/4"}));
+    let p = s.edit();
+    let id = p.channels[ch].id;
+    p.channels[ch].volume = 0.8;
+    add_hold_curve(p, 1, 0, 192, Target::ChannelVolume { channel: id }, &[(0, 0.25)]);
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "song"}));
+    let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(track_events(&smf.tracks[0], What::Control(cc::VOLUME)), [(0, 32), (192, 102)]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn oversized_pitch_export_preserves_the_destination() {
+    let dir = folder("pitch-limit");
+    let path = dir.join("existing.mid");
+    std::fs::write(&path, b"existing").unwrap();
+    let mut s = Session::default();
+    let ch = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "Bendy"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 96}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 96}));
+    let p = s.edit();
+    let id = p.channels[ch].id;
+    let index = p.automation.len();
+    // Each clip has 64 Pulse steps = 128 transitions between -2 and +2 semitones.
+    p.automation.push(AutomationClip {
+        name: "Dense pitch".into(),
+        target: Target::ChannelPitch { channel: id },
+        points: vec![AutoPoint { mode: CurveMode::Pulse, steps: 64, ..AutoPoint::at(0, 0.0) }, AutoPoint::at(128, 1.0)],
+        ..AutomationClip::default()
+    });
+    let count = (midi::MAX_EVENTS / 128) + 2;
+    for i in 0..count {
+        p.clips.push(clip(1, i as u32 * 128, 128, ClipSource::Automation { index }));
+    }
+    let err = s.execute("file.exportMidi", &json!({"path": path, "what": "song"})).unwrap_err();
+    assert!(err.to_string().contains("events"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn sub_wheel_pitch_pulse_does_not_fail_event_limit() {
+    let dir = folder("sub-wheel-pitch");
+    let path = dir.join("song.mid").to_str().unwrap().to_string();
+    let mut s = Session::default();
+    let ch = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "Flat"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "note.add", json!({"channel": ch, "start": 0, "key": 60, "len": 96}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 96}));
+    let p = s.edit();
+    let id = p.channels[ch].id;
+    let index = p.automation.len();
+    // Alternates between 0.5 and 0.500001 (both quantize to wheel 0 at range 2) more times than MAX_EVENTS.
+    p.automation.push(AutomationClip {
+        name: "Tiny pitch".into(),
+        target: Target::ChannelPitch { channel: id },
+        points: vec![AutoPoint { mode: CurveMode::Pulse, steps: 64, ..AutoPoint::at(0, 0.5) }, AutoPoint::at(128, 0.500001)],
+        ..AutomationClip::default()
+    });
+    let count = (midi::MAX_EVENTS / 128) + 2;
+    for i in 0..count {
+        p.clips.push(clip(1, i as u32 * 128, 128, ClipSource::Automation { index }));
+    }
+    run(&mut s, "file.exportMidi", json!({"path": path, "what": "song"}));
+    let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    assert!(track_events(&smf.tracks[0], What::Bend).is_empty());
+    assert!(track_events(&smf.tracks[0], What::Control(DATA_ENTRY)).is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn multi_track_controller_export_enforces_combined_event_budget() {
+    let dir = folder("combined-budget");
+    let path = dir.join("existing.mid");
+    std::fs::write(&path, b"existing").unwrap();
+    let mut s = Session::default();
+    let c1 = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "C1"}))["channel"].as_u64().unwrap() as usize;
+    let c2 = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "C2"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "note.add", json!({"channel": c1, "start": 0, "key": 60, "len": 96}));
+    run(&mut s, "note.add", json!({"channel": c2, "start": 0, "key": 64, "len": 96}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 96}));
+    let p = s.edit();
+    let span = MAX_POINTS as u32;
+    // Each channel emits ~1.06M events (fits alone under MAX_EVENTS = 2.097M); together they exceed it.
+    let clips_per_channel = (midi::MAX_EVENTS / 2 / MAX_POINTS) + 2;
+    for (track, ch) in [(1, c1), (2, c2)] {
+        let id = p.channels[ch].id;
+        let points: Vec<AutoPoint> = (0..MAX_POINTS).map(|i| AutoPoint { mode: CurveMode::Hold, ..AutoPoint::at(i as u32, (i % 2) as f32) }).collect();
+        let index = p.automation.len();
+        p.automation.push(AutomationClip { name: "Dense".into(), target: Target::ChannelVolume { channel: id }, points, ..AutomationClip::default() });
+        for i in 0..clips_per_channel {
+            p.clips.push(clip(track, i as u32 * span, span, ClipSource::Automation { index }));
+        }
+    }
+    let err = s.execute("file.exportMidi", &json!({"path": path, "what": "song"})).unwrap_err();
+    assert!(err.to_string().contains("events"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn conflicting_oversized_shared_channel_curves_are_omitted_and_export_succeeds() {
+    let dir = folder("shared-oversized-conflict");
+    let path = dir.join("song.mid").to_str().unwrap().to_string();
+    let span = MAX_POINTS as u32;
+    let dense_clips = (midi::MAX_EVENTS / 2 / MAX_POINTS) + 2;
+
+    // Volume case: test both (dense, short) and (short, dense) drum ordering.
+    for dense_first in [true, false] {
+        let mut s = Session::default();
+        let lead = run(&mut s, "channel.add", json!({"kind": "wavetable", "name": "Lead"}))["channel"].as_u64().unwrap() as usize;
+        let d1 = run(&mut s, "channel.add", json!({"kind": "drum-synth", "name": "D1"}))["channel"].as_u64().unwrap() as usize;
+        let d2 = run(&mut s, "channel.add", json!({"kind": "drum-synth", "name": "D2"}))["channel"].as_u64().unwrap() as usize;
+        run(&mut s, "note.add", json!({"channel": lead, "start": 0, "key": 60, "len": 96}));
+        run(&mut s, "note.add", json!({"channel": d1, "start": 0, "key": 60, "len": 96}));
+        run(&mut s, "note.add", json!({"channel": d2, "start": 96, "key": 60, "len": 96}));
+        run(&mut s, "playlist.addClip", json!({"start": 0, "len": 192}));
+
+        let p = s.edit();
+        let (lead_id, dense_id, short_id) =
+            if dense_first { (p.channels[lead].id, p.channels[d1].id, p.channels[d2].id) } else { (p.channels[lead].id, p.channels[d2].id, p.channels[d1].id) };
+        let points: Vec<AutoPoint> = (0..MAX_POINTS).map(|i| AutoPoint { mode: CurveMode::Hold, ..AutoPoint::at(i as u32, (i % 2) as f32) }).collect();
+        for (track, id) in [(1, lead_id), (2, dense_id)] {
+            let index = p.automation.len();
+            p.automation.push(AutomationClip {
+                name: "Dense".into(),
+                target: Target::ChannelVolume { channel: id },
+                points: points.clone(),
+                ..AutomationClip::default()
+            });
+            for i in 0..dense_clips {
+                p.clips.push(clip(track, i as u32 * span, span, ClipSource::Automation { index }));
+            }
+        }
+        add_hold_curve(p, 3, 0, 192, Target::ChannelVolume { channel: short_id }, &[(0, 0.25)]);
+
+        let out = run(&mut s, "file.exportMidi", json!({"path": path, "what": "song"}));
+        assert_eq!(out["dropped"]["controller curves on a shared MIDI channel"], json!(2), "dense_first={dense_first}: {out}");
+        assert!(out["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("share a MIDI channel")), "{out}");
+        let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(track_events(&smf.tracks[0], What::Control(cc::VOLUME)).len() > dense_clips * MAX_POINTS / 2);
+        assert_eq!(track_events(&smf.tracks[1], What::Control(cc::VOLUME)).len(), 1);
+        assert_eq!(track_events(&smf.tracks[2], What::Control(cc::VOLUME)).len(), 1);
+    }
+
+    // Pitch case: same bend range (±48), first has dense Pulse exceeding MAX_EVENTS, second conflicts.
+    let mut s = Session::default();
+    let d1 = run(&mut s, "channel.add", json!({"kind": "drum-synth", "name": "D1"}))["channel"].as_u64().unwrap() as usize;
+    let d2 = run(&mut s, "channel.add", json!({"kind": "drum-synth", "name": "D2"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "note.add", json!({"channel": d1, "start": 0, "key": 60, "len": 96}));
+    run(&mut s, "note.add", json!({"channel": d2, "start": 96, "key": 60, "len": 96}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 192}));
+    let p = s.edit();
+    let (d1_id, d2_id) = (p.channels[d1].id, p.channels[d2].id);
+    let dense_idx = p.automation.len();
+    p.automation.push(AutomationClip {
+        name: "Dense pitch".into(),
+        target: Target::ChannelPitch { channel: d1_id },
+        points: vec![AutoPoint { mode: CurveMode::Pulse, steps: 64, ..AutoPoint::at(0, 0.0) }, AutoPoint::at(128, 1.0)],
+        ..AutomationClip::default()
+    });
+    let count = (midi::MAX_EVENTS / 128) + 2;
+    for i in 0..count {
+        p.clips.push(clip(1, i as u32 * 128, 128, ClipSource::Automation { index: dense_idx }));
+    }
+    add_hold_curve(p, 2, 0, 192, Target::ChannelPitch { channel: d2_id }, &[(0, 1.0)]);
+
+    let out = run(&mut s, "file.exportMidi", json!({"path": path, "what": "song"}));
+    assert_eq!(out["dropped"]["pitch bends on a shared MIDI channel"], json!(2), "{out}");
+    let smf = midi::read(&std::fs::read(&path).unwrap()).unwrap();
+    for t in &smf.tracks {
+        assert!(track_events(t, What::Bend).is_empty());
+        assert!(track_events(t, What::Control(DATA_ENTRY)).is_empty());
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn agreeing_oversized_shared_channel_curves_still_fail_event_limit() {
+    let dir = folder("shared-oversized-agree");
+    let path = dir.join("existing.mid");
+    std::fs::write(&path, b"existing").unwrap();
+    let mut s = Session::default();
+    let d1 = run(&mut s, "channel.add", json!({"kind": "drum-synth", "name": "D1"}))["channel"].as_u64().unwrap() as usize;
+    let d2 = run(&mut s, "channel.add", json!({"kind": "drum-synth", "name": "D2"}))["channel"].as_u64().unwrap() as usize;
+    run(&mut s, "note.add", json!({"channel": d1, "start": 0, "key": 60, "len": 96}));
+    run(&mut s, "note.add", json!({"channel": d2, "start": 96, "key": 60, "len": 96}));
+    run(&mut s, "playlist.addClip", json!({"start": 0, "len": 192}));
+    let p = s.edit();
+    let (d1_id, d2_id) = (p.channels[d1].id, p.channels[d2].id);
+    let points: Vec<AutoPoint> = (0..MAX_POINTS).map(|i| AutoPoint { mode: CurveMode::Hold, ..AutoPoint::at(i as u32, (i % 2) as f32) }).collect();
+    let span = MAX_POINTS as u32;
+    let count = (midi::MAX_EVENTS / MAX_POINTS) + 2;
+    for (track, id) in [(1, d1_id), (2, d2_id)] {
+        let index = p.automation.len();
+        p.automation.push(AutomationClip {
+            name: "Dense".into(),
+            target: Target::ChannelVolume { channel: id },
+            points: points.clone(),
+            ..AutomationClip::default()
+        });
+        for i in 0..count {
+            p.clips.push(clip(track, i as u32 * span, span, ClipSource::Automation { index }));
+        }
+    }
+    let err = s.execute("file.exportMidi", &json!({"path": path, "what": "song"})).unwrap_err();
+    assert!(err.to_string().contains("events"), "{err}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"existing");
+    std::fs::remove_dir_all(&dir).unwrap();
 }

@@ -216,12 +216,16 @@ enum GridCommand {
     Lengthen,
     #[command(id = "pianoRoll.shorten", label = "Shorten notes", default = "-")]
     Shorten,
+    #[command(id = "pianoRoll.startEarlier", label = "Lengthen notes at the start", default = "Alt+=", default = "Alt++")]
+    StartEarlier,
+    #[command(id = "pianoRoll.startLater", label = "Shorten notes at the start", default = "Alt+-")]
+    StartLater,
     #[command(id = "pianoRoll.deleteNotes", label = "Delete notes at cursor", default = "Delete", default = "Backspace")]
     DeleteNotes,
 }
 
 impl GridCommand {
-    const ALL: [GridCommand; 13] = [
+    const ALL: [GridCommand; 15] = [
         GridCommand::AddNote,
         GridCommand::SelectNote,
         GridCommand::MoveLeft,
@@ -234,6 +238,8 @@ impl GridCommand {
         GridCommand::MoveDownOctave,
         GridCommand::Lengthen,
         GridCommand::Shorten,
+        GridCommand::StartEarlier,
+        GridCommand::StartLater,
         GridCommand::DeleteNotes,
     ];
 
@@ -254,6 +260,8 @@ impl GridCommand {
             GridCommand::MoveDownOctave => ("pianoRoll.moveDown", json!({"semitones": 12})),
             GridCommand::Lengthen => ("pianoRoll.lengthen", json!({"grid": step})),
             GridCommand::Shorten => ("pianoRoll.shorten", json!({"grid": step})),
+            GridCommand::StartEarlier => ("pianoRoll.startEarlier", json!({"grid": step})),
+            GridCommand::StartLater => ("pianoRoll.startLater", json!({"grid": step})),
             GridCommand::DeleteNotes => ("pianoRoll.deleteNotes", json!({})),
         }
     }
@@ -268,12 +276,27 @@ fn grid_command(app: &mut LoopcraftApp, ctx: &egui::Context, command: GridComman
     let (id, mut params) = command.engine(step, bar, app.piano.note_len);
     (params["channel"], params["pattern"], params["start"], params["key"]) = (json!(channel), json!(pattern), json!(tick), json!(key));
     let writes = matches!(command, GridCommand::AddNote | GridCommand::SelectNote);
+    let is_start_trim = matches!(command, GridCommand::StartEarlier | GridCommand::StartLater);
+    if !is_start_trim {
+        app.piano.trim_target = None;
+    }
+    let channel_id = app.session.project.channels.get(channel).map(|c| c.id);
+    let repeat_index = if is_start_trim && app.piano.selected.is_empty() {
+        app.piano.trim_target.as_ref().and_then(|t| {
+            (Arc::ptr_eq(&t.project, &app.session.project) && Some(t.channel_id) == channel_id && t.pattern == pattern && t.cursor == (tick, key))
+                .then_some(t.index)
+        })
+    } else {
+        None
+    };
     if writes {
         // A note written is of the kind the draw mode says.
         let draw = &app.session.view.piano;
         (params["slide"], params["porta"], params["color"]) = (json!(draw.slide), json!(draw.porta), json!(draw.color));
     } else if !app.piano.selected.is_empty() {
         params["indexes"] = json!(app.piano.selected);
+    } else if let Some(index) = repeat_index {
+        params["indexes"] = json!([index]);
     }
     let Some(out) = app.exec(id, params) else { return };
     let picked = indexes_of(&out);
@@ -303,6 +326,43 @@ fn grid_command(app: &mut LoopcraftApp, ctx: &egui::Context, command: GridComman
             (_, Some([len])) => format!("Note {} long", readout::length(len.as_u64().unwrap_or(0) as u32, bar)),
             (changed, _) => format!("{} {}", count(changed), if lengthen { "lengthened" } else { "shortened" }),
         },
+        GridCommand::StartEarlier | GridCommand::StartLater if picked.is_empty() => {
+            app.piano.trim_target = None;
+            "No note here".to_string()
+        }
+        GridCommand::StartEarlier | GridCommand::StartLater => {
+            let changed = out["changed"].as_u64().unwrap_or(0) as usize;
+            if app.piano.selected.is_empty() {
+                let new_tick = if changed > 0
+                    && let Some(to) = out["starts"].as_array().and_then(|a| a.first()).and_then(Value::as_u64)
+                {
+                    let t = to.min(u64::from(MAX_TICK)) as u32;
+                    app.piano.cursor.0 = at(t);
+                    t
+                } else {
+                    tick
+                };
+                app.piano.trim_target = (picked.len() == 1)
+                    .then(|| {
+                        channel_id.map(|channel_id| TrimTarget {
+                            project: app.session.project.clone(),
+                            channel_id,
+                            pattern,
+                            index: picked[0],
+                            cursor: (new_tick, key),
+                        })
+                    })
+                    .flatten();
+            } else {
+                app.piano.trim_target = None;
+            }
+            let earlier = command == GridCommand::StartEarlier;
+            match (changed, out["lens"].as_array().map(Vec::as_slice)) {
+                (0, _) => format!("Cannot {} further", if earlier { "lengthen" } else { "shorten" }),
+                (_, Some([len])) => format!("Note {} long", readout::length(len.as_u64().unwrap_or(0) as u32, bar)),
+                (changed, _) => format!("{} {}", count(changed), if earlier { "lengthened" } else { "shortened" }),
+            }
+        }
         _ if picked.is_empty() => "No note here".to_string(),
         _ if out["moved"] != true => "Cannot move further".to_string(),
         _ => {
@@ -513,6 +573,9 @@ pub(crate) struct View {
     /// What the View menu asked to show; `show` takes it once and hands it to the view and the
     /// roll, which alone know the grid's width and its rows.
     fit: Option<Fit>,
+    /// The unselected note just trimmed by `StartEarlier` / `StartLater`, kept without adding it
+    /// to `selected` so repeated presses stay on the same note while `Delete` uses the cursor.
+    trim_target: Option<TrimTarget>,
 }
 
 /// A View menu request to bring a stretch of the pattern into view.
@@ -521,6 +584,17 @@ struct Fit {
     span: TimeRange,
     /// The keys to bring into the rows, when the request is for notes.
     keys: Option<RangeInclusive<u8>>,
+}
+
+/// The unselected note a start-trim command just trimmed, remembered across consecutive
+/// `StartEarlier` / `StartLater` presses so repeated trims stay on the same note without
+/// adding it to the persistent `selected` set.
+struct TrimTarget {
+    project: Arc<Project>,
+    channel_id: u32,
+    pattern: usize,
+    index: usize,
+    cursor: (u32, u8),
 }
 
 impl Default for View {
@@ -568,6 +642,7 @@ impl Default for View {
             on_grid: false,
             keep_grid: false,
             fit: None,
+            trim_target: None,
         }
     }
 }
@@ -1588,6 +1663,19 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
     let mut axis: Option<TimeAxis> = None;
     let mut taken = Taken::default();
     let on_grid = app.piano.on_grid;
+    let arrow_pressed = ui.input(|i| {
+        i.events.iter().any(|e| {
+            matches!(
+                e,
+                egui::Event::Key {
+                    key: Key::ArrowUp | Key::ArrowDown | Key::ArrowLeft | Key::ArrowRight,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if !modifiers.alt
+            )
+        })
+    });
     let View { view, top_key, cursor, anchor, .. } = &mut app.piano;
     let body = crate::widgets::built_apart(|| Stack::new().sizing(Sizing::Fill)).show(ui, |ui, _| {
         // The roll paints its own pitch rows and divisions starting after the key gutter.
@@ -1724,6 +1812,18 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui, cx: &mut BodyCx<'_>) {
     app.piano.grid_width = ruler.map_or(0., |rect| rect.width());
     let target = PianoDrop { project: &project, channel, pattern, grid: landing, axis, targets: &targets };
     let dropped = drag::zone_target(ui, ui.scope_id().with("piano.drop"), DropZone::new(ui.layer_id(), zone), &target);
+    if (app.piano.on_grid && arrow_pressed)
+        || app.piano.trim_target.as_ref().is_some_and(|t| {
+            !Arc::ptr_eq(&t.project, &app.session.project)
+                || t.channel_id != ch.id
+                || t.pattern != pattern
+                || t.cursor != (ticks(app.piano.cursor.0), app.piano.cursor.1)
+                || !app.piano.selected.is_empty()
+                || !app.piano.on_grid
+        })
+    {
+        app.piano.trim_target = None;
+    }
     for command in std::mem::take(&mut taken.keyed) {
         grid_command(app, ui.ctx(), command, (channel, pattern), (step, bar));
     }
@@ -2780,6 +2880,40 @@ mod tests {
         rig.drag(edge(&rig), cell(&rig, 0, 60));
         let cell_len = snap_step(rig.app(), rig.app().session.project.bar_ticks()).max(1);
         assert_eq!(notes(&rig).iter().map(|n| n.len).collect::<Vec<_>>(), [cell_len, lens[1]], "the other note is left alone");
+    }
+
+    /// Guards the pointer over a note's right edge: the left-right arrow where a press resizes
+    /// (Draw, Paint and Select, not with Ctrl), held through the resize, and not over the body.
+    #[test]
+    fn a_notes_right_edge_shows_the_resize_arrow() {
+        let mut rig = rig();
+        rig.run("note.add", json!({"start": 0, "key": 60, "len": 96}));
+        rig.frames(1);
+        let note = rig.rect("piano.note0");
+        let (edge, body) = (pos2(note.right() - 1.0, note.center().y), note.center());
+        let icon = |rig: &mut Rig, at: Pos2| {
+            rig.h.event(egui::Event::PointerMoved(at));
+            rig.frames(2);
+            rig.h.output().platform_output.cursor_icon
+        };
+        let resize = egui::CursorIcon::ResizeHorizontal;
+        for tool in [Tool::Draw, Tool::Paint, Tool::Select] {
+            rig.h.state_mut().session.view.piano.tool = tool;
+            assert_eq!(icon(&mut rig, edge), resize, "{tool:?} resizes from the edge");
+            assert_ne!(icon(&mut rig, body), resize, "{tool:?} moves from the body");
+        }
+        rig.h.state_mut().session.view.piano.tool = Tool::Delete;
+        assert_ne!(icon(&mut rig, edge), resize, "Delete resizes nothing");
+        rig.h.state_mut().session.view.piano.tool = Tool::Draw;
+        rig.h.event(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
+        assert_ne!(icon(&mut rig, edge), resize, "Ctrl selects from the edge");
+        rig.h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        // Held, the arrow stays while the pointer drags past the note's end.
+        let past = cell(&rig, 192, 60);
+        hold_through(&mut rig, &[edge, past]);
+        assert_eq!(rig.h.output().platform_output.cursor_icon, resize, "the arrow stays through the resize");
+        rig.h.event(button(past, false));
+        rig.frames(2);
     }
 
     /// The selected channel's notes as (start, length, key), in stored order.

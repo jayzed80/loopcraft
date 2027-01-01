@@ -29,7 +29,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 
 use crate::commands::{Command, cmd, flag, no_history, text, toggle};
-use crate::{Error, Result, Session, UNDO_LIMIT, autosave, userpresets};
+use crate::destination::Destination;
+use crate::userfolder::UserFolder;
+use crate::{Error, Result, Roots, Session, UNDO_LIMIT, autosave, userpresets};
 
 pub(crate) const LABEL: &str = "Run script";
 
@@ -53,7 +55,7 @@ pub const COMMANDS: &[Command] = &[
         stop,
     ),
     cmd("script.save", "Save script", "", "", "name, text? (what was typed or recorded last when omitted)", save),
-    cmd("script.list", "List scripts", "", "", "", |_, _| Ok(json!({"folder": folder().ok(), "scripts": names()}))),
+    cmd("script.list", "List scripts", "", "", "", |s, _| Ok(json!({"folder": folder().ok(), "scripts": names(s.grants())}))),
     cmd("view.scriptOutput", "Script output", "View/Script output", "", "open? (toggles when omitted), clear?", output),
 ];
 
@@ -407,18 +409,29 @@ impl Runner {
                 Do::Repeat(count, body) => {
                     let turns = self.filled(count).and_then(|count| turns(&count)).map_err(fault)?;
                     let outer = self.vars.remove("i");
+                    let mut outcome = Ok(false);
                     for turn in 0..turns {
                         // A turn is a step too: an empty repeat of a billion still ends.
-                        step(s).map_err(fault)?;
+                        if let Err(why) = step(s) {
+                            outcome = Err(fault(why));
+                            break;
+                        }
                         self.vars.insert("i".into(), json!(turn));
-                        if self.block(s, body)? {
-                            return Ok(true);
+                        match self.block(s, body) {
+                            Ok(false) => {}
+                            other => {
+                                outcome = other;
+                                break;
+                            }
                         }
                     }
                     match outer {
                         Some(i) => self.vars.insert("i".into(), i),
                         None => self.vars.remove("i"),
                     };
+                    if outcome? {
+                        return Ok(true);
+                    }
                 }
                 Do::Stop(left, right) => {
                     let (left, right) = (self.filled(left).map_err(fault)?, self.filled(right).map_err(fault)?);
@@ -446,13 +459,14 @@ fn step(s: &mut Session) -> std::result::Result<(), String> {
 }
 
 /// The script a command names: its `text`, a file at `path`, or one of the user's by `name`.
-fn source(p: &Value) -> Result<String> {
+fn source(s: &Session, p: &Value) -> Result<String> {
     let path = match (text(p, "text"), text(p, "path"), text(p, "name")) {
         (Some(text), ..) if text.len() > MAX_BYTES => return Err(Error::BadParam(format!("a script holds {MAX_BYTES} bytes at most"))),
         (Some(text), ..) => return Ok(text.to_string()),
         (None, Some(path), _) => PathBuf::from(path),
         (None, None, Some(name)) => {
             let path = file(name)?;
+            s.may_read(&path)?;
             if !path.is_file() {
                 return Err(Error::NotFound(format!("you have no script called '{}' (see script.list)", name.trim())));
             }
@@ -460,16 +474,17 @@ fn source(p: &Value) -> Result<String> {
         }
         (None, None, None) => return Err(Error::BadParam("'text', 'path' or 'name' (one of your scripts) is required".into())),
     };
+    s.may_read(&path)?;
     let shown = path.display();
     if std::fs::metadata(&path).is_ok_and(|meta| meta.len() > MAX_BYTES as u64) {
         return Err(Error::Io(format!("{shown}: a script holds {MAX_BYTES} bytes at most")));
     }
-    let bytes = crate::read_file(&path).map_err(|e| Error::Io(format!("{shown}: {e}")))?;
+    let bytes = s.read_file(&path)?;
     String::from_utf8(bytes).map_err(|_| Error::Io(format!("{shown}: not a text file")))
 }
 
 fn run(s: &mut Session, p: &Value) -> Result<Value> {
-    let text = source(p)?;
+    let text = source(s, p)?;
     let typed = flag(p, "typed")? == Some(true);
     if typed {
         let history = &mut s.scripts.history;
@@ -493,10 +508,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         Err(fault) => return Err(failed(s, fault)),
     };
     let (before, selected, undo, redo) = (s.project.clone(), (s.pattern, s.channel, s.insert), s.undo.clone(), s.redo.clone());
-    let pattern_ids = s.pattern_ids.clone();
+    let (pattern_ids, bank) = (s.pattern_ids.clone(), s.bank.clone());
     let (program, pending) = (s.controllers.program, s.controllers.outbox.len());
     let (armed, track_edits, mixer_edits) = (s.view.arrange.armed, s.track_edits, s.mixer_edits);
     let (path, dirty, stepped) = (s.path.clone(), s.dirty, s.scripts.stepped);
+    let vars = s.scripts.vars.clone();
     if s.scripts.depth == 0 {
         s.scripts.left = MAX_STEPS;
     }
@@ -508,10 +524,6 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
     let base = s.scripts.bases.pop().unwrap_or_else(|| before.clone());
     for entry in &runner.entries {
         s.scripts.keep(entry.clone());
-    }
-    let result = runner.vars.get("result").cloned();
-    if typed {
-        s.scripts.vars = std::mem::take(&mut runner.vars);
     }
     let stopped = match outcome {
         Ok(stopped) => stopped,
@@ -525,9 +537,11 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             crate::hosting::carry_removed(s, &base, &mut restored);
             (s.project, (s.pattern, s.channel, s.insert), s.undo, s.redo, s.last_drag, s.path) = (restored, selected, undo, redo, None, path);
             s.pattern_ids = pattern_ids;
+            s.restore_files(bank);
             s.view.arrange.armed = armed;
             s.controllers.program = program;
             s.controllers.outbox.truncate(pending);
+            s.scripts.vars = vars;
             // Putting back mixer tracks the script renumbered renumbers them again: the meters'
             // peaks gathered meanwhile, and those selected together, are by the script's order.
             if s.mixer_edits != mixer_edits {
@@ -538,6 +552,10 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(failed(s, fault));
         }
     };
+    let result = runner.vars.get("result").cloned();
+    if typed {
+        s.scripts.vars = runner.vars;
+    }
     // One undo step for all the script did, unless it says otherwise, or it took the project to
     // another file (opened one, saved it under another name): what is undone stays with its file.
     // A script that undid or redid leaves the history as it would be by hand: an undo is no edit.
@@ -551,7 +569,8 @@ fn run(s: &mut Session, p: &Value) -> Result<Value> {
         (s.undo, s.last_drag) = (undo, None);
         if changed {
             // Its undo or redo disarms if it put tracks elsewhere.
-            s.undo.push((before, LABEL, s.track_edits != track_edits, pattern_ids));
+            let selection = crate::HistorySelection { pattern: selected.0, insert: selected.2, leaving_pattern: s.pattern };
+            s.undo.push((before, LABEL, s.track_edits != track_edits, pattern_ids, selection));
             if s.undo.len() > UNDO_LIMIT {
                 s.undo.remove(0);
             }
@@ -581,10 +600,10 @@ fn audit(lines: &[Line], known: &mut BTreeSet<String>, looped: bool, errors: &mu
                 _ => Err(format!("no variable ${name} is set before this line")),
             }
         };
-        let mut filled = |text: &str| fill(text, &mut stand_in);
         match &line.what {
             Do::Run(id, params) => {
-                match filled(params).and_then(|text| parameters(&text).or_else(|why| if params.contains("${") { Ok(json!({})) } else { Err(why) })) {
+                match fill(params, &mut stand_in).and_then(|text| parameters(&text).or_else(|why| if params.contains("${") { Ok(json!({})) } else { Err(why) }))
+                {
                     Err(why) => errors.push(format!("line {at}: {id}: {why}")),
                     Ok(params) => {
                         let takes = crate::COMMANDS.iter().find(|c| c.id == *id).map_or("", |c| c.params);
@@ -598,19 +617,24 @@ fn audit(lines: &[Line], known: &mut BTreeSet<String>, looped: bool, errors: &mu
                 }
             }
             Do::Set(name, value) => {
-                if let Err(why) = filled(value).and_then(|text| json_of(&text)) {
+                if let Err(why) = fill(value, &mut stand_in).and_then(|text| json_of(&text)) {
                     errors.push(format!("line {at}: {why}"));
                 }
                 known.insert(name.clone());
             }
             Do::Repeat(count, body) => {
-                if let Err(why) = filled(count) {
+                if let Err(why) = fill(count, &mut stand_in) {
                     errors.push(format!("line {at}: {why}"));
                 }
                 audit(body, known, true, errors, warnings);
             }
             Do::Stop(left, right) => {
-                if let Err(why) = filled(left).and_then(|_| filled(right)).and_then(|right| json_of(&right)) {
+                let head = left.split('/').next().unwrap_or_default();
+                let checked = fill(left, &mut stand_in)
+                    .and_then(|_| if head.contains("${") { Ok(Value::Null) } else { stand_in(head.trim_start_matches('$')) })
+                    .and_then(|_| fill(right, &mut stand_in))
+                    .and_then(|right| json_of(&right));
+                if let Err(why) = checked {
                     errors.push(format!("line {at}: {why}"));
                 }
             }
@@ -618,9 +642,9 @@ fn audit(lines: &[Line], known: &mut BTreeSet<String>, looped: bool, errors: &mu
     }
 }
 
-fn check(_: &mut Session, p: &Value) -> Result<Value> {
+fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let (mut errors, mut warnings) = (Vec::new(), Vec::new());
-    match parse(&source(p)?) {
+    match parse(&source(s, p)?) {
         Ok(script) => audit(&script.lines, &mut BTreeSet::new(), false, &mut errors, &mut warnings),
         Err((at, why)) => errors.push(format!("line {at}: {why}")),
     }
@@ -691,18 +715,18 @@ fn record(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 fn stop(s: &mut Session, p: &Value) -> Result<Value> {
-    let path = text(p, "name").map(file).transpose()?;
+    let to = text(p, "name").map(|name| s.destination(file(name)?)).transpose()?;
     let calls = s.scripts.recording.as_ref().ok_or_else(|| Error::BadParam("no macro is being recorded: script.record starts one".into()))?;
     let lines: Vec<String> = calls.iter().map(|(id, params)| line(id, params)).collect();
     let text = lines.join("\n");
-    if let Some(path) = &path {
-        write(path, &text)?;
+    if let Some(to) = &to {
+        write(to, &text)?;
     } else {
         s.view.tools.script_output = true;
     }
     s.scripts.recording = None;
     s.scripts.draft = lines;
-    Ok(json!({"text": text, "commands": s.scripts.draft.len(), "path": path}))
+    Ok(json!({"text": text, "commands": s.scripts.draft.len(), "path": to.as_ref().map(Destination::path)}))
 }
 
 // ---- the user's scripts ----
@@ -710,6 +734,11 @@ fn stop(s: &mut Session, p: &Value) -> Result<Value> {
 /// Where the user's scripts are kept.
 pub fn folder() -> Result<PathBuf> {
     Ok(autosave::data_dir().ok_or_else(|| Error::Io("no user data folder to keep scripts in".into()))?.join("scripts"))
+}
+
+/// [`folder`], where the `grants` let it be read.
+fn opened(grants: Option<&Roots>) -> Result<UserFolder<'_>> {
+    UserFolder::open(folder()?, grants)
 }
 
 /// The file of the user's script `name`.
@@ -729,29 +758,27 @@ pub struct Listing {
 }
 
 /// Looks through the whole scripts folder, however many scripts it holds; `None` when the folder
-/// could not be opened just now (one that is not there holds none). An entry that cannot be
-/// looked at is told apart from the rest: one whose file is not there (a link to nothing, a file
-/// deleted meanwhile) is no script, any other trouble leaves it unsure. Either way the others are
-/// listed.
-pub fn scan() -> Option<Listing> {
-    let folder = folder().ok()?;
-    let entries = match std::fs::read_dir(folder) {
-        Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(Listing { whole: true, ..Listing::default() }),
-        Err(_) => return None,
-    };
+/// is outside the `grants` or could not be opened just now (one that is not there holds none). An
+/// entry that cannot be looked at is told apart from the rest: one whose file is not there (a link
+/// to nothing, a file deleted meanwhile) is no script, any other trouble leaves it unsure, as does
+/// a link that leads out of the `grants`. Either way the others are listed.
+pub(crate) fn scan(grants: Option<&Roots>) -> Option<Listing> {
+    let folder = opened(grants).ok()?;
     let mut listing = Listing { whole: true, ..Listing::default() };
-    for entry in entries {
-        let Ok(entry) = entry else {
+    for entry in folder.entries().ok()? {
+        let Ok(path) = entry else {
             // The rest of the folder cannot be read.
             listing.whole = false;
             break;
         };
-        let path = entry.path();
         if path.extension().is_none_or(|ext| ext != EXTENSION) {
             continue;
         }
         let Some(name) = path.file_stem().and_then(|stem| stem.to_str()).filter(|name| userpresets::file_name(name, "").is_ok()) else { continue };
+        if !folder.lets(&path) {
+            listing.unsure.insert(name.to_string());
+            continue;
+        }
         match std::fs::metadata(&path) {
             Ok(meta) if meta.is_file() => listing.names.insert(name.to_string()),
             Ok(_) => false,
@@ -764,8 +791,8 @@ pub fn scan() -> Option<Listing> {
 
 /// Every one of the user's scripts that is surely there, by its name as its file spells it,
 /// however many there are; `None` when the folder could not be opened just now (see [`scan`]).
-pub fn all_names() -> Option<BTreeSet<String>> {
-    scan().map(|listing| listing.names)
+pub fn all_names(grants: Option<&Roots>) -> Option<BTreeSet<String>> {
+    scan(grants).map(|listing| listing.names)
 }
 
 /// Whether the user's script `name` is known to be gone, `listing` being [`scan`]'s: the name is
@@ -779,12 +806,15 @@ pub(crate) fn gone(name: &str, listing: Option<&Listing>) -> bool {
         || listing.is_some_and(|listing| listing.whole && !listing.names.contains(name) && !listing.unsure.contains(name))
 }
 
-/// The user's scripts, by name.
-pub fn names() -> Vec<String> {
-    let Ok(folder) = folder() else { return Vec::new() };
-    let files = std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path());
-    let mut names: Vec<String> = files
-        .filter(|path| path.extension().is_some_and(|ext| ext == EXTENSION) && path.is_file())
+/// The user's scripts that the `grants` let be read, by name.
+pub fn names(grants: Option<&Roots>) -> Vec<String> {
+    let Ok(folder) = opened(grants) else { return Vec::new() };
+    let mut names: Vec<String> = folder
+        .entries()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|path| path.extension().is_some_and(|ext| ext == EXTENSION) && folder.lets(path) && path.is_file())
         .filter_map(|path| Some(path.file_stem()?.to_str()?.to_string()))
         .filter(|name| userpresets::file_name(name, "").is_ok())
         .take(MAX_LISTED)
@@ -793,12 +823,9 @@ pub fn names() -> Vec<String> {
     names
 }
 
-fn write(path: &std::path::Path, text: &str) -> Result<()> {
-    let io = |e: std::io::Error| Error::Io(format!("{}: {e}", path.display()));
-    if let Some(folder) = path.parent() {
-        std::fs::create_dir_all(folder).map_err(io)?;
-    }
-    std::fs::write(path, format!("{text}\n")).map_err(io)
+fn write(to: &Destination, text: &str) -> Result<()> {
+    to.make_folder()?;
+    to.write(format!("{text}\n").as_bytes())
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -811,8 +838,9 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     if text.len() > MAX_BYTES {
         return Err(Error::BadParam(format!("a script holds {MAX_BYTES} bytes at most")));
     }
-    write(&path, &text)?;
-    Ok(json!({"name": name.trim(), "path": path}))
+    let to = s.destination(path)?;
+    write(&to, &text)?;
+    Ok(json!({"name": name.trim(), "path": to.path()}))
 }
 
 fn output(s: &mut Session, p: &Value) -> Result<Value> {

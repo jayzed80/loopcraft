@@ -5,4 +5,4 @@ source:       original work
 license:      MIT OR Apache-2.0
 license-file: assets/app-icon/LICENSE.txt
 added:        2026-10-13 by Claude (agent) for the ArtCraft Team
-notes:        Copy of loopcraft-small.svg (packaging/icons.sh).
+notes:        Wraps the 512 px render of loopcraft.svg (packaging/icons.sh).

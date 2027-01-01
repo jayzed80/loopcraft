@@ -1499,8 +1499,19 @@ fn keyboard_page(app: &mut LoopcraftApp, ui: &mut Ui) {
     {
         state.select(&def.command);
     }
+    // Row activation belongs to the shortcut recorder. Offer the selected song action separately.
+    let run_signature = !state.is_recording()
+        && state.snapshot(keymap).and_then(|page| page.selected).is_some_and(|command| command.id == "marker.signature")
+        && Button::new("Add time signature change")
+            .description("Open the time signature prompt at the song playhead")
+            .automation_key("settings.keyboard.run.marker.signature")
+            .show(ui)
+            .clicked();
     let out = ShortcutsPage::new(keymap).options(&options).automation_key("settings.keyboard").show(ui, &mut state);
     app.settings.shortcuts = state;
+    if run_signature {
+        app.invoke("marker.signature");
+    }
     for edit in out.edits {
         let shortcut = match &edit.to {
             BindingEdit::Set { to, .. } => match shortcut_text(&to.trigger) {

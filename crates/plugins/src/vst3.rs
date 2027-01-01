@@ -114,19 +114,26 @@ fn from_hex(text: &str) -> Option<TUID> {
 
 /// The library inside the bundle at `path` that the system loads: a bundle's binary for this
 /// system, or the file itself (a bare `.vst3` file on Windows).
-fn binary(path: &Path) -> Result<PathBuf, String> {
-    if !path.is_dir() {
-        return Ok(path.to_path_buf());
-    }
+pub(crate) fn module_file(path: &Path) -> PathBuf {
     let name = path.file_stem().unwrap_or_default();
-    let found = if cfg!(windows) {
+    if !path.is_dir() {
+        path.to_path_buf()
+    } else if cfg!(windows) {
         path.join("Contents").join(if cfg!(target_arch = "aarch64") { "arm64-win" } else { "x86_64-win" }).join(path.file_name().unwrap_or_default())
     } else if cfg!(target_os = "linux") || cfg!(target_os = "freebsd") {
         path.join("Contents").join(format!("{}-linux", std::env::consts::ARCH)).join(name).with_extension("so")
     } else {
+        path.to_path_buf()
+    }
+}
+
+/// [`module_file`], if there is one.
+pub(crate) fn binary(path: &Path) -> Result<PathBuf, String> {
+    if path.is_dir() && !cfg!(any(windows, target_os = "linux", target_os = "freebsd")) {
         return Err(format!("{}: VST3 plugins load on Windows and Linux", path.display()));
-    };
-    if found.is_file() { Ok(found) } else { Err(format!("{} has no binary for this system", path.display())) }
+    }
+    let found = module_file(path);
+    if !path.is_dir() || found.is_file() { Ok(found) } else { Err(format!("{} has no binary for this system", path.display())) }
 }
 
 impl Module {

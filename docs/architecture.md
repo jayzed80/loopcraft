@@ -120,7 +120,8 @@ latter muted, so unfreezing needs no undo history.
 
 An effect that looks ahead delays what passes through it, and says by how much for the settings it
 has (`fx::latency`; today only the Maximizer's look-ahead does). A mixer track's delay is the sum
-over its enabled effects. Where tracks meet (in the master, in the track a send goes to, on a
+over its enabled effects while the chain is active. A bypassed chain contributes zero effect latency.
+Where tracks meet (in the master, in the track a send goes to, on a
 sidechain bus) the shorter ways there are held back until the longest has arrived
 (`crates/audio/src/pdc.rs`): each track gets the delay of what reaches its input, the longest way
 there over the sends, and from that follow the delays of what is played straight into it, of each

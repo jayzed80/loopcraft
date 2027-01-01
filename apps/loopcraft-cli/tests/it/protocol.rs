@@ -131,6 +131,65 @@ fn mcp_keeps_direct_and_scripted_saves_inside_the_write_root() {
     assert!(!outside.exists() && inside.is_file());
 }
 
+/// The project that the server starts with: one opened as another copy of a recovery copy would be
+/// written, and one unpacked beside its zip.
+#[test]
+fn mcp_holds_the_project_it_starts_with_to_the_grants() {
+    let dir = crate::workdir("mcp-start");
+    let (read, write, data) = (dir.join("read"), dir.join("write"), dir.join("read/LoopCraft"));
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir(&write).unwrap();
+    let song = crate::project(&read, "song.loopproj");
+    let copy = data.join("autosave.loopproj");
+    std::fs::copy(&song, &copy).unwrap();
+    let wav = read.join("a.wav");
+    let made = crate::invoke(["render".into(), "--demo".into(), "-o".into(), wav.clone().into_os_string()]);
+    assert_eq!(made.code, 0, "{}", made.err);
+    let zip = read.join("song.zip");
+    let lines =
+        [format!("channel.add {}", serde_json::json!({"kind": "sampler", "sample": wav})), format!("file.exportZip {}", serde_json::json!({"path": zip}))];
+    let made = crate::invoke(["run", "-c", &lines.join("\n")]);
+    assert_eq!(made.code, 0, "{}", made.err);
+    let files = || {
+        let mut files: Vec<_> = [&read, &data].map(|dir| std::fs::read_dir(dir).unwrap().map(|file| file.unwrap().path())).into_iter().flatten().collect();
+        files.sort();
+        files
+    };
+    let before = files();
+    for (project, may_write, opens) in [(&song, &write, true), (&copy, &write, false), (&copy, &read, false), (&zip, &write, false), (&zip, &read, true)] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_loopcraft-cli"));
+        command.arg("mcp").arg("--automation-read-root").arg(&read).arg("--automation-write-root").arg(may_write).arg(project);
+        let result = command.env("LOCALAPPDATA", &read).stdin(Stdio::null()).output().unwrap();
+        let said = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.success(), opens, "{project:?}: {said}");
+        assert!(opens || said.contains("outside the"), "{project:?}: {said}");
+        assert_eq!(files() != before, project == &zip && opens, "{project:?}: {said}");
+    }
+}
+
+/// The server reads the preferences as it starts, and leaves the scripts named in them to the user.
+#[test]
+fn mcp_starts_without_a_look_at_the_users_scripts() {
+    let dir = crate::workdir("mcp-scripts");
+    let (granted, data) = (dir.join("granted"), dir.join("LoopCraft"));
+    std::fs::create_dir(&granted).unwrap();
+    std::fs::create_dir(&data).unwrap();
+    let prefs = data.join("prefs.json");
+    std::fs::write(&prefs, r#"{"script_shortcuts": {"Gone": "Alt+K"}}"#).unwrap();
+    let before = std::fs::read(&prefs).unwrap();
+    for by_agent in [true, false] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_loopcraft-cli"));
+        if by_agent {
+            command.arg("mcp").arg("--automation-read-root").arg(&granted).arg("--automation-write-root").arg(&granted);
+        } else {
+            command.args(["run", "-c", "transport.stop"]);
+        }
+        let result = command.env("LOCALAPPDATA", &dir).stdin(Stdio::null()).output().unwrap();
+        assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+        assert_eq!(std::fs::read(&prefs).unwrap() == before, by_agent);
+    }
+}
+
 fn binary_with_grants(read: &std::path::Path, write: &std::path::Path) -> std::process::Child {
     Command::new(env!("CARGO_BIN_EXE_loopcraft-cli"))
         .args(["mcp", "--automation-read-root"])

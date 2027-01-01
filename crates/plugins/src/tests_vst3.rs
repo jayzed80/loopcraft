@@ -23,7 +23,7 @@ use vst3::Steinberg::{
 };
 use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
-use crate::vst3::{Binary, Module, byte, hex, load, remember};
+use crate::vst3::{Binary, Module, binary, byte, hex, load, remember};
 
 const SYNTH: TUID = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
 const HALF: TUID = [16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1];
@@ -676,6 +676,26 @@ impl Drop for Closing {
     fn drop(&mut self) {
         RELEASED.lock().unwrap().push("closed");
     }
+}
+
+/// What is asked whether it may be loaded is what the system is then given.
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+fn a_plugin_file_is_named_by_the_code_that_is_loaded_for_it() {
+    use loopcraft_audio::hosted::Loader as _;
+    use loopcraft_project::{Format, Hosted};
+    let dir = std::env::temp_dir().join(format!("loopcraft-module-file-{}", std::process::id()));
+    let (bundle, file) = (dir.join("maker.vst3"), dir.join("bare.vst3"));
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(&file, "").unwrap();
+    let code = |path: &Path, format| crate::Host.file(&Hosted { path: path.to_string_lossy().into_owned(), format, ..Hosted::default() });
+    let inside = code(&bundle, Format::Vst3);
+    assert!(inside.starts_with(bundle.join("Contents")) && binary(&bundle).is_err());
+    std::fs::create_dir_all(inside.parent().unwrap()).unwrap();
+    std::fs::write(&inside, "").unwrap();
+    assert_eq!((binary(&bundle), binary(&file)), (Ok(inside), Ok(file.clone())));
+    assert_eq!((code(&file, Format::Vst3), code(&file, Format::Clap)), (file.clone(), file));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
