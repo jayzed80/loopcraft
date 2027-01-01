@@ -43,8 +43,9 @@ or moving the keyboard cursor beyond the range also leaves the preset.
 With Draw, Paint or Select, the pointer over a note's right edge turns into a left-right arrow: drag
 it to change the note's length. The new length shows see-through, ending on the grid line nearest
 the pointer, until you let go. A selected note takes the whole selection with it, every note longer
-or shorter by as much, and no note gets shorter than one grid cell (<kbd>Alt</kbd> ignores snap). Let
-go on the grid line you began on, or press <kbd>Esc</kbd>, and nothing changes. The whole drag is one
+or shorter by as much, and no note gets shorter than one grid cell (<kbd>Alt</kbd> ignores snap). A
+note already shorter than a cell keeps its length when the selection shortens, and gets longer by as
+much as the others when it lengthens. Let go on the grid line you began on, or press <kbd>Esc</kbd>, and nothing changes. The whole drag is one
 undo step.
 
 With notes selected, a round handle sits on the ruler where the selection ends. Drag it to stretch
