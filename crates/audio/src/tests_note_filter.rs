@@ -464,6 +464,39 @@ fn a_released_gate_clip_lets_go_of_the_echoes_still_waiting_for_its_lane() {
 }
 
 #[test]
+fn lanes_stopped_at_once_let_go_of_the_echoes_still_waiting_for_them() {
+    use loopcraft_project::perform::{LaunchMode, Quantize};
+    // A short note echoed two beats on (at 1 s), in a looping clip: every lane is stopped at a
+    // quarter of a second (as at a switch of arrangement in a take), and the echo never comes.
+    let set = [("mono", 1.0), ("porta", 5.0), ("echoes", 1.0), ("echo_time", 10.0), ("echo_feedback", 1.0)];
+    let (p, bank) = project(PluginKind::TripleOsc, &[], &set, vec![Note { key: 48, start: 0, len: 24, ..Note::default() }]);
+    let mut p = (*p).clone();
+    let clip = p.clips.len() - 1;
+    p.clips[clip].len = 4 * PPQ;
+    let mut r = Renderer::new(Arc::new(p), bank, SR as f32);
+    r.mode = PlayMode::Song;
+    r.perform(true, 0.0);
+    assert!(r.launch(0, Some(clip), LaunchMode::Loop, Quantize::None).is_some());
+    r.play();
+    let mut out = vec![0.0f32; 2 * 256];
+    let mut heard = 0.0f32;
+    for block in 0..(1.4 * SR as f32) as usize / 256 {
+        if block == (0.25 * SR as f32) as usize / 256 {
+            r.stop_lanes_now();
+        }
+        r.render(&mut out);
+        let at = (block * 256) as f32 / SR as f32;
+        if at < 0.1 {
+            heard = heard.max(out.iter().fold(0.0f32, |m, s| m.max(s.abs())));
+        }
+        if at > 0.5 {
+            assert!(out.iter().all(|s| s.abs() < 1e-3), "at {at} s the echo sounds");
+        }
+    }
+    assert!(heard > 0.05, "the note was heard: {heard}");
+}
+
+#[test]
 fn a_waiting_echo_follows_its_channel_when_the_rack_is_reordered() {
     // A note whose echo is two beats on; half a beat in, the channel swaps places with a silent
     // one, which holds a long note of its own all the while.

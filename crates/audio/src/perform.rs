@@ -165,15 +165,34 @@ impl Renderer {
         std::mem::replace(&mut self.perform.passes, fresh)
     }
 
-    /// Every lane stops where the song is now, and what each waited for is called off.
+    /// Every lane stops where the song is now, and what each waited for is called off. What the
+    /// lanes started is let go at the next block's first frame, as a released gate pad is: no
+    /// note, echo or arpeggio step of theirs starts after.
     pub fn stop_lanes_now(&mut self) {
-        self.stop_lanes(self.pos);
+        self.stop_lanes_cut(self.pos, Some(0));
+    }
+
+    /// The lanes are `lanes` again, as [`Renderer::lanes`] gave them: what they play now stops at
+    /// once ([`Renderer::stop_lanes_now`]), and a clip that is no longer one of its track's plays
+    /// nothing and is not waited for.
+    pub fn relaunch(&mut self, lanes: &[Lane]) {
+        self.stop_lanes_now();
+        let project = self.project.clone();
+        let on = |track: usize, clip: usize| project.clips.get(clip).is_some_and(|c| c.track == track);
+        for (track, (lane, was)) in self.perform.lanes.iter_mut().zip(lanes).enumerate() {
+            lane.playing = was.playing.filter(|play| on(track, play.clip));
+            lane.wait_for(was.waits().filter(|queued| queued.clip.is_none_or(|clip| on(track, clip))));
+        }
     }
 
     /// Every lane stops at song tick `at`, and what each waited for is called off.
     pub(crate) fn stop_lanes(&mut self, at: f64) {
+        self.stop_lanes_cut(at, None);
+    }
+
+    fn stop_lanes_cut(&mut self, at: f64, cut: Option<usize>) {
         for track in 0..self.perform.lanes.len() {
-            self.end_lane(track, at, None);
+            self.end_lane(track, at, cut);
             if let Some(lane) = self.perform.lanes.get_mut(track) {
                 lane.wait_for(std::iter::empty());
             }
