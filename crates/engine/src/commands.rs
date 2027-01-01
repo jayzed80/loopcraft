@@ -1031,14 +1031,28 @@ pub(crate) fn free_track(project: &Project) -> usize {
 /// tempo, and under a tempo automation clip at the tempo of its curve from there on.
 fn audio_ticks(project: &Project, start: u32, secs: f64) -> u32 {
     let flat = (secs / ticks_to_secs(project, 1)).ceil().clamp(0.0, f64::from(MAX_TICK)) as u32;
-    let from = loopcraft_audio::song_secs(project, f64::from(start));
-    let along = |ticks: u32| loopcraft_audio::song_secs(project, f64::from(start.saturating_add(ticks))) - from;
+    let start = f64::from(start);
+    let curved = |ticks: u32| loopcraft_audio::tempo_runs(project, start, start + f64::from(ticks)).any(|run| run.placement.is_some());
     // Where the song plays at the project tempo, as many as that tempo gives.
-    if (along(flat) - ticks_to_secs(project, flat)).abs() < 1e-9 {
+    if !curved(flat) {
         return flat;
     }
-    // Else the fewest ticks the audio fits in, along the curve.
-    let (mut short, mut long) = (0, MAX_TICK.saturating_sub(start));
+    // Else the fewest ticks the audio fits in, along the curve. Past the last tempo clip the song
+    // plays at the project tempo: that stretch is timed directly, however far from the start of
+    // the song the clip lands, and only what lies before it from the seconds along the song.
+    // (The clip may end past `MAX_TICK`.)
+    let last = project
+        .clips
+        .iter()
+        .filter(|clip| matches!(clip.source, ClipSource::Automation { index } if project.automation.get(index).is_some_and(|a| a.target == Target::Tempo)))
+        .map(|clip| f64::from(clip.end()))
+        .fold(0.0, f64::max);
+    let along = |ticks: u32| -> f64 {
+        let end = start + f64::from(ticks);
+        let curve = loopcraft_audio::song_secs(project, end.min(last)) - loopcraft_audio::song_secs(project, start.min(last));
+        curve + (end - start.max(last)).max(0.0) * ticks_to_secs(project, 1)
+    };
+    let (mut short, mut long) = (0, MAX_TICK);
     if along(long) < secs {
         return long;
     }

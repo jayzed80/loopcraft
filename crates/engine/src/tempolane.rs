@@ -198,4 +198,59 @@ mod tests {
         let end = &audio.channels[0][RATE as usize * 9 / 10..RATE as usize * 98 / 100];
         assert!(end.iter().all(|x| x.abs() > 0.1), "the end of the sound is cut off");
     }
+
+    /// A session at `bpm` with a sampler channel playing `frames` of sound at 8 kHz, and its channel.
+    fn sampled(bpm: f32, frames: usize) -> (Session, usize) {
+        use loopcraft_project::{Channel, Plugin, PluginKind};
+        let mut s = Session::default();
+        s.edit().tempo = bpm;
+        s.add_sample("sound.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![vec![0.5; frames]] });
+        let plugin = Plugin { sample: "sound.wav".into(), ..Plugin::new(PluginKind::Sampler) };
+        let channel = s.edit().add_channel(Channel { plugin, ..Channel::default() }).unwrap();
+        (s, channel)
+    }
+
+    /// Lays a tempo clip at `start`, `len` ticks long, whose curve is `points` as [tick, bpm]; the first one holds.
+    fn tempo_clip(s: &mut Session, start: Tick, len: Tick, points: &[(Tick, f32)]) {
+        let scale = s.project.automation_scale(&Target::Tempo).unwrap();
+        let points: Vec<_> = points.iter().map(|&(tick, bpm)| json!([tick, scale.level(bpm)])).collect();
+        let out = run(s, "automation.add", json!({"target": {"type": "tempo"}, "points": points, "place": true}));
+        s.edit().automation[out["automation"].as_u64().unwrap() as usize].points[0].mode = loopcraft_project::CurveMode::Hold;
+        run(s, "playlist.setClip", json!({"clip": out["clip"], "start": start, "len": len}));
+    }
+
+    /// The ticks of the audio clip `playlist.addClip` places at `start`.
+    fn placed_len(s: &mut Session, channel: usize, start: Tick) -> Tick {
+        let out = run(s, "playlist.addClip", json!({"audio": channel, "track": 5, "start": start}));
+        s.project.clips[out["clip"].as_u64().unwrap() as usize].len
+    }
+
+    #[test]
+    fn an_audio_clip_at_the_project_tempo_is_as_long_wherever_it_lands() {
+        // 0.4 s at 25 BPM is 16 ticks, however far from the start of the song the clip lands.
+        let (mut s, channel) = sampled(25.0, 3200);
+        assert_eq!([0, 1_000_000_000].map(|start| placed_len(&mut s, channel, start)), [16, 16]);
+    }
+
+    #[test]
+    fn an_audio_clip_under_a_slower_then_faster_curve_takes_the_fewest_ticks_its_sound_fits_in() {
+        // At 120 BPM, a curve that holds 60 BPM for a beat and then 480: 1.1625 s lasts 224 ticks at
+        // the project tempo, and that happens to be as long along the curve, but 221 already hold it.
+        let (mut s, channel) = sampled(120.0, 9300);
+        tempo_clip(&mut s, 0, 3072, &[(0, 60.0), (96, 480.0), (3072, 480.0)]);
+        assert_eq!(placed_len(&mut s, channel, 0), 221);
+        let lasts = |end: f64| loopcraft_audio::song_secs(&s.project, end);
+        assert!(lasts(221.0) >= 1.1625 - 1e-9 && lasts(220.0) < 1.1625, "{} {}", lasts(220.0), lasts(221.0));
+    }
+
+    #[test]
+    fn an_audio_clip_may_end_past_the_last_tick_a_clip_can_start_at() {
+        // At 130 BPM, a second placed 48 ticks before the last start, under a 260 BPM curve over those
+        // 48 ticks: they play 0.115 s, and the 184 ticks at 130 BPM after them the rest.
+        let (mut s, channel) = sampled(130.0, 8000);
+        let start = loopcraft_project::MAX_TICK - 48;
+        tempo_clip(&mut s, start, 48, &[(0, 260.0), (48, 260.0)]);
+        assert_eq!(s.project.clips.last().map(|clip| (clip.start, clip.len)), Some((start, 48)));
+        assert_eq!(placed_len(&mut s, channel, start), 232);
+    }
 }
