@@ -4221,8 +4221,8 @@ impl TempoMap {
     }
 }
 
-/// Seconds the song takes from tick `a` to tick `b`.
-fn clock_secs(project: &Project, a: f64, b: f64) -> f64 {
+/// Seconds the song takes from tick `a` to tick `b`, timed from `a`: as exact far into the song as at its start.
+pub fn clock_secs(project: &Project, a: f64, b: f64) -> f64 {
     clock_pieces(project, a, b).map(|(_, secs)| secs).sum()
 }
 

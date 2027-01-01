@@ -191,12 +191,12 @@ mod tests {
             let (from, end) = s.project.clips.get(out["clip"].as_u64().unwrap() as usize).map(|clip| (clip.start, clip.end())).unwrap();
             let lasts = |end: Tick| secs(&s, end) - secs(&s, from);
             assert!(lasts(end) >= 1.0 - 1e-9 && lasts(end - 1) < 1.0, "the clip lasts {} s", lasts(end));
+            // So the whole of the sound is heard, up to its last moment: played alone, with no other clip over its end.
+            let audio = loopcraft_audio::render_span(s.project.clone(), s.bank(), RATE, loopcraft_audio::PlayMode::Song, Some((from, end)), 0.0).0;
+            let last = &audio.channels[0][RATE as usize * 9 / 10..RATE as usize * 98 / 100];
+            assert!(last.iter().all(|x| x.abs() > 0.1), "the end of the sound at {start} is cut off");
+            run(&mut s, "edit.undo", json!({}));
         }
-        // So the whole of the sound is heard, up to its last moment.
-        let audio =
-            loopcraft_audio::render_span(s.project.clone(), s.bank(), RATE, loopcraft_audio::PlayMode::Song, Some((0, s.project.clips[1].end())), 0.0).0;
-        let end = &audio.channels[0][RATE as usize * 9 / 10..RATE as usize * 98 / 100];
-        assert!(end.iter().all(|x| x.abs() > 0.1), "the end of the sound is cut off");
     }
 
     /// A session at `bpm` with a sampler channel playing `frames` of sound at 8 kHz, and its channel.
@@ -241,6 +241,31 @@ mod tests {
         assert_eq!(placed_len(&mut s, channel, 0), 221);
         let lasts = |end: f64| loopcraft_audio::song_secs(&s.project, end);
         assert!(lasts(221.0) >= 1.1625 - 1e-9 && lasts(220.0) < 1.1625, "{} {}", lasts(220.0), lasts(221.0));
+    }
+
+    #[test]
+    fn an_audio_clip_stretched_to_the_tempo_is_as_long_as_its_beats() {
+        use loopcraft_project::sampler;
+        // A second at 120 BPM, silent but for a tone near its end, under a curve that holds 60 BPM for eight bars.
+        let (mut s, channel) = sampled(120.0, 8000);
+        let tone = |i: usize| if (7000..7800).contains(&i) { 0.5 * (i as f32 * 0.4).sin() } else { 0.0 };
+        s.add_sample("sound.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![(0..8000).map(tone).collect()] });
+        tempo_clip(&mut s, 0, 3072, &[(0, 60.0), (3072, 60.0)]);
+        let mut placed = |tempo: f32, looped: f32, start: Tick| {
+            let plugin = &mut s.edit().channels[channel].plugin;
+            assert!(plugin.set(sampler::STRETCH, 1.0) && plugin.set(sampler::TEMPO, tempo) && plugin.set(sampler::LOOP, looped));
+            let len = placed_len(&mut s, channel, start);
+            let out = loopcraft_audio::render_span(s.project.clone(), s.bank(), 8000, loopcraft_audio::PlayMode::Song, Some((start, start + len)), 0.0).0;
+            s.edit().clips.pop();
+            // The tone is heard near the end of the clip, if all of the sample plays in it.
+            let heard = out.channels[0].iter().rposition(|x| x.abs() > 0.1).unwrap_or(0);
+            (len, heard as f64 / out.frames() as f64 > 0.9)
+        };
+        // Its beats, at its own tempo, wherever it lies: under the curve and past it.
+        assert_eq!([0, 4608].map(|start| placed(120.0, 0.0, start)), [(192, true); 2]);
+        assert_eq!([0, 4608].map(|start| placed(100.0, 0.0, start)), [(160, true); 2]);
+        // A looping sampler does not follow the curve: its copy, a second long, plays in real time.
+        assert_eq!([0, 4608].map(|start| placed(120.0, 1.0, start)), [(96, true), (192, true)]);
     }
 
     #[test]

@@ -214,6 +214,12 @@ pub struct Reading {
 }
 
 impl Reading {
+    /// Whether the clip plays a copy along the song's tempo curve: its ticks are then ticks at the
+    /// sample's own tempo, whatever the curve does.
+    pub fn follows_curve(&self) -> bool {
+        self.bend.is_some()
+    }
+
     /// Source frames sought per tick of trim.
     pub fn seek_per_tick(&self, seconds: f64) -> f64 {
         self.bend.as_ref().map_or(self.seek * seconds, |bend| bend.per_tick)

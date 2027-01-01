@@ -1027,38 +1027,34 @@ pub(crate) fn free_track(project: &Project) -> usize {
     heard().find(empty).or_else(|| heard().next()).or_else(|| open().find(empty)).or_else(|| open().next()).unwrap_or(0)
 }
 
-/// How many ticks from song tick `start` it takes `secs` of audio to play out: at the project
-/// tempo, and under a tempo automation clip at the tempo of its curve from there on.
-fn audio_ticks(project: &Project, start: u32, secs: f64) -> u32 {
-    let flat = (secs / ticks_to_secs(project, 1)).ceil().clamp(0.0, f64::from(MAX_TICK)) as u32;
-    let start = f64::from(start);
-    let curved = |ticks: u32| loopcraft_audio::tempo_runs(project, start, start + f64::from(ticks)).any(|run| run.placement.is_some());
-    // Where the song plays at the project tempo, as many as that tempo gives.
-    if !curved(flat) {
-        return flat;
+/// The fewest ticks a clip of sampler channel `ch`, laid at song tick `start`, plays the whole of
+/// its sample `buf` in. A sampler that stretches to the tempo plays a copy as long as the sample's
+/// beats at the project tempo; where that copy follows the tempo curve it keeps its length in
+/// ticks. Any other audio plays in real time, at the tempo of the curve from `start` on.
+fn audio_ticks(project: &Project, ch: &Channel, start: u32, buf: &loopcraft_dsp::AudioBuffer) -> u32 {
+    let source = ClipSource::Audio { channel: ch.id };
+    let mut clip = Clip { track: 0, start, len: 0, offset: 0, source, muted: false, group: 0, audio: AudioProps::default() };
+    let secs = buf.frames() as f64 / f64::from(buf.sample_rate.max(1)) * crate::clips::sampler_pace(project, &clip).1;
+    // (Tempos are stored as `f32`: their rounding must not add a tick to a sample of whole beats.)
+    let ticks = secs / ticks_to_secs(project, 1) * (1.0 - 1e-7);
+    clip.len = ticks.ceil().clamp(0.0, f64::from(MAX_TICK)) as u32;
+    let at = f64::from(start);
+    let curved = loopcraft_audio::tempo_runs(project, at, at + f64::from(clip.len)).any(|run| run.placement.is_some());
+    if !curved || loopcraft_audio::Stretched::reading(project, &clip, ch, buf).follows_curve() {
+        return clip.len;
     }
-    // Else the fewest ticks the audio fits in, along the curve. Past the last tempo clip the song
-    // plays at the project tempo: that stretch is timed directly, however far from the start of
-    // the song the clip lands, and only what lies before it from the seconds along the song.
     // (The clip may end past `MAX_TICK`.)
-    let last = project
-        .clips
-        .iter()
-        .filter(|clip| matches!(clip.source, ClipSource::Automation { index } if project.automation.get(index).is_some_and(|a| a.target == Target::Tempo)))
-        .map(|clip| f64::from(clip.end()))
-        .fold(0.0, f64::max);
-    let along = |ticks: u32| -> f64 {
-        let end = start + f64::from(ticks);
-        let curve = loopcraft_audio::song_secs(project, end.min(last)) - loopcraft_audio::song_secs(project, start.min(last));
-        curve + (end - start.max(last)).max(0.0) * ticks_to_secs(project, 1)
-    };
-    let (mut short, mut long) = (0, MAX_TICK);
-    if along(long) < secs {
-        return long;
+    let holds = |ticks: u32| loopcraft_audio::clock_secs(project, at, at + f64::from(ticks)) + 1e-9 >= secs;
+    let (mut short, mut long) = (0, clip.len);
+    while !holds(long) {
+        if long >= MAX_TICK {
+            return MAX_TICK;
+        }
+        (short, long) = (long, long.saturating_mul(2).min(MAX_TICK));
     }
     while long - short > 1 {
         let mid = short + (long - short) / 2;
-        if along(mid) + 1e-9 >= secs { long = mid } else { short = mid }
+        if holds(mid) { long = mid } else { short = mid }
     }
     long
 }
@@ -1084,8 +1080,7 @@ pub(crate) fn playlist_add_clip(s: &mut Session, p: &Value) -> Result<Value> {
     } else if p.get("audio").is_some() {
         let i = index(p, "audio", 0)?;
         let ch = s.project.channels.get(i).filter(|c| c.plugin.kind == PluginKind::Sampler).ok_or_else(|| Error::NotFound(format!("sampler channel {i}")))?;
-        let secs = s.sample(&ch.plugin.sample).map_or(0.0, |b| b.frames() as f64 / f64::from(b.sample_rate.max(1)));
-        let ticks = audio_ticks(&s.project, start, secs);
+        let ticks = s.sample(&ch.plugin.sample).map_or(0, |buf| audio_ticks(&s.project, ch, start, buf));
         (ClipSource::Audio { channel: ch.id }, if ticks == 0 { bar } else { ticks })
     } else {
         let i = index(p, "pattern", s.pattern)?;
