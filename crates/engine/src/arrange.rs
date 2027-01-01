@@ -681,7 +681,23 @@ fn ripple(s: &mut Session, from: Tick, to: Tick, gap: Tick, whole: bool) -> Resu
     if let Some(after) = after {
         let now = *project.bars().at(from);
         if (now.beats, now.unit) != (after.beats, after.unit) {
-            project.markers.push(Marker::signature(now.floor(from), after.beats, after.unit));
+            let start = now.floor(from);
+            // A later change keeps its tick when the kept bars reach it on a bar line, or when no
+            // kept change lets it (it is on a bar line of the bars before): the bars after it stay
+            // as they were. Else it and those after it go back to the kept bar line before it, not
+            // on to the next, and the kept bars end there.
+            let later = |m: &Marker| m.kind == MarkerKind::Signature && m.tick > start;
+            let next = project.markers.iter().filter(|m| later(m)).map(|m| m.tick).min();
+            let (keep, back) = match next.map(|next| (next, (next - start) % after.len)) {
+                Some((next, back)) if back != 0 && now.offset(next) == 0 => (false, 0),
+                Some((next, back)) => (next - back > start, back),
+                None => (true, 0),
+            };
+            project.markers.iter_mut().filter(|m| later(m)).for_each(|m| m.tick -= back);
+            if keep {
+                // (First, so that a later change on the same tick is the one in force.)
+                project.markers.insert(0, Marker::signature(start, after.beats, after.unit));
+            }
         }
     }
     // A change of time signature that the move took off its bar line goes on to the next.
@@ -2277,6 +2293,35 @@ mod tests {
         let bars = s.project.bars();
         assert!((48..336).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (3, 4)), "{:?}", meters(&s));
         assert_eq!(meters(&s), [(0, 3, 4)]);
+        // A later change the kept 3/4 bars would miss goes back to the 3/4 bar line before it,
+        // not on to the next: the clip on it stays in 4/4 (only 48 ticks of the 3/4 go to 4/4).
+        let mut s = Session::default();
+        run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+        run(&mut s, "marker.signature", json!({"tick": 1344, "numerator": 4, "denominator": 4}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1344, "len": 384}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 48, "end": 1056}));
+        let clip = &s.project.clips[0];
+        assert_eq!((clip.start, clip.len), (336, 384));
+        assert_eq!(meters(&s), [(0, 3, 4), (288, 4, 4)]);
+        // When the later changes are on bar lines of the bars before the range, they keep their
+        // ticks and add none: the 2/4 clip between them stays in 2/4 and the 4/4 after it.
+        let mut s = Session::default();
+        for (tick, numerator) in [(768, 3), (1344, 2), (1536, 4)] {
+            run(&mut s, "marker.signature", json!({"tick": tick, "numerator": numerator, "denominator": 4}));
+        }
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1344, "len": 192}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 96, "end": 1056}));
+        let clip = &s.project.clips[0];
+        assert_eq!((clip.start, clip.len), (384, 192));
+        assert_eq!(meters(&s), [(384, 2, 4), (576, 4, 4)]);
+        let bars = s.project.bars();
+        assert!((384..576).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (2, 4)));
+        // A later change that goes back onto the kept bar line is the one in force there.
+        let mut s = Session::default();
+        run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+        run(&mut s, "marker.signature", json!({"tick": 1056, "numerator": 4, "denominator": 4}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 48, "end": 900}));
+        assert_eq!(meters(&s), [(0, 4, 4)]);
         // A range that only takes out bars of one signature adds no change.
         let mut s = fresh();
         run(&mut s, "playlist.deleteTime", json!({"start": 1056, "end": 1344}));
