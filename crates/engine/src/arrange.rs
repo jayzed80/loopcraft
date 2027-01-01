@@ -676,11 +676,12 @@ fn ripple(s: &mut Session, from: Tick, to: Tick, gap: Tick, whole: bool) -> Resu
     project.markers.iter_mut().filter(|m| m.tick >= to).for_each(|m| m.tick = land(m.tick));
     // A jump goes where what it went to went, and from what is gone to where it was.
     project.markers.iter_mut().filter(|m| m.kind == MarkerKind::Jump && m.to >= from).for_each(|m| m.to = if m.to >= to { land(m.to) } else { from });
-    // They stay in it where they now start.
+    // They stay in it where they now start, from the bar line the range started in: the next one
+    // would leave the first of them in the old signature.
     if let Some(after) = after {
         let now = *project.bars().at(from);
         if (now.beats, now.unit) != (after.beats, after.unit) {
-            project.markers.push(Marker::signature(from, after.beats, after.unit));
+            project.markers.push(Marker::signature(now.floor(from), after.beats, after.unit));
         }
     }
     // A change of time signature that the move took off its bar line goes on to the next.
@@ -2265,6 +2266,17 @@ mod tests {
             run(&mut s, "edit.undo", json!({}));
             assert_eq!(s.project, before, "{id}: one undo step");
         }
+        // A range that starts inside a bar: the change starts that bar, so the whole 3/4 bar that
+        // closes up onto tick 48 is in 3/4, not left in 4/4 up to the next bar line.
+        let mut s = Session::default();
+        run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1056, "len": 288}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 48, "end": 1056}));
+        let clip = &s.project.clips[0];
+        assert_eq!((clip.start, clip.len), (48, 288));
+        let bars = s.project.bars();
+        assert!((48..336).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (3, 4)), "{:?}", meters(&s));
+        assert_eq!(meters(&s), [(0, 3, 4)]);
         // A range that only takes out bars of one signature adds no change.
         let mut s = fresh();
         run(&mut s, "playlist.deleteTime", json!({"start": 1056, "end": 1344}));
