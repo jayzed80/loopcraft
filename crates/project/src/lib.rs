@@ -192,6 +192,17 @@ impl Pattern {
         self.notes.values().flatten().map(|n| n.start.saturating_add(n.len)).max().unwrap_or(0)
     }
 
+    /// How far the notes need the pattern's loop to reach: to the end of the last one. A step (no
+    /// longer than [`STEP`]) counts to the end of the cell it starts in at most, so playing the
+    /// last step of a bar late adds no bar.
+    fn reach(&self) -> Tick {
+        let reach = |n: &Note| {
+            let end = n.start.saturating_add(n.len);
+            if n.len <= STEP { end.min((n.start / STEP).saturating_add(1).saturating_mul(STEP)) } else { end }
+        };
+        self.notes.values().flatten().map(reach).max().unwrap_or(0)
+    }
+
     pub fn step_on(&self, channel: u32, step: u32) -> bool {
         self.notes.get(&channel).is_some_and(|ns| ns.iter().any(|n| n.start == step.saturating_mul(STEP)))
     }
@@ -1477,7 +1488,7 @@ impl Project {
         let bar = self.bar_ticks();
         let pattern = self.patterns.get(index);
         let bars = pattern.map_or(0, |p| p.bars).min(MAX_PATTERN_BARS);
-        let bars = if bars > 0 { bars } else { pattern.map_or(0, Pattern::end).div_ceil(bar).max(1) };
+        let bars = if bars > 0 { bars } else { pattern.map_or(0, Pattern::reach).div_ceil(bar).max(1) };
         bars.saturating_mul(bar)
     }
 
@@ -1760,7 +1771,10 @@ mod tests {
         let mut p = Project::default();
         assert_eq!(p.pattern_len(0), 384);
         assert_eq!(p.pattern_len(99), 384);
-        p.patterns[0].notes.insert(1, vec![Note { start: 380, len: 24, ..Note::default() }]);
+        // A step late in the bar's last cell rings past the bar line without adding a bar; a longer note adds one.
+        p.patterns[0].notes.insert(1, vec![Note { start: 380, len: STEP, ..Note::default() }]);
+        assert_eq!(p.pattern_len(0), 384);
+        p.patterns[0].notes.insert(1, vec![Note { start: 380, len: STEP + 1, ..Note::default() }]);
         assert_eq!(p.pattern_len(0), 768);
         // A set length wins either way, and a file's nonsense is capped.
         for (bars, len) in [(1, 384), (4, 1536), (u32::MAX, MAX_PATTERN_BARS * 384)] {

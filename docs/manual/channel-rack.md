@@ -82,7 +82,8 @@ Playlist clips follow their pattern when patterns move or go, and all of this ca
 ## Pattern length
 
 The box beside **+** shows the pattern's length. Click it for the next of auto, 1, 2, 4 and 8 bars;
-right-click to choose. **Auto** follows the notes. Longer patterns scroll sideways.
+right-click to choose. **Auto** follows the notes; a step played late with **Shift** still
+counts as within its own step, so it adds no bar. Longer patterns scroll sideways.
 
 ## The row menu
 

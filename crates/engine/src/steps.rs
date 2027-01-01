@@ -351,6 +351,24 @@ mod tests {
     }
 
     #[test]
+    fn playing_the_last_step_of_a_bar_late_adds_no_bar() {
+        let mut s = Session::default();
+        let bar = s.project.bar_ticks();
+        let last = bar / STEP - 1;
+        run(&mut s, "channel.step", json!({"channel": 0, "step": last}));
+        assert_eq!(s.project.pattern_len(0), bar);
+        for shift in [0.1, 0.5, 1.0] {
+            run(&mut s, "step.set", json!({"channel": 0, "step": last, "shift": shift}));
+            assert_eq!(s.project.pattern_len(0), bar, "shift {shift}");
+        }
+        // Nor does a late step that is rotated into the last cell, and a new clip is one bar long.
+        run(&mut s, "step.rotate", json!({"channel": 0, "by": -1}));
+        run(&mut s, "step.rotate", json!({"channel": 0, "by": 1}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 0, "pattern": 0}));
+        assert_eq!((s.project.pattern_len(0), s.project.clips[0].len), (bar, bar));
+    }
+
+    #[test]
     fn channel_step_toggles_a_shifted_pitched_step_off() {
         let mut s = Session::default();
         run(&mut s, "channel.step", json!({"channel": 0, "step": 2}));
