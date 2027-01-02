@@ -46,6 +46,17 @@ pub fn selection(s: &Session) -> Vec<usize> {
     if picked.contains(&s.channel) { picked } else { vec![s.channel] }
 }
 
+/// The selected channels the group filter hides, by index, while the focused channel is selected:
+/// an edit of the selection on show keeps them, so they are selected again once they show.
+pub fn hidden_selection(s: &Session) -> Vec<usize> {
+    let marked = |i: usize| s.project.channels.get(i).is_some_and(|c| s.view.rack.selected.contains(&c.id));
+    if !marked(s.channel) {
+        return Vec::new();
+    }
+    let on_show: Vec<usize> = shown(s).collect();
+    (0..s.project.channels.len()).filter(|&i| marked(i) && !on_show.contains(&i)).collect()
+}
+
 /// The group names in use, sorted.
 pub fn groups(project: &loopcraft_project::Project) -> Vec<&str> {
     let mut groups: Vec<&str> = project.channels.iter().map(|c| c.group.as_str()).filter(|g| !g.is_empty()).collect();

@@ -1750,10 +1750,15 @@ fn select_unused(s: &mut Session, _: &Value) -> Result<Value> {
         })
         .map(|(i, _)| i)
         .collect();
-    // They become the rack's selection, so the next delete takes them all.
+    // They become the rack's selection, so the next delete takes them all: those on show, with
+    // the focus on the first of them. When the group filter hides them all, the rack shows all.
     let ids = unused.iter().filter_map(|i| project.channels.get(*i).map(|c| c.id)).collect();
-    if let Some(first) = unused.first() {
-        (s.channel, s.view.rack.selected) = (*first, ids);
+    if !unused.is_empty() && !crate::steps::shown(s).any(|i| unused.contains(&i)) {
+        s.view.rack.filter = None;
+    }
+    let first = crate::steps::shown(s).find(|i| unused.contains(i));
+    if let Some(first) = first {
+        (s.channel, s.view.rack.selected) = (first, ids);
     }
     Ok(json!({"channels": unused}))
 }
@@ -3966,6 +3971,25 @@ mod tests {
         // They are the rack's selection: one delete leaves the channel in use.
         run(&mut s, "channel.remove", json!({}));
         assert_eq!(s.project.channels.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Clap"]);
+    }
+
+    #[test]
+    fn unused_channels_the_filter_hides_are_not_the_ones_a_delete_takes() {
+        let names = |s: &Session| s.project.channels.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        let mut s = Session::default();
+        run(&mut s, "channel.step", json!({"channel": 1, "step": 0}));
+        run(&mut s, "channel.group", json!({"channels": [2, 3], "group": "Drums"}));
+        run(&mut s, "channel.filter", json!({"group": "Drums"}));
+        run(&mut s, "channel.selectUnused", json!({}));
+        run(&mut s, "channel.remove", json!({}));
+        assert_eq!(names(&s), ["Kick", "Clap"], "the unused rows on show go, the hidden Kick stays");
+        // With every unused channel hidden, the rack shows them rather than aim the delete elsewhere.
+        run(&mut s, "channel.group", json!({"channel": 1, "group": "Drums"}));
+        run(&mut s, "channel.filter", json!({"group": "Drums"}));
+        run(&mut s, "channel.selectUnused", json!({}));
+        assert_eq!(s.view.rack.filter, None);
+        run(&mut s, "channel.remove", json!({}));
+        assert_eq!(names(&s), ["Clap"]);
     }
 
     #[test]

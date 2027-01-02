@@ -971,8 +971,11 @@ fn row(inputs: &mut RowInputs<'_>, ui: &mut Ui) -> Option<f32> {
                 select.show(ui)
             };
             if let Some(picked) = selection(view, i, &select) {
-                // The row clicked takes the focus, unless the click took it out of the selection.
-                acts.push(Act::Run("channel.selectMany", json!({"channels": picked, "channel": picked.contains(&i).then_some(i)})));
+                // The row clicked takes the focus, unless the click took it out of the selection: then
+                // it stays where it is if it can, else goes to the last selected row on show.
+                let focus = [i, view.channel].into_iter().find(|row| picked.contains(row));
+                let focus = focus.or_else(|| picked.iter().rev().copied().find(|row| view.rows.contains(row)));
+                acts.push(Act::Run("channel.selectMany", json!({"channels": picked, "channel": focus})));
             }
 
             acts
@@ -1079,7 +1082,10 @@ fn selection(view: &RackView<'_>, i: usize, select: &ButtonOutput) -> Option<Vec
     }
     if select.mods.cmd {
         let kept: Vec<usize> = selected.iter().copied().filter(|row| *row != i).collect();
-        return Some(if selected.contains(&i) { kept } else { selected.iter().copied().chain([i]).collect() }).filter(|rows| !rows.is_empty());
+        let rows = Some(if selected.contains(&i) { kept } else { selected.iter().copied().chain([i]).collect() }).filter(|rows: &Vec<usize>| !rows.is_empty());
+        // Selected channels the filter hides stay selected.
+        let hidden = steps::hidden_selection(view.session).into_iter().filter(|row| !view.rows.contains(row));
+        return rows.map(|rows| hidden.chain(rows).collect());
     }
     Some(vec![i])
 }
@@ -2184,6 +2190,20 @@ mod tests {
         rig.pick(rig.rect("rack.0.name").center(), "rack.0.menu", "delete");
         let names: Vec<_> = rig.app().session.project.channels.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["Clap", "Hat", "Snare"]);
+        // All the rows on show again: Snare is still selected.
+        rig.run("channel.filter", json!({}));
+        assert!(steps::selection(&rig.app().session).contains(&2));
+    }
+
+    #[test]
+    fn ctrl_click_under_a_filter_keeps_the_selected_channels_it_hides() {
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        rig.run("channel.group", json!({"channels": [0, 1], "group": "Drums"}));
+        rig.run("channel.selectMany", json!({"channels": [0, 3], "channel": 0}));
+        rig.run("channel.filter", json!({"group": "Drums"}));
+        rig.send("ui.click", json!({"id": "rack.1.select", "ctrl": true}));
+        rig.run("channel.filter", json!({}));
+        assert_eq!(steps::selection(&rig.app().session), [0, 1, 3]);
     }
 
     #[test]
