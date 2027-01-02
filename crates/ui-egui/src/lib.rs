@@ -1444,6 +1444,9 @@ impl LoopcraftApp {
                 self.pending.request_exit(let_go);
             }
             "edit.cut" => self.piano.selected.clear(),
+            "tools.dumpScoreLog" if result.as_ref().is_some_and(|r| r["truncated"] == true) => {
+                self.notice = "The score log was full: the oldest notes of that time are lost".into();
+            }
             "tools.lastTweaked" => {
                 let label = result.as_ref().and_then(|tweak| tweak["label"].as_str());
                 self.notice = label.map_or("Nothing has been tweaked yet".into(), |l| {
@@ -5776,6 +5779,88 @@ mod tests {
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Don't Save lets the edits go only with the project: a chooser cancelled or a file that
+    /// does not open leaves both.
+    #[test]
+    fn edits_let_go_stay_until_another_project_opens() {
+        use craft::host::{Files, Picked, ScriptedFiles};
+        let dir = rig::sandbox("edits-until-opened");
+        let mut rig = with_plugin_editor(&dir);
+        let song = rig.app().session.path.clone();
+        let other = dir.join("other.loopproj");
+        Session::default().execute("file.save", &json!({"path": other.to_string_lossy()})).unwrap();
+        let bad = dir.join("bad.loopproj");
+        std::fs::write(&bad, "not a project").unwrap();
+        let files = Arc::new(ScriptedFiles::held());
+        rig.h.state_mut().attach_files(files.clone());
+        edit_unwritable_sample(&mut rig);
+        let answers = [Picked::Cancelled, Picked::Paths(vec![bad]), Picked::Paths(vec![other])];
+        let last = answers.len() - 1;
+        for (n, picked) in answers.into_iter().enumerate() {
+            rig.h.state_mut().invoke("file.open");
+            rig.frames(3);
+            rig.click("confirm.dontSave");
+            rig.frames(3);
+            files.answer_next(picked).unwrap();
+            rig.frames(3);
+            let app = rig.app();
+            let opened = app.session.path != song;
+            assert_eq!((opened, app.session.editor_pending()), (n == last, n != last), "answer {n}: {}", app.status);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn edits_under_a_render_or_that_cannot_be_written_are_kept_in_the_editor() {
+        use crate::tests_journeys::{start, write_tone};
+        let (mut rig, dir) = start("editor-edits-kept", |_| {});
+        let tone = dir.join("tone.wav");
+        write_tone(&tone, 0.2);
+        let song = dir.join("song.loopproj").to_string_lossy().into_owned();
+        let i = rig.run("channel.add", json!({"kind": "sampler", "sample": tone.to_str().unwrap()}))["channel"].clone();
+        rig.run("file.save", json!({"path": song}));
+        rig.run("audio.edit", json!({"channel": i}));
+        rig.run("audio.op", json!({"op": "delete", "from": 0, "to": 2000}));
+        let played = |rig: &rig::Rig| rig.app().session.project.channels[i.as_u64().unwrap() as usize].plugin.sample.clone();
+
+        // An effect rendering on the edits: closing asks about the render and leaves the edits
+        // alone, so the effect is placed when it is done.
+        rig.h.state_mut().exec("audio.op", json!({"op": "effect", "kind": "reverb", "background": true, "from": 0, "to": 2000}));
+        let held = matches!(dialogs::close_requested(rig.h.state_mut()), craft::ui::shell::embed::CloseDecision::Hold);
+        let app = rig.app();
+        assert!(app.session.jobs.busy(), "{:?}", app.session.jobs.finished);
+        assert!(held && app.session.editor_pending() && !played(&rig).contains("tone edit "), "{held} {}", played(&rig));
+        rig.frames(2);
+        rig.click("confirm.keepworking");
+        let app = rig.h.state_mut();
+        while app.session.jobs.busy() {
+            app.session.poll_jobs();
+        }
+        assert!(app.session.jobs.finished.last().is_some_and(|done| done.result.is_ok()), "{:?}", app.session.jobs.finished);
+        assert_eq!(app.session.view.audio_editor.edits.last().map(String::as_str), Some("Effect: Reverb"));
+
+        // Edits that cannot be written (a file where the recordings folder goes): Save neither
+        // saves without them nor asks again, and the error stays in the hint bar.
+        std::fs::write(dir.join("recordings"), b"").unwrap();
+        rig.h.state_mut().invoke_with("file.new", json!({}));
+        rig.frames(2);
+        assert!(rig.has("confirm.save") && rig.app().session.editor_pending());
+        rig.click("confirm.save");
+        rig.frames(2);
+        let app = rig.app();
+        assert!(!rig.has("confirm.save") && app.session.editor_pending() && app.session.path.as_deref() == Some(song.as_str()), "{}", app.status);
+        assert!(app.status.contains("recordings"), "{}", app.status);
+        // Don't Save still lets them go, even back into the saved project, whose channel and
+        // sample are the ones they were made on.
+        rig.h.state_mut().invoke_with("file.revert", json!({}));
+        rig.frames(2);
+        rig.click("confirm.dontSave");
+        let app = rig.app();
+        assert!(app.session.path.as_deref() == Some(song.as_str()) && !app.session.editor_pending(), "{}", app.status);
+        assert!(!played(&rig).contains("tone edit ") && app.session.editor_audio().is_some_and(|buf| buf.frames() > 8000));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

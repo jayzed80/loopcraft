@@ -721,11 +721,45 @@ fn journey_5_recording_from_the_typing_keyboard() {
         hold(&mut rig, key, 0.5);
     }
     assert!(taken(&rig).is_empty(), "nothing is written while Record is off");
-    menu(&mut rig, "tools", "tools.dumpScoreLog");
+    dump_score_log(&mut rig, 2);
     let keys: Vec<u8> = taken(&rig).iter().map(|note| note.1).collect();
     assert!(keys.ends_with(&[60, 64, 67]), "the log holds what was played, in order: {:?} {}", taken(&rig), rig.app().status);
     assert!(taken(&rig).windows(2).all(|pair| pair[0].0 < pair[1].0));
     let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Tools ▸ Dump score log to selected pattern ▸ Last `minutes` minutes.
+fn dump_score_log(rig: &mut Rig, minutes: u32) {
+    for id in ["menu.tools", "menu.tools.sub.dumpScoreLog", &format!("menu.tools.dumpScoreLog.{minutes}")] {
+        rig.click(id);
+    }
+}
+
+#[test]
+fn the_tools_menu_recovers_the_score_log_of_the_window_picked() {
+    let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+    rig.run("transport.tempo", json!({"bpm": 120}));
+    rig.run("pattern.add", json!({}));
+    // Bass nine minutes and piano one minute before now on the app's own clock, each held a second.
+    let now = rig.app().now;
+    for (channel, key, at) in [(0, 40, now - 540.0), (1, 72, now - 60.0)] {
+        rig.run("record.key", json!({"channel": channel, "key": key, "seconds": at}));
+        rig.run("record.key", json!({"channel": channel, "key": key, "on": false, "seconds": at + 1.0}));
+    }
+    let dumped = |rig: &Rig| {
+        let session = &rig.app().session;
+        let mut notes: Vec<_> = session.project.patterns[session.pattern].notes.iter().flat_map(|(ch, n)| n.iter().map(|n| (*ch, n.start, n.key))).collect();
+        notes.sort_unstable();
+        notes
+    };
+    let ids = (rig.app().session.project.channels[0].id, rig.app().session.project.channels[1].id);
+
+    dump_score_log(&mut rig, 2);
+    assert_eq!(dumped(&rig), [(ids.1, 0, 72)], "two minutes: only the piano {}", rig.app().status);
+    rig.run("edit.undo", json!({}));
+    assert!(dumped(&rig).is_empty());
+    dump_score_log(&mut rig, 10);
+    assert_eq!(dumped(&rig), [(ids.0, 0, 40), (ids.1, 480 * 192, 72)], "ten minutes: both, eight minutes apart {}", rig.app().status);
 }
 
 #[test]

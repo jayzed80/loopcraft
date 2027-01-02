@@ -343,6 +343,26 @@ fn revert_restores_markers_even_after_the_first_edit_falls_out_of_undo() {
 }
 
 #[test]
+fn the_envelope_goes_when_its_sample_is_replaced_or_its_channel_deleted() {
+    let (mut s, dir, i) = session("envelope-owner");
+    std::fs::create_dir_all(&dir).unwrap();
+    let other = dir.join("other.wav").to_str().unwrap().to_string();
+    std::fs::write(&other, loopcraft_audiofile::encode_wav(&shown(&s), loopcraft_audiofile::WavFormat::Pcm16)).unwrap();
+    // Another sample in the channel: the envelope drawn on the first is not applied to it.
+    run(&mut s, "audio.envelope", json!({"points": [[0, 0], [8000, -60]]}));
+    run(&mut s, "channel.sample", json!({"channel": i, "path": other}));
+    assert!(!s.editor_pending() && s.view.audio_editor.envelope.is_empty());
+    run(&mut s, "audio.commit", json!({}));
+    assert!(!s.project.channels[i].plugin.sample.contains(" edit ") && files(&dir) == 0, "{}", s.project.channels[i].plugin.sample);
+    // Its channel deleted: nothing is left to apply it to.
+    run(&mut s, "audio.envelope", json!({"points": [[0, 0], [8000, -60]]}));
+    assert!(s.editor_pending());
+    run(&mut s, "channel.remove", json!({"channel": i}));
+    assert!(!s.editor_pending());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_envelope_and_the_markers_ride_along_and_markers_make_pads() {
     let (mut s, dir, i) = session("marks");
     run(&mut s, "audio.envelope", json!({"points": [[0, 0], [8000, -60], [4000, -6.0206]]}));

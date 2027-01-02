@@ -76,6 +76,8 @@ With any tool:
 - <kbd>Alt</kbd> while dragging leaves the grid.
 - <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>C</kbd>, <kbd>V</kbd> cut, copy and paste the selected clips;
   <kbd>Ctrl</kbd>+<kbd>B</kbd> duplicates them to the right; <kbd>Delete</kbd> removes them.
+  A paste lands at the playhead and keeps the clips' places among themselves. The topmost one goes
+  on the topmost selected clip's track; with no clip selected, on the track under the pointer.
   Clips copied in one song paste into another only where that song has what they play (the same
   pattern or curve on the same instruments, layers and effects, or the same channel with the same take of the same
   sample); the rest are left out.

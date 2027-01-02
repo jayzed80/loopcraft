@@ -1253,11 +1253,11 @@ fn run(app: &mut LoopcraftApp, project: &Project, command: Fired, hovered: Optio
                 app.time_command(&format!("playlist.{of_time}Time"));
             }
         }
-        // The clips land at the playhead, on the first selected clip's track, else the one under
-        // the pointer, else the cursor's.
+        // The clips land at the playhead, the topmost of them on the topmost selected clip's track,
+        // else on the one under the pointer, else the cursor's.
         Fired::Edit(EditCommands::Paste) => {
-            let first = group.first().and_then(|first| project.clips.get(*first)).map(|c| c.track);
-            let track = first.or(hovered).unwrap_or(cursor_track);
+            let top = group.iter().filter_map(|i| project.clips.get(*i)).map(|c| c.track).min();
+            let track = top.or(hovered).unwrap_or(cursor_track);
             app.clip_command("playlist.pasteClips", json!({"at": app.transport.tick, "track": track, "inSight": true}));
         }
         Fired::Edit(_) => {}
@@ -2461,6 +2461,28 @@ mod tests {
         rig.run("playlist.removeClip", json!({"clip": 0}));
         rig.run("playlist.addClip", json!({"start": 1536}));
         assert!(rig.app().session.project.clips.len() == 2 && rig.app().playlist.selected.is_empty());
+    }
+
+    #[test]
+    fn copies_pasted_over_their_own_selection_keep_to_its_tracks() {
+        // The clip on the lower track was placed first.
+        let mut session = Session::default();
+        session.view.browser = false;
+        for track in [1, 0] {
+            session.execute("playlist.addClip", &json!({"track": track, "start": 384})).unwrap();
+        }
+        let mut rig = Rig::with(session, 1.0 / 60.0);
+        rig.click("playlist.tool.select");
+        on_screen(&rig, &clip_key(0));
+        rig.click(&clip_key(0));
+        press(&mut rig, "A", &["ctrl"]);
+        press(&mut rig, "C", &["ctrl"]);
+        let tracks = |rig: &Rig| clips(rig).iter().map(|clip| clip.0).collect::<Vec<_>>();
+        press(&mut rig, "V", &["ctrl"]);
+        assert_eq!((tracks(&rig), rig.app().playlist.selected.clone()), (vec![1, 0, 1, 0], vec![2, 3]));
+        // The copies are the selection now: pasting again does not move on down the tracks.
+        press(&mut rig, "V", &["ctrl"]);
+        assert_eq!(tracks(&rig), [1, 0, 1, 0, 1, 0]);
     }
 
     /// The playlist alone on the desk, its tracks tall enough to run past the bottom of the grid.

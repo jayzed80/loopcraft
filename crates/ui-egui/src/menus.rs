@@ -45,6 +45,8 @@ enum Chosen {
     /// An installed instrument of the Add menu, as `plugin.addInstalled` names it: a new channel
     /// playing it.
     AddInstalled(serde_json::Value),
+    /// Recover the chosen number of minutes from the score log.
+    ScoreLog(u32),
     /// Tools ▸ Scripts ▸ Open scripts folder.
     ScriptsFolder,
     /// Help ▸ Check for Updates.
@@ -100,6 +102,15 @@ fn menu(ui: &mut Ui, session: &Session, top: &str, key: &str, files: bool, chose
     for c in COMMANDS.iter() {
         let Some(rest) = c.menu.strip_prefix(top).and_then(|r| r.strip_prefix('/')) else { continue };
         match rest.split_once('/') {
+            None if c.id == "tools.dumpScoreLog" => {
+                Menu::submenu_row_keyed(ui, rest, "menu.tools.sub.dumpScoreLog", true, None, |ui, _| {
+                    for minutes in loopcraft_engine::recopts::WINDOWS {
+                        if MenuItem::new(format!("Last {minutes} minutes")).automation_key(format!("menu.tools.dumpScoreLog.{minutes}")).show(ui).ran {
+                            chosen.borrow_mut().push(Chosen::ScoreLog(minutes));
+                        }
+                    }
+                });
+            }
             None => {
                 command_row(ui, c, rest);
                 // What was open before sits right under Open.
@@ -240,6 +251,7 @@ fn apply(app: &mut LoopcraftApp, ui: &Ui, chosen: Chosen) {
         Chosen::Template(name) => app.invoke_with("file.newFromTemplate", json!({"template": name, "own": true})),
         Chosen::Add(kind) => drop(app.exec("channel.add", json!({"kind": kind.id()}))),
         Chosen::AddInstalled(plugin) => drop(app.exec("plugin.addInstalled", json!({"plugin": plugin}))),
+        Chosen::ScoreLog(minutes) => app.invoke_with("tools.dumpScoreLog", json!({"minutes": minutes, "seconds": app.now})),
         Chosen::ScriptsFolder => match loopcraft_engine::scripts::folder()
             .map_err(|e| e.to_string())
             // (An agent opens the folder if it is there.)

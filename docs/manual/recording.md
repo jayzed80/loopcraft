@@ -244,8 +244,11 @@ and the hint bar says where.
 ## The score log
 
 LoopCraft remembers the notes you play even when Record is off. **Tools ▸ Dump score log to selected
-pattern** writes them into the selected pattern for the selected channel; **Tools ▸ Clear log**
-forgets them.
+pattern** offers the last 2, 5, 10, 20 or 30 minutes: the notes played in that time are written into
+the selected pattern, on the channels they were played on, the first at the pattern's start.
+**Tools ▸ Clear log** forgets them. The log keeps the last 30 minutes (up to 262,144 notes; if it
+fills, the hint bar says that the oldest notes of the window are lost). Scripts and agents give
+`tools.dumpScoreLog` the window as `minutes`; without it the whole log is written.
 
 ## MIDI out and sync
 

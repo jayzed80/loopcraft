@@ -164,6 +164,10 @@ pub(crate) fn show(app: &mut LoopcraftApp, ui: &mut Ui) {
     if dialog.output.response.contains_pointer() && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::C)) {
         asked = Some(("audio.toPlaylist", op_params(&state, index, "playlist")));
     }
+    if state.envelope != shown.envelope {
+        // The envelope belongs to the file it is drawn on (`audioedit::check`).
+        state.envelope_file = app.session.editor_file().map(str::to_string);
+    }
     if state != shown {
         let envelope = std::mem::replace(&mut state.envelope, shown.envelope.clone());
         app.session.view.audio_editor = state;

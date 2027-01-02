@@ -1799,7 +1799,11 @@ pub(crate) mod tests {
                 });
                 rotating.recv().unwrap();
                 std::fs::remove_file(&over_it).unwrap();
-                write_project(to.to_str().unwrap(), b"saved over", Ok(())).unwrap();
+                // The rotation has the list for most of the time a save waits for it, and for longer on a
+                // slow disk: the save is then refused, and tried again.
+                while let Err(e) = write_project(to.to_str().unwrap(), b"saved over", Ok(())) {
+                    assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+                }
             });
             assert_eq!(std::fs::read_to_string(&over_it).unwrap(), "saved over", "linked {linked}");
             if linked {
