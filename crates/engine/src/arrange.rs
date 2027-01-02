@@ -96,21 +96,46 @@ fn relocate(then: &Project, now: &Project, same_song: bool, source: &ClipSource)
         (Some(was), Some(is)) => {
             let region = |p: &loopcraft_project::Plugin| (p.kind == loopcraft_project::PluginKind::Sampler).then(|| loopcraft_project::sampler::regions(p).0);
             let hosted = |p: &loopcraft_project::Plugin| p.hosted.as_ref().map(|h| (h.format, h.id.clone()));
+            // A SoundFont channel plays the instrument it selects of its file.
+            let preset = |p: &loopcraft_project::Plugin| {
+                (p.kind == loopcraft_project::PluginKind::SoundFont).then(|| p.get(loopcraft_project::soundfont::PRESET).to_bits())
+            };
             was.kind == is.kind
                 && was.sample == is.sample
                 && was.samples == is.samples
                 && was.part == is.part
                 && hosted(was) == hosted(is)
                 && region(was) == region(is)
+                && preset(was) == preset(is)
         }
         (was, is) => was.is_none() && is.is_none(),
     };
     let channel = |id: u32| same_song || same(plugin(then, id), plugin(now, id));
+    // The channels a note on channel `id` plays: it and the unmuted ones layered under it, as the
+    // renderer walks them.
+    fn layered(project: &Project, id: u32) -> std::collections::BTreeSet<u32> {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut next = vec![id];
+        while let Some(id) = next.pop() {
+            if let Some(ch) = project.channels.iter().find(|c| c.id == id)
+                && seen.insert(id)
+            {
+                next.extend(ch.settings.layer.iter().filter(|&&child| project.channels.iter().any(|c| c.id == child && !c.muted)));
+            }
+        }
+        seen
+    }
+    let plays = |id: u32| {
+        same_song || {
+            let ids = layered(now, id);
+            channel(id) && ids == layered(then, id) && ids.iter().all(|&id| channel(id))
+        }
+    };
     Some(match *source {
         ClipSource::Pattern { index } => {
             let index = find(&then.patterns, &now.patterns, index, |a, b| same_song && (a.name == b.name || a.notes == b.notes))?;
-            // Its notes play on the channels with their ids.
-            let notes = now.patterns.get(index).map(|p| p.notes.keys().all(|&id| channel(id)));
+            // Its notes play on the channels with their ids and those layered under them.
+            let notes = now.patterns.get(index).map(|p| p.notes.keys().all(|&id| plays(id)));
             (notes != Some(false)).then_some(ClipSource::Pattern { index })?
         }
         ClipSource::Automation { index } => {
@@ -124,9 +149,10 @@ fn relocate(then: &Project, now: &Project, same_song: bool, source: &ClipSource)
                 | Target::ChannelPitch { channel: id }
                 | Target::ChannelSetting { channel: id, .. }
                 | Target::ChannelPluginParam { channel: id, .. } => channel(id),
-                Target::EffectParam { insert, slot, .. } | Target::EffectPluginParam { insert, slot, .. } => {
-                    same_song || same(effect(then, insert, slot), effect(now, insert, slot))
-                }
+                Target::EffectParam { insert, slot, .. }
+                | Target::EffectPluginParam { insert, slot, .. }
+                | Target::EffectMix { insert, slot }
+                | Target::EffectEnabled { insert, slot } => same_song || same(effect(then, insert, slot), effect(now, insert, slot)),
                 _ => true,
             });
             drives.then_some(ClipSource::Automation { index })?
@@ -829,7 +855,10 @@ fn take_time(s: &mut Session, p: &Value, copy: bool, remove: bool) -> Result<Val
 /// file is their song too.
 pub(crate) fn saved(s: &mut Session, path: &str) {
     let same_song = s.clips.pattern_ids.same_project(&s.pattern_ids) || s.path.as_ref().is_some_and(|p| s.clips.paths.contains(p));
-    if same_song && !s.clips.paths.iter().any(|p| p == path) {
+    if !same_song {
+        // Another song takes the place of that file.
+        s.clips.paths.retain(|p| p != path);
+    } else if !s.clips.paths.iter().any(|p| p == path) {
         s.clips.paths.push(path.to_string());
     }
 }
@@ -2968,6 +2997,88 @@ mod tests {
                 assert_eq!(s.project.clips.iter().map(|c| c.source.clone()).collect::<Vec<_>>(), landed, "{command}");
             }
         }
+    }
+
+    #[test]
+    fn clips_pasted_in_another_song_need_the_same_layers_preset_and_effect_there() {
+        use loopcraft_project::{Plugin, PluginKind, soundfont};
+        // A pattern on a SoundFont channel with what is layered under it, and a mix and a switch curve
+        // of the effect in insert 1's first slot.
+        let song = |child: Option<PluginKind>, preset: f32, effect: &str| {
+            let mut s = Session::default();
+            let mut font = Plugin::new(PluginKind::SoundFont);
+            font.sample = "font.sf2".into();
+            font.set(soundfont::PRESET, preset);
+            s.edit().channels[0].plugin = font;
+            run(&mut s, "channel.step", json!({"pattern": 0, "step": 0}));
+            if let Some(kind) = child {
+                let index = run(&mut s, "channel.add", json!({"kind": "sampler"}))["channel"].as_u64().unwrap() as usize;
+                s.edit().channels[index].plugin = Plugin::new(kind);
+                run(&mut s, "channel.layer", json!({"channel": 0, "children": [index]}));
+            }
+            run(&mut s, "mixer.addEffect", json!({"insert": 1, "kind": effect}));
+            for target in ["effect-mix", "effect-enabled"] {
+                run(&mut s, "automation.add", json!({"target": {"type": target, "insert": 1, "slot": 0}, "points": [[0, 0.5]]}));
+            }
+            for clip in &mut s.edit().automation {
+                clip.name = "Wet".into();
+            }
+            (*s.project).clone()
+        };
+        let base = song(Some(PluginKind::Pluck), 1.0, "filter");
+        let curves = |s: &Session| s.project.clips.iter().filter(|c| matches!(c.source, ClipSource::Automation { .. })).count();
+        let patterns = |s: &Session| s.project.clips.iter().filter(|c| matches!(c.source, ClipSource::Pattern { .. })).count();
+        // (copied in, pasted in, patterns and curves that land)
+        let cases = [
+            (&base, base.clone(), (1, 2)),
+            (&base, song(Some(PluginKind::TripleOsc), 1.0, "filter"), (0, 2)),
+            (&base, song(None, 1.0, "filter"), (0, 2)),
+            (&song(None, 1.0, "filter"), base.clone(), (0, 2)),
+            (&base, song(Some(PluginKind::Pluck), 2.0, "filter"), (0, 2)),
+            (&base, song(Some(PluginKind::Pluck), 1.0, "delay"), (1, 0)),
+        ];
+        for (i, (from, to, landed)) in cases.into_iter().enumerate() {
+            let mut s = Session::default();
+            drop(s.replace_project(from.clone(), Some("first.loopproj".into())).unwrap());
+            for (track, (kind, index)) in [("pattern", 0), ("automation", 0), ("automation", 1)].into_iter().enumerate() {
+                let mut clip = json!({"track": track, "start": 0});
+                clip[kind] = json!(index);
+                run(&mut s, "playlist.addClip", clip);
+            }
+            run(&mut s, "playlist.copyClips", json!({"clips": [0, 1, 2]}));
+            for command in ["playlist.pasteClips", "playlist.pasteTime"] {
+                drop(s.replace_project(to.clone(), Some("second.loopproj".into())).unwrap());
+                run(&mut s, command, json!({"at": 0}));
+                assert_eq!((patterns(&s), curves(&s)), landed, "case {i}: {command}");
+            }
+        }
+    }
+
+    #[test]
+    fn another_song_saved_over_the_file_of_copied_clips_is_not_their_song() {
+        let dir = std::env::temp_dir().join(format!("loopcraft-saved-over-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("first.loopproj").to_string_lossy().into_owned();
+        let mut s = Session::default();
+        run(&mut s, "channel.step", json!({"pattern": 0, "step": 0}));
+        run(&mut s, "file.saveAs", json!({"path": first}));
+        run(&mut s, "playlist.addClip", json!({"start": 0}));
+        run(&mut s, "playlist.copyClips", json!({"clips": [0]}));
+        // Another song, its pattern named the same with other notes, saved over the first's file.
+        let mut other = Session::default();
+        run(&mut other, "channel.step", json!({"pattern": 0, "step": 4}));
+        drop(s.replace_project((*other.project).clone(), Some(dir.join("second.loopproj").to_string_lossy().into_owned())).unwrap());
+        run(&mut s, "file.saveAs", json!({"path": first}));
+        for reverted in [false, true] {
+            if reverted {
+                run(&mut s, "file.revert", json!({}));
+            }
+            for command in ["playlist.pasteClips", "playlist.pasteTime"] {
+                assert!(s.execute(command, &json!({"at": 0})).is_err(), "reverted {reverted}: {command}");
+                assert!(s.project.clips.is_empty(), "reverted {reverted}: {command}");
+            }
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
