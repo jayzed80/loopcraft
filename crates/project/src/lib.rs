@@ -192,15 +192,26 @@ impl Pattern {
         self.notes.values().flatten().map(|n| n.start.saturating_add(n.len)).max().unwrap_or(0)
     }
 
-    /// How far the notes need the pattern's loop to reach: to the end of the last one. A step (no
-    /// longer than [`STEP`]) counts to the end of the cell it starts in at most, so playing the
-    /// last step of a bar late adds no bar.
+    /// How far the notes need the pattern's loop to reach: to the end of the last one. On a row
+    /// of steps (none longer than [`STEP`] and no two in one cell, as the channel rack sees them)
+    /// a step counts to the end of the cell it starts in at most, so playing the last step of a bar
+    /// late adds no bar. Melodic notes, such as a chord, count to their end.
     fn reach(&self) -> Tick {
-        let reach = |n: &Note| {
-            let end = n.start.saturating_add(n.len);
-            if n.len <= STEP { end.min((n.start / STEP).saturating_add(1).saturating_mul(STEP)) } else { end }
+        let row = |notes: &Vec<Note>| {
+            let mut cells: Vec<Tick> = notes.iter().map(|n| n.start / STEP).collect();
+            cells.sort_unstable();
+            cells.dedup();
+            let steps = cells.len() == notes.len() && notes.iter().all(|n| n.len <= STEP);
+            notes
+                .iter()
+                .map(|n| {
+                    let end = n.start.saturating_add(n.len);
+                    if steps { end.min((n.start / STEP).saturating_add(1).saturating_mul(STEP)) } else { end }
+                })
+                .max()
+                .unwrap_or(0)
         };
-        self.notes.values().flatten().map(reach).max().unwrap_or(0)
+        self.notes.values().map(row).max().unwrap_or(0)
     }
 
     pub fn step_on(&self, channel: u32, step: u32) -> bool {
@@ -1773,6 +1784,16 @@ mod tests {
         assert_eq!(p.pattern_len(99), 384);
         // A step late in the bar's last cell rings past the bar line without adding a bar; a longer note adds one.
         p.patterns[0].notes.insert(1, vec![Note { start: 380, len: STEP, ..Note::default() }]);
+        assert_eq!(p.pattern_len(0), 384);
+        p.patterns[0].notes.insert(1, vec![Note { start: 380, len: STEP + 1, ..Note::default() }]);
+        assert_eq!(p.pattern_len(0), 768);
+        // A chord is melodic, not a step, so a short one across the bar line still adds a bar,
+        // while a shifted step on another row beside it does not.
+        let chord = |key| Note { start: 380, len: STEP, key, ..Note::default() };
+        p.patterns[0].notes.insert(1, vec![chord(60), chord(64)]);
+        assert_eq!(p.pattern_len(0), 768);
+        p.patterns[0].notes.insert(1, vec![Note { start: 380, len: STEP, ..Note::default() }]);
+        p.patterns[0].notes.insert(2, vec![Note { start: 372, len: STEP, ..Note::default() }]);
         assert_eq!(p.pattern_len(0), 384);
         p.patterns[0].notes.insert(1, vec![Note { start: 380, len: STEP + 1, ..Note::default() }]);
         assert_eq!(p.pattern_len(0), 768);
