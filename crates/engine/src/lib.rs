@@ -174,12 +174,23 @@ fn print_of(mut bytes: impl std::io::Read) -> std::io::Result<(u64, u64)> {
 
 /// [`print_of`] the regular file at `path`, if it can be read.
 fn file_print(path: &str) -> Option<(u64, u64)> {
+    #[cfg(test)]
+    if tests::PRINTS_FAIL.with(|fails| fails.replace(fails.get().saturating_sub(1)) > 0) {
+        return None;
+    }
     regular_file(path).and_then(|_| print_of(std::fs::File::open(path)?)).ok()
 }
 
 /// Whether the file at `path` holds the bytes `print` is of. One of another length is not read.
 fn still_holds(path: &str, print: (u64, u64)) -> bool {
     regular_file(path).is_ok_and(|len| len == print.0) && file_print(path) == Some(print)
+}
+
+/// [`print_of`] bytes about to be written to a file, or just written: taken from them, not by
+/// reading the file back (which the command may have no leave to read, and which another program
+/// may have replaced meanwhile).
+pub(crate) fn bytes_print(bytes: &[u8]) -> Option<(u64, u64)> {
+    print_of(bytes).ok()
 }
 
 /// What a file a plugin plays holds: audio and its markers, or a SoundFont, and [`print_of`] its bytes.
@@ -197,6 +208,12 @@ impl FileAudio {
         let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
         // The markers a WAV file holds are where a Slicer in Markers mode cuts it.
         read_audio(path, ext.as_deref()).map(|(buf, markers, print)| Self::Audio(buf, markers, print))
+    }
+
+    fn print(&self) -> Option<(u64, u64)> {
+        match self {
+            Self::Audio(_, _, print) | Self::Font(_, print) => *print,
+        }
     }
 }
 
@@ -974,6 +991,8 @@ impl Session {
                 continue;
             }
             match FileAudio::read(path, self.bank.fonts.contains_key(path)) {
+                // The first look failed (the file was locked for a moment) but the bytes read are those held.
+                Ok(read) if read.print().is_some() && read.print() == self.bank.prints.get(path).copied() => {}
                 Ok(read) => {
                     self.forget_files(std::slice::from_ref(path));
                     self.hold(path, read);
@@ -1000,11 +1019,12 @@ impl Session {
         self.set_print(path, print);
     }
 
-    /// [`Session::add_marked_sample`] for audio just written to the file `path`. The file can hold it
-    /// rounded (24 bits), so what it decodes to does not tell that it is the same.
-    pub(crate) fn add_written_sample(&mut self, path: &str, buf: AudioBuffer, markers: Vec<usize>) {
+    /// [`Session::add_marked_sample`] for audio written, or about to be written, to the file `path`
+    /// as the bytes `print` is of ([`bytes_print`]). The file can hold it rounded (24 bits), so what
+    /// it decodes to does not tell that it is the same.
+    pub(crate) fn add_written_sample(&mut self, path: &str, buf: AudioBuffer, markers: Vec<usize>, print: Option<(u64, u64)>) {
         self.add_marked_sample(path, buf, markers);
-        self.set_print(path, file_print(path));
+        self.set_print(path, print);
     }
 
     fn set_print(&mut self, path: &str, print: Option<(u64, u64)>) {

@@ -1,6 +1,11 @@
 use super::*;
 use loopcraft_project::{ClipSource, Note, STEP};
 
+thread_local! {
+    /// How many of this thread's next looks at a file's bytes ([`file_print`]) fail, as for a file another program holds locked.
+    pub(crate) static PRINTS_FAIL: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
     s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
 }
@@ -730,10 +735,41 @@ fn work_on_a_file_the_editor_wrote_is_kept_until_another_file_is_read_in_its_pla
     std::fs::write(&edited, &written).unwrap();
     run(&mut s, "channel.sample", loads[0].clone());
     assert!(s.editor_pending() && s.sample_revision(&edited) == revision, "it reads again as before");
+    // The first look at the file fails (locked for a moment), and the same bytes are then read.
+    PRINTS_FAIL.with(|fails| fails.set(1));
+    run(&mut s, "channel.sample", loads[1].clone());
+    assert!(PRINTS_FAIL.with(std::cell::Cell::get) == 0, "the look failed");
+    assert!(s.editor_pending() && s.sample_revision(&edited) == revision, "the bytes read are those held");
     // Another file in its place restarts the editor.
     std::fs::write(&edited, tone(0.3)).unwrap();
     run(&mut s, "channel.sample", loads[1].clone());
     assert!(!s.editor_pending() && s.sample_revision(&edited) > revision);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_file_the_editor_writes_is_known_by_the_bytes_written_not_by_reading_it_back() {
+    let dir = std::env::temp_dir().join(format!("loopcraft-written-print-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let (read, recordings) = (dir.join("read"), dir.join("recordings"));
+    std::fs::create_dir_all(&read).unwrap();
+    std::fs::create_dir_all(&recordings).unwrap();
+    let wav = read.join("kick.wav");
+    let audio = loopcraft_dsp::AudioBuffer { sample_rate: 22050, channels: vec![(0..4000).map(|i| (i as f32 * 0.06).sin() * 0.8).collect()] };
+    std::fs::write(&wav, loopcraft_audiofile::encode_wav(&audio, loopcraft_audiofile::WavFormat::Pcm16)).unwrap();
+    let mut s = Session { path: Some(dir.join("song.loopproj").to_str().unwrap().to_string()), ..Session::default() };
+    // The edit goes where the command may write and not read.
+    s.hold_to(Some(Roots::new(std::slice::from_ref(&read), std::slice::from_ref(&recordings)).unwrap()));
+    let channel = run(&mut s, "channel.add", json!({"kind": "sampler", "sample": wav}))["channel"].clone();
+    run(&mut s, "audio.edit", json!({"channel": channel}));
+    run(&mut s, "audio.op", json!({"op": "gain", "db": -5}));
+    // Any look at the file would fail.
+    PRINTS_FAIL.with(|fails| fails.set(u32::MAX));
+    run(&mut s, "audio.commit", json!({}));
+    PRINTS_FAIL.with(|fails| fails.set(0));
+    let edited = s.project.channels[channel.as_u64().unwrap() as usize].plugin.sample.clone();
+    assert!(edited.starts_with(recordings.to_str().unwrap()), "{edited}");
+    assert_eq!(s.bank.prints.get(&edited).copied(), bytes_print(&std::fs::read(&edited).unwrap()), "known by the bytes written");
     std::fs::remove_dir_all(&dir).unwrap();
 }
 

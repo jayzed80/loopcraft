@@ -197,7 +197,7 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
         return Err(Error::BadParam(format!("pattern '{name}' is silent: there is nothing to render")));
     }
     if replace && target_changed {
-        let path = s.keep_wav(&audio, |n| format!("{} {n}.wav", safe_name(&name)))?;
+        let (path, _) = s.keep_wav(&audio, |n| format!("{} {n}.wav", safe_name(&name)))?;
         let warning = format!("The pattern changed while it was rendered: the playlist is left as it is, and the audio is kept in {path}");
         return Ok(json!({"path": path, "replaced": 0, "warning": warning}));
     }
@@ -211,7 +211,8 @@ fn render_pattern(s: &mut Session, p: &Value, id: &'static str, replace: bool, m
         .ok_or_else(|| Error::Io(format!("{}: no free file name", dir.display())))?;
     let path = file.to_str().ok_or_else(|| Error::Io(format!("{}: the path is not valid Unicode", file.display())))?.to_string();
     let wav = encode_wav(&audio, WavFormat::Pcm24);
-    s.add_sample(&path, audio);
+    // (The file is written last, with these bytes.)
+    s.add_written_sample(&path, audio, Vec::new(), crate::bytes_print(&wav));
 
     // (Rendered audio has its mixer tracks in it: a track's link would play it through one again.)
     let placed = sub(s, "record.import", &json!({"path": path, "tick": tick(p, "tick").unwrap_or(0), "insert": null}))?;
@@ -306,12 +307,12 @@ fn bounce(s: &mut Session, p: &Value, id: &'static str, label: String, chosen: &
 /// Keeps bounced `audio` as a file (`name`) and puts an audio clip of it at `start` on `track`,
 /// as long as the span it was rendered of and what rang on after it. Returns what `record.import` does.
 fn place(s: &mut Session, p: &Value, audio: loopcraft_dsp::AudioBuffer, name: &str, track: usize, (start, end): (u32, u32)) -> Result<Value> {
-    let path = s.keep_wav(&audio, |n| format!("{name} {n}.wav"))?;
+    let (path, print) = s.keep_wav(&audio, |n| format!("{name} {n}.wav"))?;
     let seconds = audio.frames() as f64 / f64::from(audio.sample_rate.max(1));
     let body = loopcraft_audio::song_secs(&s.project, f64::from(end)) - loopcraft_audio::song_secs(&s.project, f64::from(start));
     // (With no tail asked for, the clip is the span to the tick.)
     let rang = if tail(p) > 0.0 { ((seconds - body) / loopcraft_audio::ticks_to_secs(&s.project, 1)).ceil().max(0.0) as u32 } else { 0 };
-    s.add_sample(&path, audio);
+    s.add_written_sample(&path, audio, Vec::new(), print);
     let placed = sub(s, "record.import", &json!({"path": path, "tick": start, "track": track, "insert": null}))?;
     if let Some(clip) = placed["clip"].as_u64().and_then(|i| s.edit().clips.get_mut(i as usize)) {
         clip.len = (end - start).saturating_add(rang).clamp(1, loopcraft_project::MAX_TICK);
@@ -360,7 +361,7 @@ fn consolidate(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(Error::BadParam("the clips are silent: there is nothing to consolidate".into()));
     }
     let Some(places) = places(s, &chosen) else {
-        let path = s.keep_wav(&audio, |n| format!("Consolidated {n}.wav"))?;
+        let (path, _) = s.keep_wav(&audio, |n| format!("Consolidated {n}.wav"))?;
         let warning = format!("The clips changed while they were rendered: the playlist is left as it is, and the audio is kept in {path}");
         return Ok(json!({"path": path, "replaced": 0, "warning": warning}));
     };
@@ -520,8 +521,9 @@ fn render_tracks(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let files: Vec<_> = recordings.files().cloned().collect();
     let mut placed = Vec::new();
-    for ((path, audio), track) in files.iter().zip(made.audio).zip(tracks) {
-        s.add_sample(path, audio);
+    let prints = made.prints.into_iter().chain(std::iter::repeat(None));
+    for (((path, audio), track), print) in files.iter().zip(made.audio).zip(tracks).zip(prints) {
+        s.add_written_sample(path, audio, Vec::new(), print);
         let clip = sub(s, "record.import", &json!({"path": path, "track": track, "tick": 0, "insert": 0}))?;
         if let Some(channel) = clip["channel"].as_u64().and_then(|i| s.edit().channels.get_mut(i as usize)) {
             (channel.volume, channel.pan) = (1.0, 0.0);
@@ -1224,6 +1226,34 @@ mod tests {
         let dry = lens(&mut s, json!({"clips": [0], "sample_rate": 8000, "tail": 5, "effects": false}));
         assert!(dry.0 < rung.0, "{dry:?} {rung:?}");
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn work_in_the_editor_on_a_rendered_file_is_kept_when_the_file_is_loaded_again() {
+        let renders = [
+            ("pattern.quickRender", json!({"sample_rate": 8000}), "path"),
+            ("playlist.consolidate", json!({"clips": [0], "sample_rate": 8000}), "path"),
+            ("mixer.renderTracks", json!({"inserts": [1], "sample_rate": 8000}), "files"),
+        ];
+        for (id, params, key) in renders {
+            let (mut s, dir) = saved_session(&format!("rendered-edit-{id}"));
+            for step in [0, 4, 8, 12] {
+                s.execute("channel.step", &json!({"channel": 0, "step": step})).unwrap();
+            }
+            s.execute("playlist.addClip", &json!({"start": 0})).unwrap();
+            let out = s.execute(id, &params).unwrap();
+            let path = if key == "files" { out["files"][0].clone() } else { out[key].clone() };
+            let path = path.as_str().unwrap_or_else(|| panic!("{id}: {out}")).to_string();
+            let channel = s.project.channels.iter().position(|c| c.plugin.sample == path).unwrap();
+            s.execute("audio.edit", &json!({"channel": channel})).unwrap();
+            s.execute("audio.op", &json!({"op": "gain", "db": -6})).unwrap();
+            let revision = s.sample_revision(&path);
+            let other = s.execute("channel.add", &json!({"kind": "sampler"})).unwrap();
+            let loaded = s.execute("channel.sample", &json!({"channel": other["channel"], "path": path})).unwrap();
+            assert!(s.editor_pending() && s.sample_revision(&path) == revision, "{id}: the file is as it was rendered");
+            assert_eq!(loaded["warnings"], json!([]), "{id}");
+            std::fs::remove_dir_all(dir).unwrap();
+        }
     }
 
     #[test]

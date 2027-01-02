@@ -608,6 +608,8 @@ struct Kept {
     /// What its file holds, for the sample bank (none for one played from the take's capture).
     audio: Option<AudioBuffer>,
     path: Option<String>,
+    /// [`crate::bytes_print`] of what its file was written with.
+    print: Option<(u64, u64)>,
     /// The part of the file its sampler plays, as fractions of it, its channels (the first, and how
     /// many) and the ticks its clip lasts, when it is played from the take's capture.
     part: Option<((f32, f32), (usize, usize), Tick)>,
@@ -920,8 +922,8 @@ impl Session {
                 0 => Err("the WAV file could not be made: no frame of the take is left at the rate it is kept at".to_string()),
                 _ => try_encode_wav(&kept, format).map_err(|e| format!("the WAV file could not be made: {e}")),
             };
-            match wav.map(|wav| Self::keep_bytes_in(dir.as_ref().map_err(Clone::clone)?, &wav, named)) {
-                Ok(Ok(path)) => kept_passes.push(Kept { start: pass.start, audio: Some(kept), path: Some(path), part: None }),
+            match wav.map(|wav| Self::keep_bytes_in(dir.as_ref().map_err(Clone::clone)?, &wav, named).map(|path| (path, crate::bytes_print(&wav)))) {
+                Ok(Ok((path, print))) => kept_passes.push(Kept { start: pass.start, audio: Some(kept), path: Some(path), print, part: None }),
                 Ok(Err(Error::Io(e))) | Err(e) => {
                     // (Kept in its capture, every pass is: nothing more need be written.)
                     failure = Some(e);
@@ -951,7 +953,9 @@ impl Session {
             let Some(path) = kept.path else { continue };
             // Saves decoding it again, and replaces audio the bank may still hold under a reused name.
             if let Some(audio) = kept.audio {
-                self.add_written_sample(&path, audio, Vec::new());
+                // (A take played from its capture was written as it came in: its file is looked at, if it may be read.)
+                let print = kept.print.or_else(|| self.may_read(&path).ok().and_then(|_| crate::file_print(&path)));
+                self.add_written_sample(&path, audio, Vec::new(), print);
             }
             if step.is_empty() {
                 step.clone_from(&path);
@@ -1027,7 +1031,7 @@ impl Session {
         let mut audio = Some(crate::read_audio(&path, Some("wav")).map_err(unread)?.0);
         let kept = parts
             .into_iter()
-            .map(|(start, part, inputs, len)| Kept { start, audio: audio.take(), path: Some(path.clone()), part: Some((part, inputs, len)) })
+            .map(|(start, part, inputs, len)| Kept { start, audio: audio.take(), path: Some(path.clone()), print: None, part: Some((part, inputs, len)) })
             .collect();
         let mut notice = format!("The take plays from the file it was captured into, as it was recorded: {path}");
         if early {
@@ -1059,23 +1063,31 @@ impl Session {
         }
     }
 
-    /// Writes `audio` as a new 24-bit WAV in the recordings folder and returns its path. The file
-    /// is the first of `name(1)`, `name(2)`… that is not there yet: never over an earlier one.
-    pub(crate) fn keep_wav(&self, audio: &AudioBuffer, name: impl Fn(u32) -> String) -> Result<String> {
+    /// Writes `audio` as a new 24-bit WAV in the recordings folder and returns its path, and the
+    /// [`crate::bytes_print`] of what it wrote ([`Session::add_written_sample`]). The file is the
+    /// first of `name(1)`, `name(2)`… that is not there yet: never over an earlier one.
+    pub(crate) fn keep_wav(&self, audio: &AudioBuffer, name: impl Fn(u32) -> String) -> Result<(String, Option<(u64, u64)>)> {
         Self::keep_wav_in(&self.output_dir()?, audio, name)
     }
 
     /// [`Session::keep_wav`] in the folder `dir`. Audio the encoder makes nothing of is an error, and no file.
-    pub(crate) fn keep_wav_in(dir: &Path, audio: &AudioBuffer, name: impl Fn(u32) -> String) -> Result<String> {
-        Self::keep_bytes_in(dir, &try_encode_wav(audio, WavFormat::Pcm24).map_err(unmade)?, name)
+    pub(crate) fn keep_wav_in(dir: &Path, audio: &AudioBuffer, name: impl Fn(u32) -> String) -> Result<(String, Option<(u64, u64)>)> {
+        let wav = try_encode_wav(audio, WavFormat::Pcm24).map_err(unmade)?;
+        Self::keep_bytes_in(dir, &wav, name).map(|path| (path, crate::bytes_print(&wav)))
     }
 
     /// [`Session::keep_wav`] in `format`, with a cue point at each of `markers` (frames) in the
     /// file. Audio the encoder makes nothing of is an error, and no file.
-    pub(crate) fn keep_marked_wav(&self, audio: &AudioBuffer, markers: &[usize], format: WavFormat, name: impl Fn(u32) -> String) -> Result<String> {
+    pub(crate) fn keep_marked_wav(
+        &self,
+        audio: &AudioBuffer,
+        markers: &[usize],
+        format: WavFormat,
+        name: impl Fn(u32) -> String,
+    ) -> Result<(String, Option<(u64, u64)>)> {
         let dir = self.output_dir()?;
         let wav = mark_wav(try_encode_wav(audio, format).map_err(unmade)?, markers).map_err(unmade)?;
-        Self::keep_bytes_in(&dir, &wav, name)
+        Self::keep_bytes_in(&dir, &wav, name).map(|path| (path, crate::bytes_print(&wav)))
     }
 
     /// Writes `bytes` as a new file in the folder `dir`, as [`Session::keep_wav`] does.

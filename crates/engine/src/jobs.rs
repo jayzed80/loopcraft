@@ -110,6 +110,8 @@ impl Progress {
 pub struct Output {
     pub value: Value,
     pub audio: Vec<AudioBuffer>,
+    /// For mixer recordings, [`crate::bytes_print`] of the file written for each of `audio`.
+    pub(crate) prints: Vec<Option<(u64, u64)>>,
     pub(crate) recordings: Option<Recordings>,
 }
 
@@ -381,6 +383,7 @@ impl RenderJob {
                 let bytes = loopcraft_audiofile::try_encode_wav(&audio, loopcraft_audiofile::WavFormat::Pcm24).map_err(|e| Error::Io(e.to_string()))?;
                 if options.place {
                     self.out.audio.push(audio);
+                    self.out.prints.push(crate::bytes_print(&bytes));
                 }
                 bytes
             } else {
