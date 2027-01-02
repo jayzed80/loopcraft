@@ -96,7 +96,8 @@ impl FileDialog {
             FileDialog::ImportAudio => open("audio", "Audio", loopcraft_audiofile::EXTENSIONS).filter("SoundFont", &["sf2"]),
             FileDialog::OpenSoundFont => open("soundfont", "SoundFont", &["sf2"]),
             FileDialog::ImportMidi => open("midi", "MIDI file", &["mid", "midi"]),
-            FileDialog::ExportMidi => save("export", "MIDI file", "mid", "song.mid".into()),
+            // `.midi` is listed too, so the host keeps it on a name instead of adding `.mid`.
+            FileDialog::ExportMidi => PickRequest::save("export").filter("MIDI file", &["mid", "midi"]).file_name("song.mid"),
             FileDialog::ExportFolder => PickRequest::folder("export"),
             FileDialog::ExportFlac => save("export", "FLAC audio", "flac", "song.flac".into()),
             FileDialog::ExportMp3 => save("export", "MP3 audio", "mp3", "song.mp3".into()),
@@ -195,8 +196,9 @@ pub(crate) struct Pending {
     /// that name, with the project open then and,
     /// for a template, the file asked about, extension and all.
     replace: Option<Waiting<(&'static str, Value, std::sync::Arc<loopcraft_project::Project>, Option<String>)>>,
-    /// The channel and pattern selected when that question was asked: what an export writes.
-    replace_selection: (usize, usize),
+    /// The channel and pattern selected, and the loop region, when that question was asked: what
+    /// an export writes.
+    replace_selection: (usize, usize, Option<(u32, u32)>),
     /// The command the open prompt runs with the typed `name`.
     prompt: Option<Waiting<(&'static str, Value)>>,
     /// The pick asked for since the last pass, sent through the frame's host by [`show`].
@@ -547,12 +549,15 @@ fn answers(app: &mut LoopcraftApp, ui: &Ui) {
                 app.status = "The project changed while you were asked: the template was not saved".into();
             }
             // A file is replaced only with the project that was open when the user was asked, too,
-            // and an export only with the channel and pattern (the score) selected then.
-            (Some(PromptChoice::Proceed), None, Some(Waiting { then: (command, _, asked, _), .. }))
+            // and an export only with the channel and pattern (the score) selected then, and the
+            // loop region then for an export of the loop.
+            (Some(PromptChoice::Proceed), None, Some(Waiting { then: (command, ref params, ref asked, _), .. }))
                 if command != "preset.save"
-                    && (!std::sync::Arc::ptr_eq(&asked, &app.session.project)
-                        || (matches!(command, "file.export" | "file.exportMidi")
-                            && app.pending.replace_selection != (app.session.channel, app.session.pattern))) =>
+                    && (!std::sync::Arc::ptr_eq(asked, &app.session.project)
+                        || (matches!(command, "file.export" | "file.exportMidi") && {
+                            let (channel, pattern, looped) = app.pending.replace_selection;
+                            (channel, pattern) != (app.session.channel, app.session.pattern) || (params["mode"] == "loop" && looped != app.session.loop_range)
+                        })) =>
             {
                 app.pending.after_save = None;
                 app.status = "The project or its selection changed while you were asked: the file was not replaced".into();
@@ -632,7 +637,7 @@ fn ask_replace(app: &mut LoopcraftApp, command: &'static str, mut params: Value,
         .answer_key(PromptChoice::Proceed, "replace")
         .answer_key(PromptChoice::Cancel, "cancel");
     open_question(app, prompt);
-    app.pending.replace_selection = (app.session.channel, app.session.pattern);
+    app.pending.replace_selection = (app.session.channel, app.session.pattern, app.session.loop_range);
     (app.pending.replace, app.pending.jobs) = (Some(Waiting::new(app, (command, params, app.session.project.clone(), file))), None);
 }
 
@@ -748,6 +753,13 @@ fn after_saved(app: &mut LoopcraftApp, (id, params): (String, Value)) {
     }
 }
 
+/// How the native file panels settle a name typed in a save dialog before the app sees it: one with
+/// no extension of the picked type gets it, and an extension is kept as it was typed
+/// (`Mix.LOOPPROJ`), as [`with_extension`] keeps it.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) const SAVED_NAMES: craft::dialogs::service::ExtensionPolicy =
+    craft::dialogs::service::ExtensionPolicy { lowercase: false, add_suggested: true, picked_type: true };
+
 /// The extension of the file that command `id` writes to a path picked in a save dialog.
 fn saved_extension(id: &str) -> Option<&'static str> {
     match id {
@@ -779,9 +791,13 @@ pub(crate) fn with_extension(path: &Path, extension: &str, also: &[&str]) -> Pat
 /// another name, of a file there is already, and not the open project's own (for a project save),
 /// the user is asked first; Cancel writes nothing.
 pub(crate) fn save_to(app: &mut LoopcraftApp, command: &'static str, params: Value, picked: &Path, file: &Path) {
-    // The file the command writes is the one its `path` names: the name in UTF-8, where a byte
-    // that is not is written U+FFFD.
-    let file = &PathBuf::from(file.to_string_lossy().into_owned());
+    // The command's `path` is UTF-8: a path that is not would be written elsewhere, with U+FFFD
+    // for each byte that is not, so nothing is written to it.
+    if file.to_str().is_none() {
+        app.pending.after_save = None;
+        app.status = "That folder or name is not in UTF-8, so the file cannot be written there: nothing was saved".into();
+        return;
+    }
     // The project's own file, however its path was spelled when it was opened ("song.loopproj"),
     // which only a project save writes anew.
     let same = |own: &Path| own == file || std::fs::canonicalize(own).ok().zip(std::fs::canonicalize(file).ok()).is_some_and(|(a, b)| a == b);

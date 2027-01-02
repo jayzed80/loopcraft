@@ -39,7 +39,8 @@ in the name is part of the name: `My Song v1.2` is saved as `My Song v1.2.looppr
 for a zipped package (`.zip`) and for mixer and channel state. When the name with its extension
 added is a file there is already, LoopCraft asks whether to replace it (**Replace** or **Cancel**,
 which writes nothing), since the dialog only asked about the name as typed. Saving again to the
-open project's own file asks nothing.
+open project's own file asks nothing. A folder or name that is not valid UTF-8 cannot be written
+to: the save or export writes nothing and says so.
 
 **Options ▸ General settings ▸ Reopen last project** starts LoopCraft on the project you last
 opened or saved instead of a new one (off unless you switch it on; a project given on the command

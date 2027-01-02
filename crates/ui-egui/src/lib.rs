@@ -996,7 +996,7 @@ impl LoopcraftApp {
     /// system's choosers and the replace question, pumped once a frame after the UI pass.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn attach_file_panels(&mut self, panels: craft::dialogs::service::FilePanels) {
-        self.file_panels = Some(panels);
+        self.file_panels = Some(panels.extension_policy(dialogs::SAVED_NAMES));
     }
 
     /// Asks the host to pick a file for `dialog`; the answer runs `then` in the pass it arrives
@@ -5998,24 +5998,82 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn a_save_asks_about_the_file_at_the_name_the_engine_writes() {
+    fn a_save_to_a_path_that_is_not_utf8_writes_nothing_anywhere() {
         use crate::tests_journeys::{answer, chord, start};
         use std::os::unix::ffi::OsStrExt as _;
         let (mut rig, dir) = start("lossy save", |_| {});
-        // A folder whose name is not UTF-8, and the one its name is written as.
+        // A folder whose name is not UTF-8, and the one its name would be written as.
         let raw = dir.join(std::ffi::OsStr::from_bytes(b"a\xff"));
         let lossy = dir.join("a\u{FFFD}");
         std::fs::create_dir_all(&raw).unwrap();
         std::fs::create_dir_all(&lossy).unwrap();
         let theirs = lossy.join("Mix.loopproj");
         std::fs::write(&theirs, "theirs").unwrap();
+        let untouched = |rig: &crate::rig::Rig, what: &str| {
+            assert!(!rig.has("confirm.replace"), "{what}: nothing to replace is asked about");
+            assert!(std::fs::read_dir(&raw).unwrap().next().is_none(), "{what}: nothing in the folder picked");
+            let left: Vec<_> = std::fs::read_dir(&lossy).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert!(left == [std::ffi::OsString::from("Mix.loopproj")], "{what}: nothing at the lossy spelling: {left:?}");
+            assert!(std::fs::read_to_string(&theirs).unwrap() == "theirs" && !rig.app().status.is_empty(), "{what}");
+        };
+        // A project save over a file at the lossy spelling, and one where there is none.
         rig.click("rack.0.step0");
         answer(&rig, &raw.join("Mix"));
         chord(&mut rig, "ctrl", "S");
-        assert!(rig.has("confirm.replace"), "{}", rig.app().status);
-        rig.click("confirm.cancel");
-        assert!(std::fs::read_to_string(&theirs).unwrap() == "theirs" && rig.app().session.dirty);
+        untouched(&rig, "save over");
+        answer(&rig, &raw.join("New"));
+        chord(&mut rig, "ctrl", "S");
+        untouched(&rig, "new save");
+        assert!(rig.app().session.dirty && rig.app().session.path.is_none());
+        // An export, which stays open.
+        answer(&rig, &raw.join("Mix"));
+        for id in ["menu.file", "menu.file.sub.export", "menu.file.exportMidi", "export.go"] {
+            rig.click(id);
+        }
+        untouched(&rig, "export");
+        assert!(rig.app().session.view.export.is_some());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_loop_export_replaces_a_file_only_with_the_loop_region_set_when_asked() {
+        use crate::tests_journeys::{finish_jobs, start};
+        use loopcraft_engine::package::{Format, Range, RenderOptions};
+        let (mut rig, dir) = start("loop replace", |_| {});
+        rig.click("rack.0.step0");
+        rig.h.state_mut().session.loop_range = Some((0, 96));
+        let file = dir.join("Loop.wav");
+        std::fs::write(&file, "theirs").unwrap();
+        let export = |rig: &mut crate::rig::Rig| {
+            let options = RenderOptions { format: Format::Wav, mode: Range::Loop, ..RenderOptions::default() };
+            let pending = crate::export::Pending::Options { dialog: crate::FileDialog::ExportWav, options };
+            crate::export::finish(rig.h.state_mut(), pending, dir.join("Loop"));
+            rig.frames(2);
+            assert!(rig.has("confirm.replace"), "{}", rig.app().status);
+        };
+        // The loop region moved while it asked: the file it asked about is not replaced.
+        export(&mut rig);
+        rig.h.state_mut().session.loop_range = Some((0, 192));
+        rig.click("confirm.replace");
+        finish_jobs(&mut rig);
+        assert!(std::fs::read_to_string(&file).unwrap() == "theirs", "{}", rig.app().status);
+        // Asked with that region, Replace writes it.
+        export(&mut rig);
+        rig.click("confirm.replace");
+        finish_jobs(&mut rig);
+        assert!(std::fs::read(&file).unwrap().starts_with(b"RIFF"), "{}", rig.app().status);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_native_save_panels_keep_a_name_the_save_keeps() {
+        use craft::dialogs::service::FilePanels;
+        let dir = std::env::temp_dir().join("loopcraft-saved-names-absent");
+        let settled = |dialog: FileDialog, name: &str| FilePanels::settled_save_path(dialogs::SAVED_NAMES, &dir.join(name), &dialog.request(), Some(0));
+        // MIDI's other extension and an extension typed in capitals reach the app as typed.
+        assert_eq!(settled(FileDialog::ExportMidi, "Score.MIDI"), dir.join("Score.MIDI"));
+        assert_eq!(settled(FileDialog::Save, "Mix.LOOPPROJ"), dir.join("Mix.LOOPPROJ"));
     }
 
     #[test]
