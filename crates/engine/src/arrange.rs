@@ -676,52 +676,68 @@ fn ripple(s: &mut Session, from: Tick, to: Tick, gap: Tick, whole: bool) -> Resu
     project.markers.iter_mut().filter(|m| m.tick >= to).for_each(|m| m.tick = land(m.tick));
     // A jump goes where what it went to went, and from what is gone to where it was.
     project.markers.iter_mut().filter(|m| m.kind == MarkerKind::Jump && m.to >= from).for_each(|m| m.to = if m.to >= to { land(m.to) } else { from });
-    // They stay in it where they now start, from the bar line the range started in: the next one
-    // would leave the first of them in the old signature. (The next one it is when a clip before
-    // the range lies in that bar and none after it does: that clip keeps its signature.)
+    // They stay in it where they now start: the kept signature is a change at the range's start
+    // (the one on its end, when that moved there), and it and each change after it are set on the
+    // bars before it as they now lie. One off those bar lines goes back to the one before it, not on
+    // to the next, which would leave what comes after it in the signature before; on to the next
+    // only when that keeps a clip before it in the signature before and puts none after it there.
     if let Some(after) = after {
-        let now = *project.bars().at(from);
-        if (now.beats, now.unit) != (after.beats, after.unit) {
-            let busy = |a: Tick, b: Tick| project.clips.iter().any(|c| c.start < b && c.end() > a);
-            let len = |m: &Marker| project.bars_for(&[Marker::signature(0, m.numerator, m.denominator)]).at(0).len;
-            let floor = now.floor(from);
-            let later: Vec<(Tick, Tick)> =
-                project.markers.iter().filter(|m| m.kind == MarkerKind::Signature && m.tick > floor).map(|m| (m.tick, len(m))).collect();
-            let next = later.first().map(|l| l.0);
-            let ceil = now.ceil(from);
-            let start = if busy(floor, from) && !busy(from, ceil) && next.is_none_or(|n| n >= ceil) { ceil } else { floor };
-            // A later change keeps its tick when the bars before it reach it on a bar line, or when
-            // no kept change lets it (it is on a bar line of the bars before the range) and no clip
-            // after the range lies before it to keep in the kept signature: the bars after it stay
-            // as they were. Else it goes back to the bar line before it, not on to the next, unless
-            // that would put a clip before it in its signature and the next would not put one after
-            // it in the signature before: each is set by the one before it, as it now lies.
-            let drop = next.is_some_and(|n| (n - start) % after.len != 0 && now.offset(n) == 0 && !busy(from, n));
-            let mut moved = Vec::new();
-            let mut prev = (start, after.len);
-            for (k, &(tick, len)) in later.iter().enumerate().filter(|_| !drop) {
+        let is = |m: &Marker| m.kind == MarkerKind::Signature;
+        let mut before: Vec<Marker> = project.markers.iter().filter(|m| is(m) && m.tick < from).cloned().collect();
+        before.sort_by_key(|m| m.tick);
+        let now = *project.bars_for(&before).at(from);
+        let busy = |a: Tick, b: Tick| project.clips.iter().any(|c| c.start < b && c.end() > a);
+        let len = |m: &Marker| project.bars_for(&[Marker::signature(0, m.numerator, m.denominator)]).at(0).len;
+        // (tick, bar length, marker): the kept change is `None`.
+        let mut later: Vec<(Tick, Tick, Option<usize>)> =
+            project.markers.iter().enumerate().filter(|(_, m)| is(m) && m.tick >= from).map(|(i, m)| (m.tick, len(m), Some(i))).collect();
+        later.sort_by_key(|l| l.0);
+        if later.first().is_none_or(|l| l.0 > from) {
+            later.insert(0, (from, after.len, None));
+        }
+        let place = |later: &[(Tick, Tick, Option<usize>)]| {
+            let mut prev = (now.floor(from), now.len);
+            let mut at = Vec::new();
+            for (k, &(tick, len, _)) in later.iter().enumerate() {
                 let off = tick.saturating_sub(prev.0) % prev.1;
                 let (back, on) = (tick - off, (tick - off).saturating_add(prev.1));
                 let limit = later.get(k + 1).map_or(MAX_TICK, |l| l.0);
-                let at = if off != 0 && busy(back, tick) && !busy(tick, on) && on < limit { on } else { back };
-                moved.push((tick, at));
-                prev = (at, len);
+                let here = if off != 0 && busy(back, tick) && !busy(tick, on) && on <= limit { on } else { back };
+                at.push(here);
+                prev = (here, len);
             }
-            // The kept bars end where the first later change now starts.
-            let keep = !drop && moved.first().is_none_or(|&(_, at)| at > start);
-            if keep {
-                // The change that was in force on the kept bar line gives way to the kept one.
-                project.markers.retain(|m| m.kind != MarkerKind::Signature || m.tick != start);
+            at
+        };
+        let mut at = place(&later);
+        // The kept change goes when the next one is on a bar line of the bars before the range, the
+        // kept bars would miss it and no clip after the range lies before it: the bars stay as they were.
+        if let ([(_, kept, None), (next, ..), ..], [start, ..]) = (later.as_slice(), at.as_slice())
+            && (next - start) % kept != 0
+            && now.offset(*next) == 0
+            && !busy(from, *next)
+        {
+            later.remove(0);
+            at = place(&later);
+        }
+        // Of the changes on one tick the last is in force, and one that was there before gives way;
+        // the kept one is added only where it changes the signature.
+        let winners: Vec<(Tick, Option<usize>)> =
+            later.iter().zip(&at).enumerate().filter(|&(k, (_, here))| at.get(k + 1) != Some(here)).map(|(_, (l, &here))| (here, l.2)).collect();
+        let same = (now.beats, now.unit) == (after.beats, after.unit);
+        let landed: Vec<Tick> = winners.iter().filter(|w| w.1.is_some() || !same).map(|w| w.0).collect();
+        for (l, &here) in later.iter().zip(&at) {
+            if let Some(m) = l.2.and_then(|i| project.markers.get_mut(i)) {
+                m.tick = here;
             }
-            for m in project.markers.iter_mut().filter(|m| m.kind == MarkerKind::Signature) {
-                if let Some(&(_, at)) = moved.iter().find(|(tick, _)| *tick == m.tick) {
-                    m.tick = at;
-                }
-            }
-            if keep {
-                // (First, so that a later change on the same tick is the one in force.)
-                project.markers.insert(0, Marker::signature(start, after.beats, after.unit));
-            }
+        }
+        let mut i = 0;
+        project.markers.retain(|m| {
+            let stays = !is(m) || !landed.contains(&m.tick) || winners.iter().any(|w| w.1 == Some(i));
+            i += 1;
+            stays
+        });
+        if let Some(&(tick, _)) = winners.iter().find(|w| w.1.is_none()).filter(|_| !same) {
+            project.markers.push(Marker::signature(tick, after.beats, after.unit));
         }
     }
     // A change of time signature that the move took off its bar line goes on to the next.
@@ -2397,6 +2413,34 @@ mod tests {
         let bars = s.project.bars();
         assert!((192..480).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (3, 4)));
         assert!((768..1152).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (4, 4)));
+        // A change on the range's end that lands inside the bar the range started in is set like
+        // the kept one: with a clip before the range in that bar and none after it up to the next
+        // 2/4 bar line, it starts there, and both clips keep their signatures.
+        let mut s = Session::default();
+        for (tick, numerator) in [(384, 2), (768, 3), (1056, 4)] {
+            run(&mut s, "marker.signature", json!({"tick": tick, "numerator": numerator, "denominator": 4}));
+        }
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 384, "len": 48}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1440, "len": 384}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 432, "end": 1056}));
+        assert_eq!((s.project.clips[0].start, s.project.clips[1].start), (384, 816));
+        assert_eq!(meters(&s), [(384, 2, 4), (576, 4, 4)]);
+        let bars = s.project.bars();
+        assert!((384..432).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (2, 4)));
+        assert!((816..1200).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (4, 4)));
+        // A range that starts and ends in the same signature adds none, but a later change is still
+        // set on the bars before it: the 5/4 clip's change goes back to the 4/4 bar line at 768,
+        // not on to 1152, so the whole clip stays in 5/4.
+        let mut s = Session::default();
+        for (tick, numerator) in [(768, 3), (1056, 4), (1824, 5)] {
+            run(&mut s, "marker.signature", json!({"tick": tick, "numerator": numerator, "denominator": 4}));
+        }
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1824, "len": 480}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 384, "end": 1152}));
+        assert_eq!(s.project.clips[0].start, 1056);
+        assert_eq!(meters(&s), [(768, 5, 4)]);
+        let bars = s.project.bars();
+        assert!((1056..1536).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (5, 4)));
         // A range that only takes out bars of one signature adds no change.
         let mut s = fresh();
         run(&mut s, "playlist.deleteTime", json!({"start": 1056, "end": 1344}));
