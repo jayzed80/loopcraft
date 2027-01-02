@@ -768,9 +768,17 @@ impl AtomicFs for Replacing<'_> {
 /// is none. A backup that fails is a warning, never a failed save, and so is one that may not be made
 /// (`allowed` says why). Older backups go only once the
 /// file is written: a save that fails leaves the backups as they were.
+#[cfg(test)]
 pub(crate) fn write_project(path: &str, json: &[u8], allowed: std::result::Result<(), String>) -> std::io::Result<Value> {
+    write_project_replacing(path, json, allowed).0
+}
+
+/// [`write_project`], and whether the file at `path` is now the one written, which a save that
+/// fails after it took the old one's place (its folder could not be flushed) is too.
+pub(crate) fn write_project_replacing(path: &str, json: &[u8], allowed: std::result::Result<(), String>) -> (std::io::Result<Value>, bool) {
     let fs = Replacing { replaced: Cell::new(false), rename: &|from, to| RealFs.rename(from, to), sync_dir: &|dir| RealFs.sync_dir(dir), written: &|| {} };
-    write_project_with(&fs, path, json, allowed)
+    let wrote = write_project_with(&fs, path, json, allowed);
+    (wrote, fs.replaced.get())
 }
 
 fn write_project_with(fs: &Replacing, path: &str, json: &[u8], allowed: std::result::Result<(), String>) -> std::io::Result<Value> {

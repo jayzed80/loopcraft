@@ -600,8 +600,22 @@ fn file_save(s: &mut Session, p: &Value) -> Result<Value> {
     let path = save_path(s, p)?;
     let json = project_bytes(s)?;
     let backup = s.may_back_up(&path).map_err(|e| e.to_string());
-    let out = crate::workspace::write_project(&path, &json, backup).map_err(|e| Error::Io(format!("{path}: {e}")))?;
-    Ok(finish_save(s, path, out))
+    let (wrote, replaced) = crate::workspace::write_project_replacing(&path, &json, backup);
+    finish_write(s, path, wrote, replaced)
+}
+
+/// What a save that wrote the project to `path` reports. One that failed once the file was replaced
+/// has still put this project in the place of what was there.
+pub(crate) fn finish_write(s: &mut Session, path: String, wrote: std::io::Result<Value>, replaced: bool) -> Result<Value> {
+    match wrote {
+        Ok(out) => Ok(finish_save(s, path, out)),
+        Err(e) => {
+            if replaced {
+                crate::arrange::saved(s, &path);
+            }
+            Err(Error::Io(format!("{path}: {e}")))
+        }
+    }
 }
 
 /// The commands that write the project file. The session stores the installed plugins' current

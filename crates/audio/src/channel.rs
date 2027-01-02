@@ -332,7 +332,7 @@ pub fn reach(channels: &[Channel], channel: usize, longest: Tick) -> f64 {
 }
 
 /// Visits the channel itself, then the instruments layered under it in playback order.
-pub(super) fn layers(channels: &[Channel], channel: usize, mut visit: impl FnMut(usize, &Channel)) {
+pub fn layers(channels: &[Channel], channel: usize, mut visit: impl FnMut(usize, &Channel)) {
     walk(channels, channel, &mut visit, &mut [usize::MAX; MAX_DEPTH], 0);
 }
 
