@@ -46,17 +46,6 @@ pub fn selection(s: &Session) -> Vec<usize> {
     if picked.contains(&s.channel) { picked } else { vec![s.channel] }
 }
 
-/// The selected channels the group filter hides, by index, while the focused channel is selected:
-/// an edit of the selection on show keeps them, so they are selected again once they show.
-pub fn hidden_selection(s: &Session) -> Vec<usize> {
-    let marked = |i: usize| s.project.channels.get(i).is_some_and(|c| s.view.rack.selected.contains(&c.id));
-    if !marked(s.channel) {
-        return Vec::new();
-    }
-    let on_show: Vec<usize> = shown(s).collect();
-    (0..s.project.channels.len()).filter(|&i| marked(i) && !on_show.contains(&i)).collect()
-}
-
 /// The group names in use, sorted.
 pub fn groups(project: &loopcraft_project::Project) -> Vec<&str> {
     let mut groups: Vec<&str> = project.channels.iter().map(|c| c.group.as_str()).filter(|g| !g.is_empty()).collect();
@@ -580,6 +569,25 @@ mod tests {
         // Every channel on show again: so is the whole selection.
         run(&mut s, "channel.filter", json!({}));
         assert_eq!(selection(&s), [0, 3]);
+    }
+
+    #[test]
+    fn deleting_the_focused_channel_hands_the_focus_to_the_selected_ones_left_and_no_other() {
+        // Kick and Snare selected, Kick focused; the filter hides Snare but shows unselected Clap.
+        let mut s = Session::default();
+        run(&mut s, "channel.group", json!({"channels": [0, 1], "group": "Drums"}));
+        run(&mut s, "channel.selectMany", json!({"channels": [0, 3], "channel": 0}));
+        run(&mut s, "channel.filter", json!({"group": "Drums"}));
+        run(&mut s, "channel.remove", json!({}));
+        assert_eq!(names(&s), ["Clap", "Hat", "Snare"]);
+        assert_eq!((s.view.rack.filter.as_deref(), selection(&s)), (None, vec![2]), "the rack shows Snare, selected alone");
+        // Deleting the last Unsorted row leaves no row on show: the rack shows all, Snare selected.
+        let mut s = Session::default();
+        run(&mut s, "channel.group", json!({"channels": [1, 2, 3], "group": "Drums"}));
+        run(&mut s, "channel.selectMany", json!({"channels": [0, 3], "channel": 0}));
+        run(&mut s, "channel.filter", json!({"group": ""}));
+        run(&mut s, "channel.remove", json!({}));
+        assert_eq!((s.view.rack.filter.as_deref(), selection(&s)), (None, vec![2]));
     }
 
     #[test]

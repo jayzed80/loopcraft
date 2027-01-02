@@ -118,7 +118,8 @@ route, move, clone and delete act on all of them.
 
 **Move to group ▸ New group…** in the row menu names a group and puts the selected channels in it.
 The box above the rows then shows **All**, **Unsorted** or one group at a time. Selected channels it
-hides are left alone until they show again.
+hides are left alone until they show again; when a delete leaves no selected channel on show, the
+box goes back to **All**.
 
 ## Adding channels
 

@@ -1081,11 +1081,13 @@ fn selection(view: &RackView<'_>, i: usize, select: &ButtonOutput) -> Option<Vec
         return Some(view.rows.iter().copied().filter(|row| (from..=to).contains(row)).collect());
     }
     if select.mods.cmd {
-        let kept: Vec<usize> = selected.iter().copied().filter(|row| *row != i).collect();
-        let rows = Some(if selected.contains(&i) { kept } else { selected.iter().copied().chain([i]).collect() }).filter(|rows: &Vec<usize>| !rows.is_empty());
-        // Selected channels the filter hides stay selected.
-        let hidden = steps::hidden_selection(view.session).into_iter().filter(|row| !view.rows.contains(row));
-        return rows.map(|rows| hidden.chain(rows).collect());
+        // The edit starts from every stored mark while the focused channel is one of them, so the
+        // ones the filter hides stay selected, and what shows as selected says whether `i` goes.
+        let channels = &view.session.project.channels;
+        let marked = |row: &usize| channels.get(*row).is_some_and(|c| view.session.view.rack.selected.contains(&c.id));
+        let base: Vec<usize> = if marked(&view.channel) { (0..channels.len()).filter(marked).collect() } else { selected.clone() };
+        let rows: Vec<usize> = base.into_iter().filter(|row| *row != i).chain((!selected.contains(&i)).then_some(i)).collect();
+        return Some(rows).filter(|rows| rows.iter().any(|row| view.rows.contains(row)));
     }
     Some(vec![i])
 }
@@ -2190,9 +2192,9 @@ mod tests {
         rig.pick(rig.rect("rack.0.name").center(), "rack.0.menu", "delete");
         let names: Vec<_> = rig.app().session.project.channels.iter().map(|c| c.name.as_str()).collect();
         assert_eq!(names, ["Clap", "Hat", "Snare"]);
-        // All the rows on show again: Snare is still selected.
-        rig.run("channel.filter", json!({}));
-        assert!(steps::selection(&rig.app().session).contains(&2));
+        // No selected row left on show: the rack shows all, with Snare selected and no other.
+        assert_eq!(rig.app().session.view.rack.filter, None);
+        assert_eq!(steps::selection(&rig.app().session), [2]);
     }
 
     #[test]
@@ -2204,6 +2206,18 @@ mod tests {
         rig.send("ui.click", json!({"id": "rack.1.select", "ctrl": true}));
         rig.run("channel.filter", json!({}));
         assert_eq!(steps::selection(&rig.app().session), [0, 1, 3]);
+    }
+
+    #[test]
+    fn ctrl_click_while_the_filter_hides_the_focus_keeps_every_selected_channel() {
+        // Kick, Clap and Hat selected with Kick focused; the filter shows Clap, Hat and Snare.
+        let mut rig = Rig::with(Session::default(), 1.0 / 60.0);
+        rig.run("channel.group", json!({"channels": [1, 2, 3], "group": "Drums"}));
+        rig.run("channel.selectMany", json!({"channels": [0, 1, 2], "channel": 0}));
+        rig.run("channel.filter", json!({"group": "Drums"}));
+        rig.send("ui.click", json!({"id": "rack.3.select", "ctrl": true}));
+        rig.run("channel.filter", json!({}));
+        assert_eq!(steps::selection(&rig.app().session), [0, 1, 2, 3]);
     }
 
     #[test]
