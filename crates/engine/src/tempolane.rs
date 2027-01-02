@@ -212,9 +212,14 @@ mod tests {
 
     /// Lays a tempo clip at `start`, `len` ticks long, whose curve is `points` as [tick, bpm]; the first one holds.
     fn tempo_clip(s: &mut Session, start: Tick, len: Tick, points: &[(Tick, f32)]) {
-        let scale = s.project.automation_scale(&Target::Tempo).unwrap();
-        let points: Vec<_> = points.iter().map(|&(tick, bpm)| json!([tick, scale.level(bpm)])).collect();
-        let out = run(s, "automation.add", json!({"target": {"type": "tempo"}, "points": points, "place": true}));
+        automated(s, Target::Tempo, start, len, points);
+    }
+
+    /// Lays a clip automating `target` at `start`, `len` ticks long, whose curve is `points` as [tick, value]; the first one holds.
+    fn automated(s: &mut Session, target: Target, start: Tick, len: Tick, points: &[(Tick, f32)]) {
+        let scale = s.project.automation_scale(&target).unwrap();
+        let points: Vec<_> = points.iter().map(|&(tick, value)| json!([tick, scale.level(value)])).collect();
+        let out = run(s, "automation.add", json!({"target": target, "points": points, "place": true}));
         s.edit().automation[out["automation"].as_u64().unwrap() as usize].points[0].mode = loopcraft_project::CurveMode::Hold;
         run(s, "playlist.setClip", json!({"clip": out["clip"], "start": start, "len": len}));
     }
@@ -273,7 +278,7 @@ mod tests {
         use loopcraft_project::sampler;
         // A second, silent but for a tone near its end, stretched from `own` BPM, at `pitch` semitones
         // on the sampler and `lowered` on the channel, in a project at `bpm` with a curve holding `curve` over eight bars.
-        let placed = |bpm: f32, curve: Option<f32>, own: f32, pitch: f32, lowered: f32| {
+        let heard_at = |bpm: f32, curve: Option<f32>, own: f32, pitch: f32, lowered: f32| {
             let (mut s, channel) = sampled(bpm, 8000);
             let tone = |i: usize| if (7000..7800).contains(&i) { 0.5 * (i as f32 * 0.4).sin() } else { 0.0 };
             s.add_sample("sound.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![(0..8000).map(tone).collect()] });
@@ -285,9 +290,14 @@ mod tests {
             assert!(plugin.set(sampler::STRETCH, 1.0) && plugin.set(sampler::TEMPO, own) && plugin.set(sampler::PITCH, pitch));
             let len = placed_len(&mut s, channel, 0);
             let out = loopcraft_audio::render_span(s.project.clone(), s.bank(), 8000, loopcraft_audio::PlayMode::Song, Some((0, len)), 0.0).0;
-            // The tone is heard near the end of the clip, if all of the sample plays in it.
+            // How far into the clip the tone is last heard.
             let heard = out.channels[0].iter().rposition(|x| x.abs() > 0.1).unwrap_or(0);
-            (len, heard as f64 / out.frames() as f64 > 0.9)
+            (len, heard as f64 / out.frames() as f64)
+        };
+        // The tone is heard near the end of the clip, if all of the sample plays in it.
+        let placed = |bpm, curve, own, pitch, lowered| {
+            let (len, heard) = heard_at(bpm, curve, own, pitch, lowered);
+            (len, heard > 0.9)
         };
         // An octave down on the channel, its half-second copy plays for a second, with no curve or under one.
         assert_eq!(placed(120.0, None, 60.0, 0.0, -12.0), (192, true));
@@ -295,6 +305,28 @@ mod tests {
         // Two octaves up on the sampler, the stored tempo's copy is stretched as far as it goes, but the
         // curve warps the sample itself: its four beats.
         assert_eq!(placed(50.0, Some(120.0), 240.0, 24.0, 0.0), (384, true));
+        // An octave up on the channel, under the curve: the warped copy still needs the sample's two
+        // beats, and the voice reaches the tone at its end halfway through the clip.
+        let (len, heard) = heard_at(120.0, Some(60.0), 120.0, 0.0, 12.0);
+        assert!(len == 192 && heard > 0.4, "{len} ticks, the tone last heard {heard} of the way in");
+    }
+
+    #[test]
+    fn an_audio_clip_is_sized_by_the_pitch_its_channel_starts_it_at() {
+        // A second, silent but for a tone near its end, in a project at 120 BPM under a 60 BPM curve. The
+        // channel is stored an octave up, but pitch automation holds it at its own pitch over the clip.
+        let (mut s, channel) = sampled(120.0, 8000);
+        let tone = |i: usize| if (7000..7800).contains(&i) { 0.5 * (i as f32 * 0.4).sin() } else { 0.0 };
+        s.add_sample("sound.wav", loopcraft_dsp::AudioBuffer { sample_rate: 8000, channels: vec![(0..8000).map(tone).collect()] });
+        tempo_clip(&mut s, 0, 3072, &[(0, 60.0), (3072, 60.0)]);
+        let id = s.project.channels[channel].id;
+        automated(&mut s, Target::ChannelPitch { channel: id }, 0, 3072, &[(0, 0.0), (3072, 0.0)]);
+        s.edit().channels[channel].pitch = 12.0;
+        let len = placed_len(&mut s, channel, 0);
+        assert_eq!(len, 96);
+        let out = loopcraft_audio::render_span(s.project.clone(), s.bank(), 8000, loopcraft_audio::PlayMode::Song, Some((0, len)), 0.0).0;
+        let heard = out.channels[0].iter().rposition(|x| x.abs() > 0.1).unwrap_or(0);
+        assert!(heard as f64 / out.frames() as f64 > 0.8, "the end of the sound is cut off");
     }
 
     #[test]
