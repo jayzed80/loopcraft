@@ -683,16 +683,22 @@ fn ripple(s: &mut Session, from: Tick, to: Tick, gap: Tick, whole: bool) -> Resu
         if (now.beats, now.unit) != (after.beats, after.unit) {
             let start = now.floor(from);
             // A later change keeps its tick when the kept bars reach it on a bar line, or when no
-            // kept change lets it (it is on a bar line of the bars before): the bars after it stay
-            // as they were. Else it and those after it go back to the kept bar line before it, not
-            // on to the next, and the kept bars end there.
+            // kept change lets it (it is on a bar line of the bars before) and no clip after the
+            // range lies before it to keep in the kept signature: the bars after it stay as they
+            // were. Else it and those after it go back to the kept bar line before it, not on to
+            // the next, and the kept bars end there.
             let later = |m: &Marker| m.kind == MarkerKind::Signature && m.tick > start;
             let next = project.markers.iter().filter(|m| later(m)).map(|m| m.tick).min();
+            let kept = |next: Tick| project.clips.iter().any(|c| c.start < next && c.end() > from);
             let (keep, back) = match next.map(|next| (next, (next - start) % after.len)) {
-                Some((next, back)) if back != 0 && now.offset(next) == 0 => (false, 0),
+                Some((next, back)) if back != 0 && now.offset(next) == 0 && !kept(next) => (false, 0),
                 Some((next, back)) => (next - back > start, back),
                 None => (true, 0),
             };
+            if keep {
+                // The change that was in force on the kept bar line gives way to the kept one.
+                project.markers.retain(|m| m.kind != MarkerKind::Signature || m.tick != start);
+            }
             project.markers.iter_mut().filter(|m| later(m)).for_each(|m| m.tick -= back);
             if keep {
                 // (First, so that a later change on the same tick is the one in force.)
@@ -2322,6 +2328,29 @@ mod tests {
         run(&mut s, "marker.signature", json!({"tick": 1056, "numerator": 4, "denominator": 4}));
         run(&mut s, "playlist.deleteTime", json!({"start": 48, "end": 900}));
         assert_eq!(meters(&s), [(0, 4, 4)]);
+        // A change already on the kept bar line gives way to the kept one: the clip that closes up
+        // onto tick 432 is in 3/4, not in the 2/4 the bar it starts in was in.
+        let mut s = Session::default();
+        run(&mut s, "marker.signature", json!({"tick": 384, "numerator": 2, "denominator": 4}));
+        run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1056, "len": 288}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 432, "end": 1056}));
+        assert_eq!(s.project.clips[0].start, 432);
+        assert_eq!(meters(&s), [(384, 3, 4)]);
+        // A later change on a bar line of the bars before still goes back to the kept bar line
+        // before it when a clip after the range lies before it: that clip stays in 3/4, and the
+        // change back to 4/4 lands in the silence before the next clip.
+        let mut s = Session::default();
+        run(&mut s, "marker.signature", json!({"tick": 768, "numerator": 3, "denominator": 4}));
+        run(&mut s, "marker.signature", json!({"tick": 1632, "numerator": 4, "denominator": 4}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1056, "len": 288}));
+        run(&mut s, "playlist.addClip", json!({"track": 0, "start": 1632, "len": 384}));
+        run(&mut s, "playlist.deleteTime", json!({"start": 0, "end": 864}));
+        assert_eq!((s.project.clips[0].start, s.project.clips[1].start), (192, 768));
+        assert_eq!(meters(&s), [(0, 3, 4), (576, 4, 4)]);
+        let bars = s.project.bars();
+        assert!((192..480).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (3, 4)));
+        assert!((768..1152).all(|tick| (bars.at(tick).beats, bars.at(tick).unit) == (4, 4)));
         // A range that only takes out bars of one signature adds no change.
         let mut s = fresh();
         run(&mut s, "playlist.deleteTime", json!({"start": 1056, "end": 1344}));
