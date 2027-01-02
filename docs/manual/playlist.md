@@ -77,7 +77,8 @@ With any tool:
 - <kbd>Ctrl</kbd>+<kbd>X</kbd>, <kbd>C</kbd>, <kbd>V</kbd> cut, copy and paste the selected clips;
   <kbd>Ctrl</kbd>+<kbd>B</kbd> duplicates them to the right; <kbd>Delete</kbd> removes them.
   Clips copied in one song paste into another only where that song has what they play (the same
-  pattern, the same curve, or the same channel with the same sample); the rest are left out.
+  pattern or curve on the same instruments, or the same channel with the same take of the same
+  sample); the rest are left out.
   <kbd>Shift</kbd>+drag anywhere on the ruler to set the repeat spacing for the selected clips.
   For example, select a one-bar clip at bar 3, mark four bars elsewhere on the ruler, then press
   <kbd>Ctrl</kbd>+<kbd>B</kbd> twice. The copies start at bars 7 and 11.

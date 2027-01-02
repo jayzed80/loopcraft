@@ -626,6 +626,7 @@ fn project_bytes(s: &Session) -> Result<Vec<u8>> {
 }
 
 fn finish_save(s: &mut Session, path: String, mut out: Value) -> Value {
+    crate::arrange::saved(s, &path);
     s.path = Some(path.clone());
     s.dirty = false;
     s.clear_autosave();
