@@ -3148,7 +3148,7 @@ mod tests {
             }
             s.edit().mixer[1].sends.push(Send { to: 2, level: 1.0, sidechain: false });
             edit(s.edit());
-            run(&mut s, "automation.add", json!({"target": {"type": "send-level", "insert": 1, "to": 2}, "points": [[0, 0.5]]}));
+            run(&mut s, "automation.add", json!({"target": {"type": "send-level", "insert": 1, "to": 2}, "points": [[0, 0.5]], "name": "Send"}));
             (*s.project).clone()
         };
         let four = [PluginKind::TripleOsc, PluginKind::Pluck, PluginKind::Pluck, PluginKind::Pluck];
