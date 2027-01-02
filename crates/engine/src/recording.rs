@@ -227,8 +227,10 @@ fn capture_format(head: &[u8; WAV_HEAD as usize], len: u64) -> Option<(u16, u32,
 /// ([`loopcraft_audiofile::MAX_FRAMES`]), read as it was written; None for any other file, which keeps
 /// those limits. Every input is kept (the recorder keeps no more samples than a file decodes to); a
 /// capture with more frames than that is brought down as it is read to a rate at which it has no more
-/// ([`read_rate`]), so it plays as it was recorded, at the same pitch, if with less treble.
-pub(crate) fn read_large_capture(path: &Path) -> Option<std::result::Result<AudioBuffer, String>> {
+/// ([`read_rate`]), so it plays as it was recorded, at the same pitch, if with less treble. With it,
+/// [`crate::print_of`] the file's bytes, taken through the same open file: the print is of what was
+/// read even if another program puts a new file at `path` meanwhile.
+pub(crate) fn read_large_capture(path: &Path) -> Option<std::result::Result<(AudioBuffer, Option<(u64, u64)>), String>> {
     // (Only a regular file is opened: a pipe can keep its opening waiting for ever.)
     crate::regular_file(path).ok()?;
     let mut file = std::fs::File::open(path).ok()?;
@@ -237,7 +239,10 @@ pub(crate) fn read_large_capture(path: &Path) -> Option<std::result::Result<Audi
     file.read_exact(&mut head).ok()?;
     let format = capture_format(&head, len)?;
     let large = len > crate::MAX_FILE_BYTES || format.2 > loopcraft_audiofile::MAX_FRAMES as u64;
-    large.then(|| read_capture(&mut file, format, loopcraft_audiofile::MAX_FRAMES as u64))
+    large.then(|| {
+        let audio = read_capture(&mut file, format, loopcraft_audiofile::MAX_FRAMES as u64)?;
+        Ok((audio, file.rewind().ok().and_then(|()| crate::print_of(&mut file).ok())))
+    })
 }
 
 /// The `frames` frames of `channels` channels at `rate` that follow the header of the capture `file`,
@@ -608,7 +613,7 @@ struct Kept {
     /// What its file holds, for the sample bank (none for one played from the take's capture).
     audio: Option<AudioBuffer>,
     path: Option<String>,
-    /// [`crate::bytes_print`] of what its file was written with.
+    /// [`crate::print_of`] the bytes its file was written with, or was read from when it plays from the capture.
     print: Option<(u64, u64)>,
     /// The part of the file its sampler plays, as fractions of it, its channels (the first, and how
     /// many) and the ticks its clip lasts, when it is played from the take's capture.
@@ -953,9 +958,7 @@ impl Session {
             let Some(path) = kept.path else { continue };
             // Saves decoding it again, and replaces audio the bank may still hold under a reused name.
             if let Some(audio) = kept.audio {
-                // (A take played from its capture was written as it came in: its file is looked at, if it may be read.)
-                let print = kept.print.or_else(|| self.may_read(&path).ok().and_then(|_| crate::file_print(&path)));
-                self.add_written_sample(&path, audio, Vec::new(), print);
+                self.add_written_sample(&path, audio, Vec::new(), kept.print);
             }
             if step.is_empty() {
                 step.clone_from(&path);
@@ -1028,10 +1031,11 @@ impl Session {
         let path = at.to_str().map(str::to_string).ok_or_else(|| format!("{}: the path is not valid Unicode", at.display()))?;
         let unread = |e: String| format!("{path}: {e}");
         // (Read as the project reads it when it is opened again.)
-        let mut audio = Some(crate::read_audio(&path, Some("wav")).map_err(unread)?.0);
+        let (audio, _, print) = crate::read_audio(&path, Some("wav")).map_err(unread)?;
+        let mut audio = Some(audio);
         let kept = parts
             .into_iter()
-            .map(|(start, part, inputs, len)| Kept { start, audio: audio.take(), path: Some(path.clone()), print: None, part: Some((part, inputs, len)) })
+            .map(|(start, part, inputs, len)| Kept { start, audio: audio.take(), path: Some(path.clone()), print, part: Some((part, inputs, len)) })
             .collect();
         let mut notice = format!("The take plays from the file it was captured into, as it was recorded: {path}");
         if early {
@@ -2023,13 +2027,18 @@ mod tests {
         assert!(std::fs::metadata(capture.path()).unwrap().len() > crate::MAX_FILE_BYTES);
         let recordings = capture.path().parent().unwrap().to_path_buf();
         let refused = refuse_new_files(&recordings, true);
+        // Its print is taken as it is decoded: any other look at the file would fail.
+        crate::tests::PRINTS_FAIL.with(|fails| fails.set(u32::MAX));
         let committed = s.commit_captured_take(audio, 0, &Take::default(), &mut capture);
+        crate::tests::PRINTS_FAIL.with(|fails| fails.set(0));
         let handed = capture.handed_over();
         drop(capture);
         refuse_new_files(&recordings, false);
         if refused {
-            committed.unwrap_or_else(|e| panic!("the take is not placed: {e}"));
+            let path = committed.unwrap_or_else(|e| panic!("the take is not placed: {e}"))["path"].as_str().unwrap().to_string();
             assert!(handed && s.project.clips.len() == 1, "the take is placed");
+            let file_print = crate::print_of(std::fs::File::open(&path).unwrap()).ok();
+            assert!(file_print.is_some() && s.bank.prints.get(&path).copied() == file_print, "known by the bytes decoded");
             let saved = dir.join("reopened.loopproj");
             s.execute("file.save", &json!({"path": saved.to_str().unwrap()})).unwrap();
             let mut opened = Session::default();
@@ -2039,6 +2048,11 @@ mod tests {
             let loud = |song: &AudioBuffer| song.channels.iter().flatten().filter(|x| x.abs() > 0.1).count();
             assert!(loud(&now) > 4000, "the take plays");
             assert_eq!(loud(&again), loud(&now), "the project opened again plays the take as it did");
+            // Another file in its place is read when the project is opened again.
+            let revision = s.sample_revision(&path);
+            std::fs::write(&path, encode_wav(&AudioBuffer { sample_rate: 48000, channels: vec![vec![0.05; 4800]; 2] }, WavFormat::Pcm16)).unwrap();
+            s.execute("file.open", &json!({"path": saved.to_str().unwrap()})).unwrap();
+            assert!(s.sample_revision(&path) > revision && loud(&heard(&s)) == 0, "the new file plays");
         }
         std::fs::remove_dir_all(&dir).unwrap();
     }

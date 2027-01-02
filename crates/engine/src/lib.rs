@@ -225,7 +225,7 @@ type ReadAudio = (AudioBuffer, Vec<usize>, Option<(u64, u64)>);
 /// as it was written instead ([`recording::read_large_capture`]); any other file keeps those limits.
 pub(crate) fn read_audio(path: &str, ext: Option<&str>) -> std::result::Result<ReadAudio, String> {
     if let Some(capture) = recording::read_large_capture(std::path::Path::new(path)) {
-        return capture.map(|buf| (buf, Vec::new(), file_print(path)));
+        return capture.map(|(buf, print)| (buf, Vec::new(), print));
     }
     let bytes = read_file(path).map_err(|e| e.to_string())?;
     let markers = loopcraft_audiofile::wav_markers(&bytes);
